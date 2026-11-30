@@ -3692,6 +3692,8 @@ def _stage_materialization(
         active_scripts = node.active_commands()
         active_builds = _active_build_command_names(node)
         active = active_scripts | active_builds
+        # Exactly the nodes with active script commands own a 20-runtime target;
+        # any other staged generation is never published.
         if active_scripts:
             discard_staged_bytecode_caches(staged_home, plan)
         command_names = install_runtime_commands(
@@ -4582,15 +4584,23 @@ def discard_staged_context_caches(skills_root: Path) -> None:
         except OSError:
             clean = False
         if not clean:
-            # Fail closed: a copy that still holds a cache is set aside within
-            # the private staging root, so the context is rebuilt from its
-            # snapshot instead of republishing the cache.
-            aside = skills_root / f".{child.name}.unclean-{os.getpid()}"
-            index = 0
-            while aside.exists() or aside.is_symlink():
-                index += 1
-                aside = skills_root / f".{child.name}.unclean-{os.getpid()}-{index}"
-            child.rename(aside)
+            # Fail closed: the context is rebuilt from its snapshot instead of
+            # republishing the cache.
+            _set_aside_unclean_copy(child)
+
+
+def _set_aside_unclean_copy(path: Path) -> None:
+    """Move a private staged copy that still holds a cache out of the desired tree.
+
+    The rename stays within the copy's private staging parent, so it needs no
+    mode change; the staging root's cleanup removes the copy later.
+    """
+    aside = path.parent / f".{path.name}.unclean-{os.getpid()}"
+    index = 0
+    while aside.exists() or aside.is_symlink():
+        index += 1
+        aside = path.parent / f".{path.name}.unclean-{os.getpid()}-{index}"
+    path.rename(aside)
 
 
 def discard_staged_bytecode_caches(staged_home: Path, plan: SkillPlan) -> None:
@@ -4607,9 +4617,16 @@ def discard_staged_bytecode_caches(staged_home: Path, plan: SkillPlan) -> None:
     except FileNotFoundError:
         # A new generation is built from its snapshot and carries no cache.
         return
-    published_trees.discard_private_bytecode_caches(
-        staged, published_trees.runtime_inventory(plan.snapshot)
-    )
+    inventory = published_trees.runtime_inventory(plan.snapshot)
+    published_trees.discard_private_bytecode_caches(staged, inventory)
+    try:
+        clean = not published_trees.regenerable_bytecode_caches(staged, inventory)
+    except OSError:
+        clean = False
+    if not clean:
+        # Fail closed, as for contexts: never seal a cache into a republished
+        # generation; install_runtime_roots rebuilds it from the snapshot.
+        _set_aside_unclean_copy(staged)
 
 
 def install_runtime_commands(

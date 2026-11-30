@@ -110,8 +110,9 @@ def bytecode_cache_source(name: str) -> str | None:
     ``.opt-<n>`` with decimal ``<n>``, then exactly one ``<tag>`` shaped like
     an implementation cache tag (a lowercase letter, then lowercase letters,
     digits or hyphens, with at least one digit, such as ``cpython-313`` or
-    ``pypy310``). Everything left is ``<stem>``: non-empty, and it may contain
-    dots (a module file such as ``helper.tool.py``) but no empty component.
+    ``pypy310``). Everything left is ``<stem>``: non-empty and otherwise free,
+    because CPython also writes caches for files such as ``helper.tool.py``,
+    ``.a.py`` or ``main..py``; the inventory proof decides.
     """
     if not name.endswith(".pyc"):
         return None
@@ -122,7 +123,7 @@ def bytecode_cache_source(name: str) -> str | None:
     stem, separator, tag = rest.rpartition(".")
     if not separator or _BYTECODE_TAG.fullmatch(tag) is None:
         return None
-    if not all(stem.split(".")):
+    if not stem:
         return None
     return stem + ".py"
 
@@ -232,29 +233,53 @@ def discard_private_bytecode_caches(
     removed: list[Path] = []
     for cache, files in proven:
         try:
-            _grant_private_cache_removal(cache, files)
-            for file in files:
-                file.unlink()
-            cache.rmdir()
+            if not _remove_private_cache(cache, files):
+                continue
         except OSError:
             continue
         removed.append(cache)
     return tuple(removed)
 
 
-def _grant_private_cache_removal(cache: Path, files: tuple[Path, ...]) -> None:
-    mode = stat.S_IMODE(cache.lstat().st_mode)
+_DIR_FD_REMOVAL = (
+    os.name == "posix"
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+    and os.unlink in os.supports_dir_fd
+)
+
+
+def _remove_private_cache(cache: Path, files: tuple[Path, ...]) -> bool:
+    """Remove one proven cache unless it stopped being a real directory since the proof."""
+    info = cache.lstat()
+    if not stat.S_ISDIR(info.st_mode) or _reparse_point(info):
+        return False
+    mode = stat.S_IMODE(info.st_mode)
     wanted = mode | stat.S_IWUSR | stat.S_IXUSR
-    if wanted != mode:
-        cache.chmod(wanted)
-    if os.name != "nt":
-        # POSIX unlink needs only the directory's write and search bits.
-        return
-    for file in files:
-        info = file.lstat()
-        # Another link would share the attribute change; leave that file in place.
-        if not info.st_mode & stat.S_IWRITE and info.st_nlink == 1:
-            file.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
+    if _DIR_FD_REMOVAL:
+        # Work through a no-follow handle on the proven directory, so a later
+        # substitution of its path cannot redirect the chmod or the unlinks.
+        fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if not os.path.samestat(info, os.fstat(fd)):
+                return False
+            if wanted != mode:
+                os.chmod(fd, wanted)
+            for file in files:
+                os.unlink(file.name, dir_fd=fd)
+        finally:
+            os.close(fd)
+    else:
+        if wanted != mode:
+            cache.chmod(wanted)
+        for file in files:
+            file_info = file.lstat()
+            # Another link would share the attribute change; leave that file in place.
+            if os.name == "nt" and not file_info.st_mode & stat.S_IWRITE and file_info.st_nlink == 1:
+                file.chmod(stat.S_IMODE(file_info.st_mode) | stat.S_IWRITE)
+            file.unlink()
+    cache.rmdir()
+    return True
 
 
 def validate_tree(

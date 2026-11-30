@@ -110,7 +110,7 @@ def sealed(root: Path) -> bool:
     return all(not path.lstat().st_mode & 0o222 for path in (root, *root.rglob('*')))
 
 
-# Cache names read right to left (.pyc, optional decimal opt level, one cache-tag shaped <tag>) map back to their module, dotted stems included; every other spelling is not a cache file.
+# Cache names read right to left (.pyc, optional decimal opt level, one cache-tag shaped <tag>) map back to their module, any non-empty stem included; every other spelling is not a cache file.
 @pytest.mark.parametrize('name, source', [
     ('main.cpython-313.pyc', 'main.py'),
     ('main.cpython-313.opt-1.pyc', 'main.py'),
@@ -133,8 +133,9 @@ def sealed(root: Path) -> bool:
     ('main.cpython-313.pyc.4398046511104', None),
     ('.cpython-313.pyc', None),
     ('main..pyc', None),
-    ('a..cpython-313.pyc', None),
-    ('.a.cpython-313.pyc', None),
+    ('a..cpython-313.pyc', 'a..py'),
+    ('.a.cpython-313.pyc', '.a.py'),
+    ('py.cpython-313.pyc', 'py.py'),
     ('x.cpython-313.opt-.pyc', None),
     ('main.opt-1.pyc', None),
     ('notes.txt', None),
@@ -144,7 +145,7 @@ def test_bytecode_cache_source_names(name, source):
 
 
 # Every name the running CPython derives for a module, plain or optimized, dotted or not, maps back to that module.
-@pytest.mark.parametrize('module', ['main.py', 'helper.tool.py', 'a.b.c.py', 'x_1.py'])
+@pytest.mark.parametrize('module', ['main.py', 'helper.tool.py', 'a.b.c.py', 'x_1.py', '.a.py', 'main..py'])
 @pytest.mark.parametrize('optimization', ['', 1, 2])
 def test_bytecode_cache_source_inverts_cpython_names(module, optimization):
     cache = Path(importlib.util.cache_from_source(module, optimization=optimization))
@@ -237,6 +238,34 @@ def link_or_skip(target: Path, link: Path) -> None:
         pytest.skip(f'hard links unavailable: {exc}')
 
 
+# A proven cache whose path is swapped for a link after the proof is left alone: the file behind the link survives.
+def test_discard_skips_a_cache_swapped_after_the_proof(tmp_path, monkeypatch):
+    root = tmp_path / 'generation'
+    build_tree(root, INVENTORY)
+    cache = write_cache(root / 'scripts', 'main.cpython-313.pyc')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    victim = outside / 'main.cpython-313.pyc'
+    victim.write_bytes(b'outside bytes')
+    native_proof = published_trees._proven_bytecode_caches
+
+    def swapping_proof(*args, **kwargs):
+        proven = native_proof(*args, **kwargs)
+        cache.rename(tmp_path / 'moved-cache')
+        symlink_or_skip(cache, outside)
+        return proven
+    monkeypatch.setattr(published_trees, '_proven_bytecode_caches', swapping_proof)
+    assert published_trees.discard_private_bytecode_caches(root, INVENTORY) == ()
+    assert victim.read_bytes() == b'outside bytes'
+    assert cache.is_symlink() and (tmp_path / 'moved-cache/main.cpython-313.pyc').is_file()
+    # Positive control: without the swap the same cache is discarded.
+    monkeypatch.setattr(published_trees, '_proven_bytecode_caches', native_proof)
+    cache.unlink()
+    (tmp_path / 'moved-cache').rename(cache)
+    assert published_trees.discard_private_bytecode_caches(root, INVENTORY) == (cache,)
+    assert victim.read_bytes() == b'outside bytes'
+
+
 # A hard-linked cache file is accepted as a regular file; discarding the private copy unlinks only its staged name.
 def test_hard_linked_cache_file_is_accepted_and_only_its_name_is_unlinked(tmp_path):
     root = tmp_path / 'generation'
@@ -258,13 +287,14 @@ def test_discard_never_removes_an_unproven_entry(tmp_path, monkeypatch):
     build_tree(root, INVENTORY)
     cache = write_cache(root / 'scripts', 'main.cpython-313.pyc', 'main.cpython-313.opt-1.pyc')
     late = cache / 'notes.txt'
-    native_unlink = Path.unlink
+    native_unlink = os.unlink
 
+    # Hook os.unlink, which both the descriptor-relative and the path-based removal use.
     def racing_unlink(path, *args, **kwargs):
         if not late.exists():
             late.write_text('written after the proof')
         native_unlink(path, *args, **kwargs)
-    monkeypatch.setattr(Path, 'unlink', racing_unlink)
+    monkeypatch.setattr(os, 'unlink', racing_unlink)
     assert published_trees.discard_private_bytecode_caches(root, INVENTORY) == ()
     assert late.read_text() == 'written after the proof'
     assert cache.is_dir() and not published_trees.is_regenerable_bytecode_cache(cache, root=root, inventory=INVENTORY)
@@ -276,13 +306,15 @@ def test_discard_leaves_a_cache_it_cannot_remove(tmp_path, monkeypatch):
     build_tree(root, INVENTORY)
     stuck = write_cache(root / 'scripts', 'main.cpython-313.pyc')
     other = write_cache(root / 'scripts/lib', 'util.cpython-313.pyc')
-    native_unlink = Path.unlink
+    native_unlink = os.unlink
 
-    def failing_unlink(path, *args, **kwargs):
-        if path.parent == stuck:
-            raise PermissionError(13, 'simulated', str(path))
-        native_unlink(path, *args, **kwargs)
-    monkeypatch.setattr(Path, 'unlink', failing_unlink)
+    # Hook os.unlink, which both the descriptor-relative and the path-based removal use.
+    def failing_unlink(path, *args, dir_fd=None, **kwargs):
+        directory = os.fstat(dir_fd) if dir_fd is not None else Path(path).parent.lstat()
+        if os.path.samestat(directory, stuck.lstat()):
+            raise PermissionError(13, 'simulated', os.fspath(path))
+        native_unlink(path, *args, dir_fd=dir_fd, **kwargs)
+    monkeypatch.setattr(os, 'unlink', failing_unlink)
     assert published_trees.discard_private_bytecode_caches(root, INVENTORY) == (other,)
     assert (stuck / 'main.cpython-313.pyc').is_file() and not other.exists()
 
@@ -902,7 +934,8 @@ def record_chmods(monkeypatch) -> list[str]:
     native_chmod = os.chmod
 
     def recording_chmod(path, mode, *args, **kwargs):
-        seen.append(os.fspath(path))
+        # A descriptor names an already opened private directory, never a live path.
+        seen.append(f'fd:{path}' if isinstance(path, int) else os.fspath(path))
         return native_chmod(path, mode, *args, **kwargs)
     monkeypatch.setattr(os, 'chmod', recording_chmod)
     return seen
@@ -1040,3 +1073,52 @@ def test_adapter_mirror_foreign_cache_entry_still_refuses(context_skill, capsys)
     capsys.readouterr()
     assert not cache.exists()
     assert_status_clean(capsys)
+
+
+
+# A generation whose node has no active script commands owns no runtime target: install neither republishes nor
+# removes it, so its tolerated cache is never sealed into anything (the staging guard matches target existence).
+def test_generation_without_active_commands_is_never_republished(tmp_path, monkeypatch, capsys):
+    project = make_project(tmp_path)
+    skills = tmp_path / 'skills'
+    skills.mkdir()
+    home = tmp_path / 'manager home'
+    locking.provision_new_manager_home(home)
+    cfg = make_config(home, skills, project, agents=['codex_cli'])
+    config.save_config(cfg)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv('CSK_CONFIG', str(cfg.path))
+    provider_repo, commit = make_skill_repo(skills, 'writer', SKILL_FILES, tag='v1')
+    write_skillfile(project, {'schema_version': 1, 'skills': [{'name': 'writer', 'tag': 'v1'}]})
+    assert cli.main(['install', 'app']) == 0
+    runtime = home / 'runtime/writer' / commit
+    cache = run_skill(runtime)
+    make_skill_repo(skills, 'consumer', {'csk-skill.json': json.dumps({
+        'schema_version': 4, 'capabilities': {'exec': 'none', 'network': 'none'},
+        'dependencies': {'skills': {'writer': {'git': str(provider_repo), 'ref': {'kind': 'tag', 'value': 'v1'},
+                                               'mode': 'context'}}}})}, tag='v1')
+    write_skillfile(project, {'schema_version': 1, 'skills': [{'name': 'consumer', 'tag': 'v1'}]})
+    before = tree_state(runtime)
+    capsys.readouterr()
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    output = capsys.readouterr().out
+    assert 'app: writer ' in output and 'commands=[]' in output
+    assert tree_state(runtime) == before and cache.is_dir()
+    assert sorted(path.name for path in runtime.parent.iterdir()) == [commit]
+
+
+# Fail closed for runtimes too: if the staged copy cannot drop its cache (on Windows, a read-only hard-linked cache
+# file is deliberately kept), the generation is rebuilt from its snapshot and republished sealed without a cache.
+def test_unclean_staged_generation_is_rebuilt_from_its_snapshot(cached_runtime, capsys, monkeypatch):
+    fixture = cached_runtime
+    if fixture.commit is None:
+        pytest.skip('Schema-2 runtime staging always rebuilds from the frozen bytes')
+    cache = run_skill(fixture.runtime)
+    # Simulate a cache the private copy cannot drop; the fixture cannot make the thawed copy unremovable on every OS.
+    monkeypatch.setattr(published_trees, 'discard_private_bytecode_caches', lambda path, inventory: ())
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert not cache.exists() and not list(fixture.runtime.rglob('__pycache__'))
+    assert (fixture.runtime / 'scripts/helper.py').read_text() == 'VALUE = 7\n'
+    if os.name == 'posix':
+        assert sealed(fixture.runtime)
