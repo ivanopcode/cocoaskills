@@ -3146,8 +3146,16 @@ def _marker_reusable(
     if install_marker.compare_marker_plan(marker, plan):
         return False
     validate_live_managed_tree(live, subject=f"Skill {name!r} destination")
+    # A regenerable bytecode cache is tolerated and never changes reuse.
+    caches = published_trees.bytecode_cache_files(
+        live, published_trees.context_inventory_from_files(marker.files)
+    )
     try:
-        live_content = hashing.content_sha256(live)
+        live_content = (
+            hashing.content_sha256(live)
+            if not caches
+            else hashing.content_sha256(live, exclude={".csk-install.json", *caches})
+        )
     except hashing.HashingError:
         return False
     except _FS_ERRORS:
@@ -3275,6 +3283,8 @@ def stage_schema2_desired(
                 if staged.context_dir.exists():
                     shutil.rmtree(staged.context_dir)
                 shutil.copytree(live, staged.context_dir, symlinks=True)
+                # A tolerated live cache is never republished or mirrored.
+                published_trees.discard_private_context_caches(staged.context_dir)
             except _FS_ERRORS as exc:
                 raise SourceError(
                     CODE_MEMBER_INVALID,
@@ -7482,7 +7492,7 @@ def _evaluate_live_outputs(
             continue
         if live_digest == wanted_digest:
             continue
-        if _runtime_digest_without_bytecode_caches(spec, live_digest) == wanted_digest:
+        if _live_digest_without_bytecode_caches(spec, wanted, live_digest) == wanted_digest:
             continue
         touched = _touched_members(
             (key,), schema2_command_owners(tuple(members), specs_map)
@@ -7527,23 +7537,31 @@ def _evaluate_live_outputs(
     )
 
 
-def _runtime_digest_without_bytecode_caches(spec: TargetSpec, live_digest: str) -> str:
-    """Digest a live runtime as if its regenerable bytecode caches were absent.
+def _live_digest_without_bytecode_caches(
+    spec: TargetSpec, wanted: Path, live_digest: str
+) -> str:
+    """Digest a live published tree as if its regenerable bytecode caches were absent.
 
-    Such a cache is tolerated by the shared runtime-tree predicate and leaves
-    with its generation, so it never counts as drift. Every other live
+    Runtimes use their locked inventory; contexts and copied adapter mirrors
+    use the desired tree's install marker. Such a cache is tolerated by the
+    shared predicate, so it never counts as drift. Every other live
     difference, and any tree that cannot be inspected, keeps its own digest.
     """
-    if spec.target_class != CLASS_RUNTIME or spec.runtime_inventory is None:
+    inventory = (
+        spec.runtime_inventory
+        if spec.target_class == CLASS_RUNTIME
+        else published_trees.context_inventory(wanted)
+    )
+    if inventory is None:
         return live_digest
     try:
-        caches = published_trees.regenerable_bytecode_caches(
-            spec.live_path, spec.runtime_inventory
-        )
+        caches = published_trees.regenerable_bytecode_caches(spec.live_path, inventory)
         if not caches:
             return live_digest
         return digest_path(spec.live_path, excluded=caches)
-    except (*_FS_ERRORS, TransactionError):
+    except _FS_ERRORS:
+        return live_digest
+    except TransactionError:
         return live_digest
 
 

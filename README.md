@@ -481,8 +481,9 @@ csk gc                              # Очищает неиспользуемы�
 
 Installed runtime trees are read-only on POSIX; Windows permissions are unchanged.
 `runtime_tree_modified` identifies foreign entries and prints an explicit removal
-command. CPython bytecode caches of a runtime's own modules are tolerated and
-leave with their generation. Keep skill caches and virtual environments outside
+command. CPython bytecode caches of a skill's own modules in its runtime or
+agent context are tolerated and leave with the replaced tree. Keep skill caches
+and virtual environments outside
 installed trees; see
 the [runtime authoring contract](docs/skill-authoring.md#installed-runtime-is-immutable).
 

@@ -183,7 +183,7 @@ def regenerable_bytecode_caches(
 
 
 def discard_private_bytecode_caches(
-    path: Path, inventory: Mapping[str, str],
+    path: Path, inventory: Mapping[str, str] | None,
 ) -> tuple[Path, ...]:
     """Drop regenerable bytecode caches from a private staging copy before sealing.
 
@@ -205,8 +205,9 @@ def validate_tree(
 ) -> None:
     """Refuse foreign paths without changing modes, bytes, or namespace entries.
 
-    Runtime callers pass ``allow_bytecode_caches`` so a regenerable CPython
-    bytecode cache of the tree's own modules is not reported as foreign.
+    Runtime and context callers pass ``allow_bytecode_caches`` so a
+    regenerable CPython bytecode cache of the tree's own modules is not
+    reported as foreign.
     """
     try:
         root_mode = path.lstat().st_mode
@@ -268,27 +269,71 @@ def validate_tree(
     )
 
 
-def validate_context(path: Path, *, home: Path) -> None:
-    """Use a published context's marker as its file inventory, when available."""
+def _read_context_marker(path: Path) -> install_marker.InstallMarker | None:
     marker_path = path / ".csk-install.json"
     try:
         if not stat.S_ISDIR(path.lstat().st_mode):
-            return
+            return None
         if not stat.S_ISREG(marker_path.lstat().st_mode):
-            return
-        marker = install_marker.read_install_marker(protocol_json.read_bytes(marker_path))
+            return None
+        return install_marker.read_install_marker(protocol_json.read_bytes(marker_path))
     except (OSError, install_marker.InstallMarkerError):
-        return
-    inventory = {name: "file" for name in marker.files}
+        return None
+
+
+def context_inventory_from_files(files: Iterable[str]) -> dict[str, str]:
+    """Describe a published context from its install marker's file list."""
+    inventory = {name: "file" for name in files}
     inventory[".csk-install.json"] = "file"
     for name in tuple(inventory):
         _add_parents(inventory, name)
+    return inventory
+
+
+def context_inventory(path: Path) -> dict[str, str] | None:
+    """Read a published context's marker inventory; None without a readable marker."""
+    marker = _read_context_marker(path)
+    return None if marker is None else context_inventory_from_files(marker.files)
+
+
+def bytecode_cache_files(root: Path, inventory: Mapping[str, str] | None) -> frozenset[str]:
+    """Relative paths of the files inside a tree's regenerable bytecode caches.
+
+    Comparisons of an installed tree with its expected bytes leave exactly
+    these out; a tree that cannot be inspected is compared in full.
+    """
+    try:
+        return frozenset(
+            child.relative_to(root).as_posix()
+            for cache in regenerable_bytecode_caches(root, inventory)
+            for child in cache.iterdir()
+        )
+    except OSError:
+        return frozenset()
+
+
+def discard_private_context_caches(context: Path) -> tuple[Path, ...]:
+    """Drop regenerable bytecode caches from a private staged copy of a published context.
+
+    The inventory is the copy's own install marker; without one nothing is
+    removed. Never call this on a live context.
+    """
+    return discard_private_bytecode_caches(context, context_inventory(context))
+
+
+def validate_context(path: Path, *, home: Path) -> None:
+    """Use a published context's marker as its file inventory, when available."""
+    marker = _read_context_marker(path)
+    if marker is None:
+        return
+    inventory = context_inventory_from_files(marker.files)
     member = getattr(marker, "commit", None)
     if member is None:
         package = marker.package if isinstance(marker, install_marker.InstallMarkerV5) else None
         commit = getattr(package, "commit", None)
         member = commit.hex if commit is not None else str(getattr(package, "snapshot", "local snapshot"))
-    validate_tree(path, home=home, skill=marker.name, member=member, inventory=inventory)
+    validate_tree(path, home=home, skill=marker.name, member=member, inventory=inventory,
+                  allow_bytecode_caches=True)
 
 
 def validate_legacy_runtime(path: Path, *, home: Path) -> None:

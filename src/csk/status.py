@@ -23,6 +23,7 @@ from . import (
     installer,
     manifest,
     mcp_project,
+    published_trees,
     snapshot,
     shims,
 )
@@ -754,8 +755,12 @@ def _inspect_node_marker(
             ("build-runtime-exposed", detail),
         )
     try:
-        actual_hash = hashing.content_sha256(installed_dir)
-        actual_files = _installed_files(installed_dir)
+        # A regenerable bytecode cache is tolerated, never drift.
+        caches = published_trees.bytecode_cache_files(
+            installed_dir, published_trees.context_inventory_from_files(marker.files)
+        )
+        actual_hash = installer.installed_context_sha256(installed_dir, caches)
+        actual_files = tuple(name for name in _installed_files(installed_dir) if name not in caches)
     except Exception as exc:  # noqa: BLE001 - unsafe installed state is drift
         detail = f"could not validate installed content {installed_dir}: {exc}"
         return _MarkerInspection(
@@ -1168,7 +1173,10 @@ def _basic_skill_status(
             "update-available",
         )
     try:
-        actual_hash = hashing.content_sha256(marker_path.parent)
+        caches = published_trees.bytecode_cache_files(
+            marker_path.parent, published_trees.context_inventory_from_files(marker.files)
+        )
+        actual_hash = installer.installed_context_sha256(marker_path.parent, caches)
     except Exception as exc:  # noqa: BLE001 - unsafe installed state is drift
         return SkillStatus(
             decl.name,

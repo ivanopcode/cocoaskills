@@ -1087,6 +1087,7 @@ def _stage_global_materialization(
         staged_home / "runtime",
     )
     published_trees.make_private_writable(staged_home / "runtime")
+    installer.discard_staged_context_caches(global_skills_root(staged_home))
     staged_skills = global_skills_root(staged_home)
     final_skills = global_skills_root(csk_home)
     final_bin = global_bin_dir(csk_home)

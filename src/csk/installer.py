@@ -3671,6 +3671,8 @@ def _stage_materialization(
         staged_home / "runtime",
     )
     published_trees.make_private_writable(staged_home / "runtime")
+    discard_staged_context_caches(staged_project / ".agents" / "skills")
+    discard_staged_context_caches(hybrid.hybrid_skills_root(staged_home))
 
     staged_hybrid_store = hybrid.hybrid_skills_root(staged_home)
     final_hybrid_store = hybrid.hybrid_skills_root(config.path.parent)
@@ -4556,6 +4558,22 @@ def _moved_tag_warnings(skills_dir: Path, plans: list[SkillPlan]) -> list[str]:
     return warnings
 
 
+def discard_staged_context_caches(skills_root: Path) -> None:
+    """Keep live contexts' bytecode caches out of their private staged copies.
+
+    Staging copies the live contexts and keeps a current one as its desired
+    state, so without this a tolerated cache would be republished, and copied
+    into adapter mirrors. The live context keeps its bytes until replaced.
+    """
+    try:
+        children = sorted(skills_root.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    for child in children:
+        if not child.name.startswith("."):
+            published_trees.discard_private_context_caches(child)
+
+
 def discard_staged_bytecode_caches(staged_home: Path, plan: SkillPlan) -> None:
     """Keep a live generation's bytecode cache out of its private staged copy.
 
@@ -4929,6 +4947,13 @@ def _expected_legacy_marker_closure(
         requirers=tuple(requirers) if requirers else None,
         substituted=substituted,
     )
+
+
+def installed_context_sha256(installed_dir: Path, caches: frozenset[str] = frozenset()) -> str:
+    """Hash an installed context as its marker does, leaving out the given cache files."""
+    if not caches:
+        return hashing.content_sha256(installed_dir)
+    return hashing.content_sha256(installed_dir, exclude={".csk-install.json", *caches})
 
 
 def _installed_context_files(installed_dir: Path) -> tuple[str, ...]:

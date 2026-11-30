@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import commit_all, make_config, make_project, make_skill_repo, run, write_files, write_skillfile
-from csk import cli, config, gc, installer, locking, published_trees
+from csk import cli, config, gc, installer, locking, manifest, published_trees, status
 from csk.sources import lock as source_lock, publish
 from csk.sources.package_identity import package_identity_sha256
 
@@ -95,6 +95,9 @@ def tree_state(*roots: Path) -> dict[str, tuple[object, ...]]:
             info = path.lstat()
             value = (path.read_bytes() if stat.S_ISREG(info.st_mode) else
                      os.readlink(path) if stat.S_ISLNK(info.st_mode) else None)
+            # Stable lock ownership tokens are permitted coordination telemetry.
+            if isinstance(value, bytes) and b'"protocol":"csk-stable-file-lock-v1"' in value:
+                value = b'stable-lock-owner'
             state[str(path)] = (stat.S_IMODE(info.st_mode), stat.S_IFMT(info.st_mode), value)
     return state
 
@@ -485,3 +488,200 @@ def test_staged_copy_discards_only_regenerable_caches(tmp_path):
     absent = SimpleNamespace(decl=plan.decl, resolved=SimpleNamespace(commit='b' * 40), snapshot=tmp_path / 'missing')
     installer.discard_staged_bytecode_caches(staged_home, absent)
     assert not (staged_home / 'runtime/writer' / ('b' * 40)).exists()
+
+
+CONTEXT_FILES = {
+    'SKILL.md': '---\nname: reader\ndescription: Command-less context fixture\n---\n',
+    'scripts/main.py': 'import helper\nprint(helper.VALUE)\n',
+    'scripts/helper.py': 'VALUE = 7\n',
+    'scripts/lib/util.py': 'VALUE = 1\n',
+}
+
+
+@pytest.fixture(params=[(1, 'auto'), (1, 'copy'), (2, 'auto'), (2, 'copy')],
+                ids=['schema-1-auto', 'schema-1-copy', 'schema-2-auto', 'schema-2-copy'])
+def context_skill(tmp_path, monkeypatch, capsys, request):
+    schema, adapter_mode = request.param
+    project = make_project(tmp_path)
+    skills = tmp_path / 'skills'
+    skills.mkdir()
+    home = tmp_path / 'manager home'
+    locking.provision_new_manager_home(home)
+    cfg = make_config(home, skills, project, agents=['codex_cli'])
+    cfg = replace(cfg, adapter_mode=adapter_mode,
+                  experimental=config.ExperimentalConfig(skillfile_sources=True))
+    commit = None
+    if schema == 1:
+        _, commit = make_skill_repo(skills, 'reader', CONTEXT_FILES, tag='v1')
+        document = {'schema_version': 1, 'skills': [{'name': 'reader', 'tag': 'v1'}]}
+    else:
+        write_files(tmp_path / 'source/reader', CONTEXT_FILES)
+        document = {'schema_version': 2, 'sources': {'local': {'path': str(tmp_path / 'source')}},
+                    'skills': [{'name': 'reader', 'from': 'local', 'directory': 'reader'}]}
+    write_skillfile(project, document)
+    config.save_config(cfg)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv('CSK_CONFIG', str(cfg.path))
+    assert cli.main(['install', 'app']) == 0
+    capsys.readouterr()
+    context = project / '.agents/skills/reader'
+    adapter = project / '.codex/skills/reader'
+    # Positive control of the fixture: a command-less skill ships scripts/ in its agent context.
+    assert (context / 'scripts/main.py').is_file() and (context / '.csk-install.json').is_file()
+    # Copy mode always mirrors the context; auto mode links where the host allows it (Windows may fall back to a copy).
+    assert (adapter / 'scripts/main.py').is_file()
+    if adapter_mode == 'copy':
+        assert not adapter.is_symlink()
+    return SimpleNamespace(project=project, home=home, context=context, adapter=adapter, commit=commit,
+                           cfg=cfg, schema=schema, adapter_mode=adapter_mode, source=tmp_path / 'source/reader')
+
+
+def run_context_script(context: Path) -> Path:
+    """Run a context script as an agent would; CPython writes a real cache into the context tree."""
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in {'PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX'}}
+    for flags in ([], ['-O']):
+        child = subprocess.run([sys.executable, *flags, str(context / 'scripts/main.py')],
+                               capture_output=True, text=True, env=environment)
+        assert child.returncode == 0 and child.stdout == '7\n', child.stderr
+    cache = context / 'scripts/__pycache__'
+    names = sorted(path.name for path in cache.iterdir())
+    assert len(names) == 2 and all(name.startswith('helper.') for name in names), names
+    return cache
+
+
+def status_check(capsys) -> tuple[int, str]:
+    code = cli.main(['status', 'app', '--check', '--json'])
+    output = capsys.readouterr()
+    return code, output.out + output.err
+
+
+def assert_status_clean(capsys) -> None:
+    code, output = status_check(capsys)
+    assert code == 0, output
+
+
+# Field regression for contexts: running a command-less skill's script from its context (or a copied adapter) never blocks install/upgrade or reads as drift.
+@pytest.mark.parametrize('command', ['install', 'upgrade'])
+def test_context_cache_does_not_block_install_or_status(context_skill, capsys, command):
+    fixture = context_skill
+    caches = [run_context_script(fixture.context)]
+    if not fixture.adapter.is_symlink():
+        caches.append(run_context_script(fixture.adapter))
+    assert_status_clean(capsys)
+    assert cli.main([command, 'app']) == 0, capsys.readouterr()
+    output = capsys.readouterr().out.splitlines()
+    if fixture.schema == 1:
+        # The legacy lane keeps reporting the context as current: only its staged copy dropped the cache.
+        assert any(line.startswith('app: reader ') and line.endswith(' up-to-date') for line in output), output
+    assert_status_clean(capsys)
+    # Staging never republishes or mirrors a cache, so the replaced context and adapter copy leave without it.
+    assert not any(cache.exists() for cache in caches)
+    assert (fixture.context / 'scripts/helper.py').read_text() == 'VALUE = 7\n'
+    assert cli.main([command, 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+
+
+# Selecting a new commit or snapshot republishes the context from its source without the cache.
+def test_context_upgrade_drops_cache(context_skill, capsys):
+    fixture = context_skill
+    run_context_script(fixture.context)
+    document = json.loads((fixture.project / 'Skillfile.json').read_text())
+    if fixture.schema == 1:
+        authored = fixture.cfg.skills_root / 'reader'
+        (authored / 'scripts/helper.py').write_text('VALUE = 8\n')
+        commit_all(authored, 'next')
+        run(['git', 'tag', 'v2'], authored)
+        document['skills'][0]['tag'] = 'v2'
+    else:
+        (fixture.source / 'scripts/helper.py').write_text('VALUE = 8\n')
+    write_skillfile(fixture.project, document)
+    assert cli.main(['upgrade', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert (fixture.context / 'scripts/helper.py').read_text() == 'VALUE = 8\n'
+    assert not (fixture.context / 'scripts/__pycache__').exists()
+    assert_status_clean(capsys)
+
+
+# Removing the skill cleans up its context even when an agent run left a cache in it.
+def test_stale_context_with_cache_is_removed(context_skill, capsys):
+    fixture = context_skill
+    run_context_script(fixture.context)
+    document = json.loads((fixture.project / 'Skillfile.json').read_text())
+    document['skills'] = []
+    write_skillfile(fixture.project, document)
+    assert cli.main(['install' if fixture.schema == 1 else 'upgrade', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert not fixture.context.exists() and not fixture.adapter.exists()
+
+
+# Each non-cache shape in a context keeps today's refusal and remedy and changes nothing; status reports it; the repair installs again.
+@pytest.mark.parametrize('arrange', [
+    _notes, _subdirectory, _symlinked_cache, _orphan_stem, _stem_in_other_directory,
+    _root_level, _pyc_symlink, _interrupted_write, _cache_is_a_file,
+], ids=lambda arrange: arrange.__name__.strip('_'))
+def test_context_non_cache_shapes_keep_todays_refusal(context_skill, tmp_path, capsys, arrange):
+    fixture = context_skill
+    if fixture.adapter_mode == 'copy':
+        pytest.skip('One adapter mode per shape suffices; the context refusal does not depend on it')
+    remedy_path, repair = arrange(fixture.context, tmp_path / 'outside', {})
+    assert status_check(capsys)[0] != 0
+    roots = (fixture.project / '.agents', fixture.project / '.codex', fixture.home)
+    before = tree_state(*roots)
+    assert cli.main(['install', 'app']) == 1
+    output = capsys.readouterr()
+    diagnostic = output.out + output.err
+    assert 'runtime_tree_modified' in diagnostic and "'reader'" in diagnostic
+    assert remedy_command(remedy_path) in diagnostic
+    assert tree_state(*roots) == before
+    repair()
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert_status_clean(capsys)
+
+
+# The legacy status fallback treats a context cache as current and still reports any other context change as drift.
+def test_basic_status_fallback_ignores_context_cache(context_skill):
+    fixture = context_skill
+    if fixture.schema != 1 or fixture.adapter_mode != 'auto':
+        pytest.skip('Legacy fallback reads only the canonical schema-1 context')
+    decl = manifest.load_manifest(fixture.project).skills[0]
+    skills_root = fixture.project / '.agents/skills'
+    cache = run_context_script(fixture.context)
+    assert status._basic_skill_status(fixture.cfg, skills_root, decl).label == 'up-to-date'
+    (cache / 'notes.txt').write_text('state')
+    assert status._basic_skill_status(fixture.cfg, skills_root, decl).label == 'content-drift'
+
+
+# A global command-less skill run from its global context installs again with a clean global status; a foreign file in the cache still refuses.
+def test_global_context_cache_does_not_block_install_or_status(monkeypatch, tmp_path, capsys):
+    project = make_project(tmp_path)
+    skills = tmp_path / 'skills'
+    skills.mkdir()
+    home = tmp_path / 'manager home'
+    locking.provision_new_manager_home(home)
+    cfg = make_config(home, skills, project, agents=['codex_cli'])
+    config.save_config(cfg)
+    monkeypatch.setenv('CSK_CONFIG', str(cfg.path))
+    make_skill_repo(skills, 'reader', CONTEXT_FILES, tag='v1')
+    (home / 'global').mkdir(parents=True, exist_ok=True)
+    (home / 'global/Skillfile.json').write_text(json.dumps(
+        {'schema_version': 1, 'agents': ['codex_cli'], 'skills': [{'name': 'reader', 'tag': 'v1'}]}))
+    assert cli.main(['global', 'install']) == 0
+    context = home / 'global/skills/reader'
+    cache = run_context_script(context)
+    capsys.readouterr()
+    assert cli.main(['global', 'status', '--check', '--json']) == 0, capsys.readouterr()
+    assert cli.main(['global', 'install']) == 0, capsys.readouterr()
+    output = capsys.readouterr().out.splitlines()
+    # The context stays current; only its staged copy dropped the cache, so the replaced tree leaves without it.
+    assert any(line.startswith('global: reader ') and line.endswith(' up-to-date') for line in output), output
+    assert not cache.exists() and (context / 'scripts/helper.py').is_file()
+    assert cli.main(['global', 'status', '--check', '--json']) == 0, capsys.readouterr()
+    cache = run_context_script(context)
+    (cache / 'notes.txt').write_text('state')
+    capsys.readouterr()
+    assert cli.main(['global', 'status', '--check', '--json']) != 0
+    assert cli.main(['global', 'install']) == 1
+    output = capsys.readouterr()
+    assert 'runtime_tree_modified' in output.out + output.err and remedy_command(cache) in output.out + output.err
