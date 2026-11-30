@@ -16,7 +16,7 @@ import sys
 import threading
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -2482,14 +2482,16 @@ def _target_digest_recognizing_thaw(
     return _target_digest(target, path)
 
 
-def digest_path(path: Path) -> str:
-    return _digest_path(path)
+def digest_path(path: Path, *, excluded: Collection[Path] = ()) -> str:
+    """Digest a tree; ``excluded`` subtrees are left out of an otherwise identical digest."""
+    return _digest_path(path, excluded=excluded)
 
 
 def _digest_path(
     path: Path,
     *,
     root_mode_override: int | None = None,
+    excluded: Collection[Path] = (),
 ) -> str:
     try:
         info = path.lstat()
@@ -2510,6 +2512,8 @@ def _digest_path(
             key=lambda entry: _utf8_key(entry.relative_to(path).as_posix()),
         )
         for entry in entries:
+            if excluded and any(entry == skip or skip in entry.parents for skip in excluded):
+                continue
             entry_info = entry.lstat()
             relative = entry.relative_to(path).as_posix()
             if stat.S_ISDIR(entry_info.st_mode) and not entry.is_symlink():

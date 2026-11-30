@@ -201,6 +201,11 @@ foreign enclosing directory, and then rerun the same install or upgrade. Do not
 delete the entire runtime tree or use a wildcard over other members. csk does
 not remove foreign entries automatically.
 
+A `__pycache__` that holds only CPython bytecode for the runtime's own modules
+is not reported; it leaves with its generation. A refusal that names
+`__pycache__` means it holds something else, such as another file, a
+subdirectory, a link or a cache for a module that is not part of the runtime.
+
 Update the skill so it stores environments, caches and mutable state outside
 installed trees. On POSIX, successful publication removes all runtime write
 bits while preserving execute bits; Windows permissions and ACLs are unchanged.

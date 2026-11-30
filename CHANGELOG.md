@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Tolerate CPython bytecode caches in installed runtime trees. A `__pycache__`
+  directory in an inventoried runtime directory that holds only regular
+  `<module>.<tag>.pyc` or `<module>.<tag>.opt-<n>.pyc` files for that
+  directory's own inventoried `<module>.py` files no longer makes `install`,
+  `upgrade`, `global install` or `gc` refuse with `runtime_tree_modified`, and
+  schema-2 `status` no longer reports it as drift. Republishing a generation
+  leaves the cache out of the new sealed copy, and a replaced or collected
+  generation takes its cache along, so runtimes that an earlier release left
+  writable, and Windows runtimes, are no longer blocked by a skill run. Any
+  other entry, including any other content in or as `__pycache__`, is still
+  refused with the same remedy, and agent context directories keep the strict
+  check.
+
 ## [0.24.0] - 2026-11-25
 
 ### Added

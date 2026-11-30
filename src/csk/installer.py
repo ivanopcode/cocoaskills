@@ -3690,6 +3690,8 @@ def _stage_materialization(
         active_scripts = node.active_commands()
         active_builds = _active_build_command_names(node)
         active = active_scripts | active_builds
+        if active_scripts:
+            discard_staged_bytecode_caches(staged_home, plan)
         command_names = install_runtime_commands(
             staged_home,
             staged_project / ".agents" / "bin",
@@ -4552,6 +4554,25 @@ def _moved_tag_warnings(skills_dir: Path, plans: list[SkillPlan]) -> list[str]:
                 f"{terminal_text(marker.get('commit'))} -> {terminal_text(plan.resolved.commit)}"
             )
     return warnings
+
+
+def discard_staged_bytecode_caches(staged_home: Path, plan: SkillPlan) -> None:
+    """Keep a live generation's bytecode cache out of its private staged copy.
+
+    Staging copies the live runtime store and reuses a complete generation, so
+    without this a tolerated cache would be sealed into the new generation.
+    The live generation keeps its bytes until the transaction replaces it.
+    """
+    staged = shims.runtime_directory(staged_home, plan.decl.name, plan.resolved.commit)
+    try:
+        if not stat.S_ISDIR(staged.lstat().st_mode):
+            return
+    except FileNotFoundError:
+        # A new generation is built from its snapshot and carries no cache.
+        return
+    published_trees.discard_private_bytecode_caches(
+        staged, published_trees.runtime_inventory(plan.snapshot)
+    )
 
 
 def install_runtime_commands(

@@ -92,6 +92,7 @@ from ..transactions import (
     TransactionError,
     TransactionIncompleteError,
     TransactionPlan,
+    digest_path,
     digest_target,
     shared_block_digest,
     _target_digest,
@@ -2907,7 +2908,7 @@ def _validate_runtime_inventory(spec: TargetSpec) -> None:
         name, package_key = spec.identifier.split("/", 1)
         published_trees.validate_tree(
             path, home=home, skill=name, member=spec.member_identity or package_key,
-            inventory=spec.runtime_inventory,
+            inventory=spec.runtime_inventory, allow_bytecode_caches=True,
         )
         return
     record_dir = home / "source-v1" / "snapshots" / path.parent.name / path.name
@@ -2924,7 +2925,7 @@ def _validate_runtime_inventory(spec: TargetSpec) -> None:
     frozen = record_dir / "trees" / stored.snapshot.removeprefix("sha256:")
     published_trees.validate_tree(
         path, home=home, skill=name, member=spec.member_identity or stored.snapshot,
-        inventory=published_trees.runtime_inventory(frozen),
+        inventory=published_trees.runtime_inventory(frozen), allow_bytecode_caches=True,
     )
 
 
@@ -7481,6 +7482,8 @@ def _evaluate_live_outputs(
             continue
         if live_digest == wanted_digest:
             continue
+        if _runtime_digest_without_bytecode_caches(spec, live_digest) == wanted_digest:
+            continue
         touched = _touched_members(
             (key,), schema2_command_owners(tuple(members), specs_map)
         )
@@ -7522,6 +7525,26 @@ def _evaluate_live_outputs(
         errors=tuple(global_errors),
         lock_sha256=lock_digest,
     )
+
+
+def _runtime_digest_without_bytecode_caches(spec: TargetSpec, live_digest: str) -> str:
+    """Digest a live runtime as if its regenerable bytecode caches were absent.
+
+    Such a cache is tolerated by the shared runtime-tree predicate and leaves
+    with its generation, so it never counts as drift. Every other live
+    difference, and any tree that cannot be inspected, keeps its own digest.
+    """
+    if spec.target_class != CLASS_RUNTIME or spec.runtime_inventory is None:
+        return live_digest
+    try:
+        caches = published_trees.regenerable_bytecode_caches(
+            spec.live_path, spec.runtime_inventory
+        )
+        if not caches:
+            return live_digest
+        return digest_path(spec.live_path, excluded=caches)
+    except (*_FS_ERRORS, TransactionError):
+        return live_digest
 
 
 def _lock_member_alias(

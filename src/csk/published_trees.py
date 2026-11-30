@@ -11,6 +11,7 @@ from . import protocol_json
 
 import os
 from pathlib import Path
+import re
 from .terminal import shell_word
 import stat
 from typing import Iterable, Mapping
@@ -20,6 +21,8 @@ from . import install_marker, skillspec
 
 CODE_RUNTIME_TREE_MODIFIED = "runtime_tree_modified"
 AUTHORING_GUIDE = "https://github.com/ivanopcode/cocoaskills/blob/main/docs/skill-authoring.md"
+BYTECODE_CACHE_DIRECTORY = "__pycache__"
+_BYTECODE_OPTIMIZATION = re.compile(r"opt-[0-9]+")
 
 
 class RuntimeTreeModified(Exception):
@@ -97,11 +100,114 @@ def runtime_inventory_from_files(spec: skillspec.SkillSpec, files: Iterable[str]
     return inventory
 
 
+def bytecode_cache_source(name: str) -> str | None:
+    """Return the ``<stem>.py`` a CPython bytecode cache file name belongs to.
+
+    Only ``<stem>.<tag>.pyc`` and ``<stem>.<tag>.opt-<n>.pyc`` with non-empty,
+    dot-free ``<stem>`` and ``<tag>`` qualify: the names CPython's import
+    system writes into ``__pycache__`` and maps back to ``<stem>.py``.
+    """
+    parts = name.split(".")
+    if len(parts) not in (3, 4) or parts[-1] != "pyc" or not (parts[0] and parts[1]):
+        return None
+    if len(parts) == 4 and _BYTECODE_OPTIMIZATION.fullmatch(parts[2]) is None:
+        return None
+    return parts[0] + ".py"
+
+
+def _reparse_point(info: os.stat_result) -> bool:
+    # lstat reports Windows junctions as directories; they are links all the same.
+    attributes = getattr(info, "st_file_attributes", 0) or 0
+    return bool(getattr(info, "st_reparse_tag", 0)) or bool(
+        attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def is_regenerable_bytecode_cache(
+    path: Path, *, root: Path, inventory: Mapping[str, str],
+) -> bool:
+    """Return whether one entry is a CPython bytecode cache of the tree's own modules.
+
+    The entry must be a real ``__pycache__`` directory (lstat, never followed)
+    that the inventory does not list, inside a directory the inventory lists,
+    holding only regular cache files whose ``<stem>.py`` is an inventoried
+    file of that same directory. Every other shape remains a foreign entry.
+    """
+    if path.name != BYTECODE_CACHE_DIRECTORY:
+        return False
+    try:
+        relative = path.relative_to(root).as_posix()
+        parent = path.parent.relative_to(root).as_posix()
+        info = path.lstat()
+    except (ValueError, OSError):
+        return False
+    if (
+        relative in inventory
+        or inventory.get(parent) != "directory"
+        or not stat.S_ISDIR(info.st_mode)
+        or _reparse_point(info)
+    ):
+        return False
+    try:
+        for child in path.iterdir():
+            child_info = child.lstat()
+            source = bytecode_cache_source(child.name)
+            if (
+                not stat.S_ISREG(child_info.st_mode)
+                or _reparse_point(child_info)
+                or source is None
+                or inventory.get(f"{parent}/{source}") != "file"
+            ):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def regenerable_bytecode_caches(
+    root: Path, inventory: Mapping[str, str] | None,
+) -> tuple[Path, ...]:
+    """List a tree's regenerable bytecode caches; without an inventory there are none."""
+    if inventory is None:
+        return ()
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            return ()
+    except FileNotFoundError:
+        return ()
+    return tuple(
+        entry
+        for entry, mode in _entries(root, inventory=inventory)
+        if stat.S_ISDIR(mode) and is_regenerable_bytecode_cache(entry, root=root, inventory=inventory)
+    )
+
+
+def discard_private_bytecode_caches(
+    path: Path, inventory: Mapping[str, str],
+) -> tuple[Path, ...]:
+    """Drop regenerable bytecode caches from a private staging copy before sealing.
+
+    Never call this on a live generation: a replaced live generation takes its
+    cache along through the transaction engine's journaled cleanup.
+    """
+    caches = regenerable_bytecode_caches(path, inventory)
+    for cache in caches:
+        for child in sorted(cache.iterdir()):
+            child.unlink()
+        cache.rmdir()
+    return caches
+
+
 def validate_tree(
     path: Path, *, home: Path, skill: str, member: str,
     inventory: Mapping[str, str] | None,
+    allow_bytecode_caches: bool = False,
 ) -> None:
-    """Refuse foreign paths without changing modes, bytes, or namespace entries."""
+    """Refuse foreign paths without changing modes, bytes, or namespace entries.
+
+    Runtime callers pass ``allow_bytecode_caches`` so a regenerable CPython
+    bytecode cache of the tree's own modules is not reported as foreign.
+    """
     try:
         root_mode = path.lstat().st_mode
     except FileNotFoundError:
@@ -110,9 +216,20 @@ def validate_tree(
     if not stat.S_ISDIR(root_mode):
         return
     entries = _entries(path, inventory=inventory)
+    caches = (
+        {
+            entry
+            for entry, mode in entries
+            if stat.S_ISDIR(mode) and is_regenerable_bytecode_cache(entry, root=path, inventory=inventory)
+        }
+        if allow_bytecode_caches and inventory is not None
+        else set()
+    )
     foreign: list[Path] = []
     special: list[Path] = []
     for entry, mode in entries:
+        if entry in caches or entry.parent in caches:
+            continue
         kind = "directory" if stat.S_ISDIR(mode) else "file"
         if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
             special.append(entry)
@@ -197,13 +314,15 @@ def validate_legacy_runtime(path: Path, *, home: Path) -> None:
         inventory = runtime_inventory(snap_path)
     if inventory is None:
         # Still report a known unsafe entry with its precise removal remedy.
-        validate_tree(path, home=home, skill=skill, member=commit, inventory=None)
+        validate_tree(path, home=home, skill=skill, member=commit, inventory=None,
+                      allow_bytecode_caches=True)
         raise RuntimeInventoryUnavailable(
             f"runtime_inventory_unavailable: skill {skill!r}, member {commit!r}: "
             "the retained source snapshot is missing; restore it from the trusted "
             "source before retrying. The runtime tree has been preserved"
         )
-    validate_tree(path, home=home, skill=skill, member=commit, inventory=inventory)
+    validate_tree(path, home=home, skill=skill, member=commit, inventory=inventory,
+                  allow_bytecode_caches=True)
 
 
 def validate_legacy_store(home: Path) -> None:

@@ -1106,6 +1106,8 @@ def _stage_global_materialization(
         active_scripts = node.active_commands()
         active_builds = installer._active_build_command_names(node)
         active = active_scripts | active_builds
+        if active_scripts:
+            installer.discard_staged_bytecode_caches(staged_home, plan)
         command_names = installer.install_runtime_commands(
             staged_home,
             global_bin_dir(staged_home),

@@ -30,6 +30,8 @@ skill-example/
 
 Не рассчитывайте на доступность агенту после установки файлов README, тестов, файлов сборки, virtualenv, метаданных пакетов или файлов CI.
 
+Скилл не должен писать в этот каталог. Единственное допустимое исключение — байткод-кеш CPython: `__pycache__` только с `.pyc` для собственных модулей runtime не считается посторонней записью и удаляется вместе с поколением runtime. Чтобы кеш вообще не появлялся, запускайте Python в лаунчерах с `python3 -B` или `PYTHONDONTWRITEBYTECODE=1` (см. [Installed runtime is immutable](#installed-runtime-is-immutable)).
+
 ### Чего пакет скилла не делает
 
 - **Не коммитьте собранные бинарники** ни в скилл, ни в билд-репозиторий: они обходят trust-модель целиком (нет идентичности тулчейна, receipt, защищённого кеша). Тип команды `binary` не существует, манифест с ним не установится.
@@ -44,6 +46,20 @@ gets `EACCES` when it writes there; Python imports still work and silently skip
 unwritable `__pycache__` output. Existing installations acquire these modes on
 their next successful install or upgrade. These permissions prevent accidental
 writes; they are not a sandbox against an owner who deliberately changes modes.
+
+CPython bytecode caches are the one tolerated write. A `__pycache__` directory
+that is not part of the runtime inventory, sits in an inventoried runtime
+directory and holds only regular `<module>.<tag>.pyc` or
+`<module>.<tag>.opt-<n>.pyc` files whose `<module>.py` is an inventoried file
+of that same directory is regenerable: install, upgrade, GC and status do not
+report it, and it is discarded together with its generation when csk next
+republishes or removes that generation. This covers runtimes that an earlier
+csk left writable and Windows runtimes, whose permissions csk does not change.
+Anything else in or as `__pycache__` (another file, a subdirectory, a link, a
+cache for a module that is not part of the runtime) is still a foreign entry,
+and agent context directories have no such exception. Launchers should still
+prevent the write, for example `exec python3 -B "$script_dir/main.py" "$@"`, or
+set `PYTHONDONTWRITEBYTECODE=1` as in the venv example below.
 
 Install, replacement, upgrade, removal and GC use the transaction engine.
 Construction copies are private and writable; recorded final modes are applied
