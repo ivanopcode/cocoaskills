@@ -203,9 +203,12 @@ not remove foreign entries automatically.
 
 A `__pycache__` that holds only CPython bytecode for the skill's own modules,
 in its runtime or agent context, is not reported; it leaves with the replaced
-tree. A refusal that names `__pycache__` means it holds something else, such
-as another file, a subdirectory, a link or a cache for a module that is not
-part of that tree.
+tree. csk recognises such a cache by its file names only and never reads its
+bytes, so anything stored as `__pycache__/<module>.<tag>.pyc` is discarded with
+the tree. A refusal that names `__pycache__` means it holds something else,
+such as another file, a subdirectory, a link or a cache for a module that is
+not part of that tree. A Python run killed while writing bytecode can leave
+`__pycache__/<name>.pyc.<digits>`, an interrupted write; remove that file.
 
 Update the skill so it stores environments, caches and mutable state outside
 installed trees. On POSIX, successful publication removes all runtime write

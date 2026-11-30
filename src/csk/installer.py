@@ -4563,15 +4563,34 @@ def discard_staged_context_caches(skills_root: Path) -> None:
 
     Staging copies the live contexts and keeps a current one as its desired
     state, so without this a tolerated cache would be republished, and copied
-    into adapter mirrors. The live context keeps its bytes until replaced.
+    into adapter mirrors. A copy whose cache cannot be removed (for example a
+    read-only ``__pycache__``) is set aside and rebuilt from its snapshot.
+    The live context keeps its bytes until replaced; nothing live is chmodded.
     """
     try:
         children = sorted(skills_root.iterdir())
     except (FileNotFoundError, NotADirectoryError):
         return
     for child in children:
-        if not child.name.startswith("."):
-            published_trees.discard_private_context_caches(child)
+        if child.name.startswith("."):
+            continue
+        published_trees.discard_private_context_caches(child)
+        try:
+            clean = not published_trees.regenerable_bytecode_caches(
+                child, published_trees.context_inventory(child)
+            )
+        except OSError:
+            clean = False
+        if not clean:
+            # Fail closed: a copy that still holds a cache is set aside within
+            # the private staging root, so the context is rebuilt from its
+            # snapshot instead of republishing the cache.
+            aside = skills_root / f".{child.name}.unclean-{os.getpid()}"
+            index = 0
+            while aside.exists() or aside.is_symlink():
+                index += 1
+                aside = skills_root / f".{child.name}.unclean-{os.getpid()}-{index}"
+            child.rename(aside)
 
 
 def discard_staged_bytecode_caches(staged_home: Path, plan: SkillPlan) -> None:

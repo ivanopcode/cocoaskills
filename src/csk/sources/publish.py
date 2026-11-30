@@ -3289,19 +3289,32 @@ def stage_schema2_desired(
         )
         live = project_path / ".agents" / "skills" / name
         if _marker_reusable(live, plan, staged.content_sha256, name=name):
+            reuse = staging_root / "reuse" / name
             try:
-                if staged.context_dir.exists():
-                    shutil.rmtree(staged.context_dir)
-                shutil.copytree(live, staged.context_dir, symlinks=True)
-                # A tolerated live cache is never republished or mirrored.
-                published_trees.discard_private_context_caches(staged.context_dir)
+                reuse.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(live, reuse, symlinks=True)
+                # A tolerated live cache is never republished or mirrored: a
+                # copy that still holds one after the discard is not reused,
+                # and the member is projected afresh from its frozen bytes.
+                published_trees.discard_private_context_caches(reuse)
+                try:
+                    clean = not published_trees.regenerable_bytecode_caches(
+                        reuse, published_trees.context_inventory(reuse)
+                    )
+                except _FS_ERRORS:
+                    clean = False
+                if clean:
+                    if staged.context_dir.exists():
+                        shutil.rmtree(staged.context_dir)
+                    shutil.copytree(reuse, staged.context_dir, symlinks=True)
             except _FS_ERRORS as exc:
                 raise SourceError(
                     CODE_MEMBER_INVALID,
                     f"Skill {name!r} installed state cannot be restaged: {exc}",
                 ) from exc
-            up_to_date.append(name)
-            continue
+            if clean:
+                up_to_date.append(name)
+                continue
         marker = build_marker(plan, installed_at=installed_at)
         try:
             payload = install_marker.serialize_install_marker(marker.to_json())

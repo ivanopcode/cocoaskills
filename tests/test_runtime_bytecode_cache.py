@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import commit_all, make_config, make_project, make_skill_repo, run, write_files, write_skillfile
-from csk import cli, config, gc, installer, locking, manifest, published_trees, status, transactions
+from csk import cli, config, gc, install_marker, installer, locking, manifest, published_trees, status, transactions
 from csk.sources import lock as source_lock, publish
 from csk.sources.package_identity import package_identity_sha256
 
@@ -731,6 +731,15 @@ def run_context_script(context: Path) -> Path:
     return cache
 
 
+def backdate_marker(context: Path) -> bytes:
+    """Give the live marker an older install time, so only reuse can keep these exact bytes."""
+    data = json.loads((context / '.csk-install.json').read_bytes())
+    data['installed_at'] = '2020-01-02T03:04:05Z'
+    raw = install_marker.serialize_install_marker(data)
+    (context / '.csk-install.json').write_bytes(raw)
+    return raw
+
+
 def status_check(capsys) -> tuple[int, str]:
     code = cli.main(['status', 'app', '--check', '--json'])
     output = capsys.readouterr()
@@ -749,9 +758,16 @@ def test_context_cache_does_not_block_install_or_status(context_skill, capsys, c
     caches = [run_context_script(fixture.context)]
     if not fixture.adapter.is_symlink():
         caches.append(run_context_script(fixture.adapter))
+    marker = backdate_marker(fixture.context)
+    if not fixture.adapter.is_symlink():
+        # A copied mirror was written together with its context, so it carries the same marker bytes.
+        assert backdate_marker(fixture.adapter) == marker
     assert_status_clean(capsys)
     assert cli.main([command, 'app']) == 0, capsys.readouterr()
     output = capsys.readouterr().out.splitlines()
+    # Both lanes reuse the current context: its live marker bytes, backdated install time included, are kept.
+    assert (fixture.context / '.csk-install.json').read_bytes() == marker
+    assert (fixture.adapter / '.csk-install.json').read_bytes() == marker
     if fixture.schema == 1:
         # The legacy lane keeps reporting the context as current: only its staged copy dropped the cache.
         assert any(line.startswith('app: reader ') and line.endswith(' up-to-date') for line in output), output
@@ -866,3 +882,110 @@ def test_global_context_cache_does_not_block_install_or_status(monkeypatch, tmp_
     assert cli.main(['global', 'install']) == 1
     output = capsys.readouterr()
     assert 'runtime_tree_modified' in output.out + output.err and remedy_command(cache) in output.out + output.err
+
+
+
+
+# Fail closed: a live context cache made read-only (by a user or tool) cannot be discarded from the private copy, so the
+# context is rebuilt from its source rather than republished or mirrored with the cache; nothing live is chmodded.
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='POSIX directory write permission')
+def test_read_only_context_cache_is_rebuilt_not_republished(context_skill, capsys):
+    fixture = context_skill
+    caches = [run_context_script(fixture.context)]
+    if not fixture.adapter.is_symlink():
+        caches.append(run_context_script(fixture.adapter))
+    for cache in caches:
+        cache.chmod(0o555)
+    if fixture.schema == 1:
+        assert_status_clean(capsys)
+    else:
+        # Schema-2 status stages like install: the copy cannot drop the cache, so the member is not reused and reads as drift.
+        code, output = status_check(capsys)
+        assert code != 0 and 'differ from the lock' in output
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    output = capsys.readouterr().out.splitlines()
+    # The member was projected afresh instead of reused.
+    assert any(line.startswith('app: reader ') and line.endswith(' installed') for line in output), output
+    assert not any(cache.exists() for cache in caches)
+    assert not (fixture.adapter / 'scripts/__pycache__').exists()
+    assert (fixture.context / 'scripts/helper.py').read_text() == 'VALUE = 7\n'
+    assert_status_clean(capsys)
+
+
+# Discarding from a private context copy removes only proven caches (by the copy's own marker) and leaves a markerless copy untouched.
+def test_discard_private_context_caches(context_skill, tmp_path):
+    fixture = context_skill
+    if fixture.adapter_mode != 'auto':
+        pytest.skip('The marker, not the adapter mode, decides')
+    private = tmp_path / 'private'
+    shutil.copytree(fixture.context, private, symlinks=True)
+    proven = write_cache(private / 'scripts', 'helper.cpython-313.pyc', 'helper.cpython-313.opt-1.pyc')
+    unproven = write_cache(private / 'scripts/lib', 'orphan.cpython-313.pyc')
+    assert published_trees.discard_private_context_caches(private) == (proven,)
+    assert not proven.exists() and (unproven / 'orphan.cpython-313.pyc').is_file()
+    markerless = tmp_path / 'markerless'
+    shutil.copytree(fixture.context, markerless, symlinks=True)
+    (markerless / '.csk-install.json').unlink()
+    cache = write_cache(markerless / 'scripts', 'helper.cpython-313.pyc')
+    before = tree_state(markerless)
+    assert published_trees.discard_private_context_caches(markerless) == ()
+    assert tree_state(markerless) == before and cache.is_dir()
+
+
+# A nested context cache (scripts/lib/__pycache__) written by CPython keeps install and status clean and leaves with the context.
+def test_nested_context_cache_through_install_and_status(context_skill, capsys):
+    fixture = context_skill
+    if fixture.adapter_mode != 'auto':
+        pytest.skip('Adapter copies are covered by the context witness')
+    nested = compile_cache(fixture.context / 'scripts/lib/util.py', '', 1)
+    top = run_context_script(fixture.context)
+    assert_status_clean(capsys)
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert not nested.exists() and not top.exists()
+    assert_status_clean(capsys)
+
+
+# A context cache file hard-linked to a file outside the tree is accepted; replacing the context leaves the outside inode intact.
+def test_hard_linked_context_cache_file_survives_outside(context_skill, tmp_path, capsys):
+    fixture = context_skill
+    if fixture.adapter_mode != 'auto':
+        pytest.skip('One adapter mode suffices for the inode property')
+    cache = run_context_script(fixture.context)
+    victim = sorted(cache.iterdir())[0]
+    outside = tmp_path / 'outside.pyc'
+    outside.write_bytes(victim.read_bytes())
+    outside.chmod(0o640)
+    victim.unlink()
+    link_or_skip(outside, victim)
+    before = (outside.read_bytes(), stat.S_IMODE(outside.stat().st_mode))
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert not cache.exists()
+    # Only the tree's name of the inode is gone: the outside file keeps its bytes and mode.
+    assert (outside.read_bytes(), stat.S_IMODE(outside.stat().st_mode)) == before
+    assert outside.stat().st_nlink == 1
+
+
+# A foreign file in a copied adapter mirror's cache is refused by the mirror's own marker with today's remedy; removing it installs again.
+def test_adapter_mirror_foreign_cache_entry_still_refuses(context_skill, capsys):
+    fixture = context_skill
+    if fixture.adapter.is_symlink():
+        pytest.skip('Only a copied mirror carries its own marker')
+    cache = run_context_script(fixture.adapter)
+    (cache / 'notes.txt').write_text('state')
+    if fixture.schema == 2:
+        # Schema-2 status compares copied mirrors; legacy status never reads adapters.
+        assert status_check(capsys)[0] != 0
+    roots = (fixture.project / '.agents', fixture.project / '.codex', fixture.home)
+    before = tree_state(*roots)
+    assert cli.main(['install', 'app']) == 1
+    output = capsys.readouterr()
+    diagnostic = output.out + output.err
+    assert 'runtime_tree_modified' in diagnostic and remedy_command(cache) in diagnostic
+    assert tree_state(*roots) == before
+    (cache / 'notes.txt').unlink()
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert not cache.exists()
+    assert_status_clean(capsys)

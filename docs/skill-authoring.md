@@ -59,7 +59,9 @@ Windows runtimes, whose permissions csk does not change, and agent contexts
 a command-less skill ships `scripts/` in its context, and an agent may run them
 from there. Anything else in or as `__pycache__` (another file, a
 subdirectory, a link, a cache for a module that is not part of the tree) is
-still a foreign entry. Launchers should still prevent the write, for example
+still a foreign entry. csk recognises a cache by its file names only and never
+reads its bytes, so anything stored as `__pycache__/<module>.<tag>.pyc` is
+discarded with the tree. Launchers should still prevent the write, for example
 `exec python3 -B "$script_dir/main.py" "$@"`, or set `PYTHONDONTWRITEBYTECODE=1`
 as in the venv example below.
 
