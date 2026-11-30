@@ -42,6 +42,7 @@ SKILL_FILES = {
     'scripts/tool': '#!/bin/sh\nprintf original\n',
     'scripts/main.py': 'import helper\nprint(helper.VALUE)\n',
     'scripts/helper.py': 'VALUE = 7\n',
+    'scripts/helper.tool.py': 'VALUE = 3\n',
     'scripts/lib/util.py': 'VALUE = 1\n',
 }
 
@@ -109,13 +110,17 @@ def sealed(root: Path) -> bool:
     return all(not path.lstat().st_mode & 0o222 for path in (root, *root.rglob('*')))
 
 
-# CPython's cache names (cache-tag shaped <tag>, decimal opt level) map back to their module; every other spelling is not a cache file.
+# Cache names read right to left (.pyc, optional decimal opt level, one cache-tag shaped <tag>) map back to their module, dotted stems included; every other spelling is not a cache file.
 @pytest.mark.parametrize('name, source', [
     ('main.cpython-313.pyc', 'main.py'),
     ('main.cpython-313.opt-1.pyc', 'main.py'),
     ('main.cpython-314.opt-2.pyc', 'main.py'),
     ('main.pypy310.pyc', 'main.py'),
     ('main.cpython-313t.pyc', 'main.py'),
+    ('helper.tool.cpython-313.pyc', 'helper.tool.py'),
+    ('helper.tool.cpython-313.opt-1.pyc', 'helper.tool.py'),
+    ('pkg.main.cpython-313.pyc', 'pkg.main.py'),
+    ('main.cpython-313.opt1.pyc', 'main.cpython-313.py'),
     ('main.pyc', None),
     ('main.telemetry.pyc', None),
     ('main.Cpython-313.pyc', None),
@@ -125,15 +130,54 @@ def sealed(root: Path) -> bool:
     ('main.cpython-313.PYC', None),
     ('main.cpython-313.opt-.pyc', None),
     ('main.cpython-313.opt-x.pyc', None),
-    ('main.cpython-313.opt1.pyc', None),
     ('main.cpython-313.pyc.4398046511104', None),
     ('.cpython-313.pyc', None),
     ('main..pyc', None),
-    ('pkg.main.cpython-313.pyc', None),
+    ('a..cpython-313.pyc', None),
+    ('.a.cpython-313.pyc', None),
+    ('x.cpython-313.opt-.pyc', None),
+    ('main.opt-1.pyc', None),
     ('notes.txt', None),
 ])
 def test_bytecode_cache_source_names(name, source):
     assert published_trees.bytecode_cache_source(name) == source
+
+
+# Every name the running CPython derives for a module, plain or optimized, dotted or not, maps back to that module.
+@pytest.mark.parametrize('module', ['main.py', 'helper.tool.py', 'a.b.c.py', 'x_1.py'])
+@pytest.mark.parametrize('optimization', ['', 1, 2])
+def test_bytecode_cache_source_inverts_cpython_names(module, optimization):
+    cache = Path(importlib.util.cache_from_source(module, optimization=optimization))
+    assert cache.parent.name == '__pycache__'
+    assert published_trees.bytecode_cache_source(cache.name) == module
+
+
+# A dotted module's cache is regenerable only beside that inventoried module; a dotted stem without its .py stays foreign.
+def test_dotted_module_cache_is_tolerated_beside_its_module(tmp_path):
+    inventory = {**INVENTORY, 'scripts/helper.tool.py': 'file'}
+    root = tmp_path / 'generation'
+    build_tree(root, inventory)
+    cache = write_cache(root / 'scripts', 'helper.tool.cpython-313.pyc', 'helper.tool.cpython-313.opt-1.pyc',
+                        'main.cpython-313.pyc')
+    assert published_trees.regenerable_bytecode_caches(root, inventory) == (cache,)
+    validate(root, inventory, allow=True)
+    (cache / 'helper.other.cpython-313.pyc').write_bytes(b'\x00cached bytecode')
+    assert published_trees.regenerable_bytecode_caches(root, inventory) == ()
+    assert remedy_command(cache) in refusal(root, inventory, allow=True)
+
+
+# Discarding never touches a __pycache__ the inventory lists: a shipped cache is source, not a regenerable one.
+def test_discard_leaves_a_shipped_cache_untouched(tmp_path):
+    inventory = {**INVENTORY, 'scripts/__pycache__': 'directory',
+                 'scripts/__pycache__/main.cpython-313.pyc': 'file'}
+    root = tmp_path / 'generation'
+    build_tree(root, inventory)
+    shipped = root / 'scripts/__pycache__/main.cpython-313.pyc'
+    before = tree_state(root)
+    assert published_trees.discard_private_bytecode_caches(root, inventory) == ()
+    assert tree_state(root) == before and shipped.is_file()
+    # Positive control: the same tree with the cache not inventoried is discarded.
+    assert published_trees.discard_private_bytecode_caches(root, INVENTORY) == (shipped.parent,)
 
 
 # Caches of inventoried sibling modules are exactly what runtime validation exempts; today's validation refuses the same tree.
@@ -511,15 +555,37 @@ def test_gc_collects_cached_generation(cached_runtime):
     assert not fixture.runtime.exists()
 
 
+def compile_cache(source: Path, *optimizations: int | str) -> Path:
+    """Let CPython write a module's caches at its own cache paths, keeping the parent's sealed mode."""
+    directory = source.parent
+    mode = stat.S_IMODE(directory.lstat().st_mode)
+    directory.chmod(mode | stat.S_IRWXU)
+    for optimization in optimizations or ('',):
+        level = -1 if optimization == '' else int(optimization)
+        py_compile.compile(str(source), cfile=importlib.util.cache_from_source(str(source), optimization=optimization),
+                           optimize=level, doraise=True)
+    directory.chmod(mode)
+    return directory / '__pycache__'
+
+
 def compile_nested_cache(runtime: Path) -> Path:
-    """Let CPython write the cache of a nested module, keeping the sealed parent modes."""
-    lib = runtime / 'scripts/lib'
-    mode = stat.S_IMODE(lib.lstat().st_mode)
-    lib.chmod(mode | stat.S_IRWXU)
-    source = lib / 'util.py'
-    py_compile.compile(str(source), cfile=importlib.util.cache_from_source(str(source)), doraise=True)
-    lib.chmod(mode)
-    return lib / '__pycache__'
+    return compile_cache(runtime / 'scripts/lib/util.py')
+
+
+# A cache CPython writes for a dotted module file (as importlib loads it) blocks neither schema-2 status nor install/upgrade.
+@pytest.mark.parametrize('command', ['install', 'upgrade'])
+def test_dotted_module_cache_does_not_block(cached_runtime, capsys, command):
+    fixture = cached_runtime
+    cache = compile_cache(fixture.runtime / 'scripts/helper.tool.py', '', 1)
+    assert sorted(path.name for path in cache.iterdir()) == sorted(
+        Path(importlib.util.cache_from_source('helper.tool.py', optimization=level)).name for level in ('', 1))
+    if fixture.commit is None:
+        assert_status_clean(capsys)
+    assert cli.main([command, 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert not cache.exists() and (fixture.runtime / 'scripts/helper.tool.py').read_text() == 'VALUE = 3\n'
+    if os.name == 'posix':
+        assert sealed(fixture.runtime)
 
 
 # Schema-2 status stays current with caches (also nested) in an intact generation and still reports a foreign file in one as drift; legacy status never reads runtime bytes.
@@ -599,7 +665,7 @@ def test_staged_copy_discards_only_regenerable_caches(tmp_path):
     assert not cache.exists()
     # Negative control: a __pycache__ that is not a regenerable cache is left for preflight to refuse.
     assert (foreign / 'helper.cpython-313.pyc').is_file()
-    assert sorted(path.name for path in (staged / 'scripts').iterdir()) == ['data', 'helper.py', 'lib', 'main.py', 'tool']
+    assert sorted(path.name for path in (staged / 'scripts').iterdir()) == ['data', 'helper.py', 'helper.tool.py', 'lib', 'main.py', 'tool']
     absent = SimpleNamespace(decl=plan.decl, resolved=SimpleNamespace(commit='b' * 40), snapshot=tmp_path / 'missing')
     installer.discard_staged_bytecode_caches(staged_home, absent)
     assert not (staged_home / 'runtime/writer' / ('b' * 40)).exists()

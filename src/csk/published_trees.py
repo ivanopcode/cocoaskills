@@ -105,20 +105,26 @@ def bytecode_cache_source(name: str) -> str | None:
     """Return the ``<stem>.py`` a CPython bytecode cache file name belongs to.
 
     Only ``<stem>.<tag>.pyc`` and ``<stem>.<tag>.opt-<n>.pyc`` qualify, the
-    names CPython's import system writes into ``__pycache__`` and maps back to
-    ``<stem>.py``: ``<stem>`` is non-empty and dot-free, ``<tag>`` has the
-    shape of an implementation cache tag (a lowercase letter, then lowercase
-    letters, digits or hyphens, with at least one digit, such as
-    ``cpython-313`` or ``pypy310``) and ``<n>`` is decimal.
+    names CPython's import system writes into ``__pycache__`` for
+    ``<stem>.py``. The name is read right to left: ``.pyc``, then an optional
+    ``.opt-<n>`` with decimal ``<n>``, then exactly one ``<tag>`` shaped like
+    an implementation cache tag (a lowercase letter, then lowercase letters,
+    digits or hyphens, with at least one digit, such as ``cpython-313`` or
+    ``pypy310``). Everything left is ``<stem>``: non-empty, and it may contain
+    dots (a module file such as ``helper.tool.py``) but no empty component.
     """
-    parts = name.split(".")
-    if len(parts) not in (3, 4) or parts[-1] != "pyc" or not parts[0]:
+    if not name.endswith(".pyc"):
         return None
-    if _BYTECODE_TAG.fullmatch(parts[1]) is None:
+    rest = name[: -len(".pyc")]
+    head, separator, last = rest.rpartition(".")
+    if separator and _BYTECODE_OPTIMIZATION.fullmatch(last) is not None:
+        rest = head
+    stem, separator, tag = rest.rpartition(".")
+    if not separator or _BYTECODE_TAG.fullmatch(tag) is None:
         return None
-    if len(parts) == 4 and _BYTECODE_OPTIMIZATION.fullmatch(parts[2]) is None:
+    if not all(stem.split(".")):
         return None
-    return parts[0] + ".py"
+    return stem + ".py"
 
 
 def _reparse_point(info: os.stat_result) -> bool:
