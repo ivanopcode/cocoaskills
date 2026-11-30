@@ -850,7 +850,7 @@ def test_basic_status_fallback_ignores_context_cache(context_skill):
     assert status._basic_skill_status(fixture.cfg, skills_root, decl).label == 'content-drift'
 
 
-# A global command-less skill run from its global context installs again with a clean global status; a foreign file in the cache still refuses.
+# A global command-less skill run from its global context (also with a read-only cache) installs again with a clean global status; a foreign file in the cache still refuses.
 def test_global_context_cache_does_not_block_install_or_status(monkeypatch, tmp_path, capsys):
     project = make_project(tmp_path)
     skills = tmp_path / 'skills'
@@ -876,6 +876,16 @@ def test_global_context_cache_does_not_block_install_or_status(monkeypatch, tmp_
     assert not cache.exists() and (context / 'scripts/helper.py').is_file()
     assert cli.main(['global', 'status', '--check', '--json']) == 0, capsys.readouterr()
     cache = run_context_script(context)
+    if os.name == 'posix' and os.geteuid() != 0:
+        # A read-only global cache is dropped from the private copy as well; the live tree keeps its modes until replaced.
+        cache.chmod(0o555)
+        capsys.readouterr()
+        assert cli.main(['global', 'status', '--check', '--json']) == 0, capsys.readouterr()
+        assert cli.main(['global', 'install']) == 0, capsys.readouterr()
+        output = capsys.readouterr().out.splitlines()
+        assert any(line.startswith('global: reader ') and line.endswith(' up-to-date') for line in output), output
+        assert not cache.exists()
+        cache = run_context_script(context)
     (cache / 'notes.txt').write_text('state')
     capsys.readouterr()
     assert cli.main(['global', 'status', '--check', '--json']) != 0
@@ -886,27 +896,68 @@ def test_global_context_cache_does_not_block_install_or_status(monkeypatch, tmp_
 
 
 
-# Fail closed: a live context cache made read-only (by a user or tool) cannot be discarded from the private copy, so the
-# context is rebuilt from its source rather than republished or mirrored with the cache; nothing live is chmodded.
+def record_chmods(monkeypatch) -> list[str]:
+    """Record every path os.chmod is asked to change, delegating to the real call."""
+    seen: list[str] = []
+    native_chmod = os.chmod
+
+    def recording_chmod(path, mode, *args, **kwargs):
+        seen.append(os.fspath(path))
+        return native_chmod(path, mode, *args, **kwargs)
+    monkeypatch.setattr(os, 'chmod', recording_chmod)
+    return seen
+
+
+# A read-only live context cache (left by a user or tool) is dropped from the private copy only: the context is reused
+# with its marker bytes, nothing is republished or mirrored, and csk never changes a mode in the live tree.
 @pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='POSIX directory write permission')
-def test_read_only_context_cache_is_rebuilt_not_republished(context_skill, capsys):
+def test_read_only_context_cache_is_discarded_from_the_private_copy(context_skill, capsys, monkeypatch):
     fixture = context_skill
     caches = [run_context_script(fixture.context)]
     if not fixture.adapter.is_symlink():
         caches.append(run_context_script(fixture.adapter))
+    marker = backdate_marker(fixture.context)
+    if not fixture.adapter.is_symlink():
+        assert backdate_marker(fixture.adapter) == marker
+    live = {os.fspath(path) for cache in caches for path in (cache, *cache.iterdir())}
     for cache in caches:
         cache.chmod(0o555)
+    chmods = record_chmods(monkeypatch)
+    assert_status_clean(capsys)
+    assert all(stat.S_IMODE(cache.lstat().st_mode) == 0o555 for cache in caches)
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert not live & set(chmods)
+    # Reused, not rebuilt: the backdated live marker bytes survive.
+    assert (fixture.context / '.csk-install.json').read_bytes() == marker
+    assert not any(cache.exists() for cache in caches)
+    assert not (fixture.adapter / 'scripts/__pycache__').exists()
+    assert_status_clean(capsys)
+
+
+# Fail closed: when even the private copy cannot drop its cache (an unwritable parent directory), that copy is never
+# published; the context is rebuilt or projected afresh from its source and no __pycache__ reaches the context or mirror.
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='POSIX directory write permission')
+def test_unremovable_private_cache_falls_back_to_a_fresh_context(context_skill, capsys):
+    fixture = context_skill
+    run_context_script(fixture.context)
+    trees = [fixture.context]
+    if not fixture.adapter.is_symlink():
+        run_context_script(fixture.adapter)
+        trees.append(fixture.adapter)
+    for tree in trees:
+        (tree / 'scripts').chmod(0o555)
     if fixture.schema == 1:
         assert_status_clean(capsys)
     else:
-        # Schema-2 status stages like install: the copy cannot drop the cache, so the member is not reused and reads as drift.
+        # Schema-2 status stages like install: the copy keeps its cache, so the member is not reused and reads as drift.
         code, output = status_check(capsys)
         assert code != 0 and 'differ from the lock' in output
     assert cli.main(['install', 'app']) == 0, capsys.readouterr()
     output = capsys.readouterr().out.splitlines()
     # The member was projected afresh instead of reused.
     assert any(line.startswith('app: reader ') and line.endswith(' installed') for line in output), output
-    assert not any(cache.exists() for cache in caches)
+    assert not (fixture.context / 'scripts/__pycache__').exists()
     assert not (fixture.adapter / 'scripts/__pycache__').exists()
     assert (fixture.context / 'scripts/helper.py').read_text() == 'VALUE = 7\n'
     assert_status_clean(capsys)

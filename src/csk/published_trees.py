@@ -216,10 +216,13 @@ def discard_private_bytecode_caches(
 ) -> tuple[Path, ...]:
     """Drop regenerable bytecode caches from a private staging copy before sealing.
 
-    Only the files the predicate proved are unlinked. A cache that cannot be
-    removed completely, including one that gained another entry, stays in
-    place for the shared predicate to judge. Never call this on a live
-    generation: a replaced live generation takes its cache along through the
+    Only the files the predicate proved are unlinked. Copies keep modes, so a
+    proven ``__pycache__`` directory first gains owner write and search in
+    the copy, and on Windows a proven read-only file with no other link loses
+    its read-only attribute; nothing else changes mode. A cache that still
+    cannot be removed completely, including one that gained another entry,
+    stays in place for the shared predicate to judge. Never call this on a
+    live tree: a replaced live tree takes its cache along through the
     transaction engine's journaled cleanup.
     """
     try:
@@ -229,6 +232,7 @@ def discard_private_bytecode_caches(
     removed: list[Path] = []
     for cache, files in proven:
         try:
+            _grant_private_cache_removal(cache, files)
             for file in files:
                 file.unlink()
             cache.rmdir()
@@ -236,6 +240,21 @@ def discard_private_bytecode_caches(
             continue
         removed.append(cache)
     return tuple(removed)
+
+
+def _grant_private_cache_removal(cache: Path, files: tuple[Path, ...]) -> None:
+    mode = stat.S_IMODE(cache.lstat().st_mode)
+    wanted = mode | stat.S_IWUSR | stat.S_IXUSR
+    if wanted != mode:
+        cache.chmod(wanted)
+    if os.name != "nt":
+        # POSIX unlink needs only the directory's write and search bits.
+        return
+    for file in files:
+        info = file.lstat()
+        # Another link would share the attribute change; leave that file in place.
+        if not info.st_mode & stat.S_IWRITE and info.st_nlink == 1:
+            file.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
 
 
 def validate_tree(
