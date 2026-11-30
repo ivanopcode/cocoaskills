@@ -4998,6 +4998,15 @@ def _installed_context_files(installed_dir: Path) -> tuple[str, ...]:
         info = path.lstat()
         if stat.S_ISLNK(info.st_mode):
             raise ValueError(f"installed content contains a link: {path}")
+        if stat.S_ISDIR(info.st_mode):
+            # rglob silently skips a directory it cannot list; such a tree is
+            # never reported as matching its marker.
+            try:
+                with os.scandir(path):
+                    pass
+            except OSError as exc:
+                raise ValueError(f"installed content cannot be listed: {path}: {exc}") from exc
+            continue
         if stat.S_ISREG(info.st_mode):
             relative = path.relative_to(installed_dir).as_posix()
             if relative != ".csk-install.json":

@@ -266,6 +266,47 @@ def test_discard_skips_a_cache_swapped_after_the_proof(tmp_path, monkeypatch):
     assert victim.read_bytes() == b'outside bytes'
 
 
+@pytest.fixture
+def windows_thaw(monkeypatch):
+    """Drive the path-based removal that clears read-only file attributes, as on Windows, on every OS."""
+    monkeypatch.setattr(published_trees, '_DIR_FD_REMOVAL', False)
+    monkeypatch.setattr(published_trees, '_CLEARS_READ_ONLY_FILES', True)
+
+
+# The Windows thaw clears a read-only proven file only while it is still a regular file with no other link; a hard-linked
+# or swapped file is left untouched (no attribute change behind the link) and the cache stays for the backstop.
+@pytest.mark.parametrize('shape', ['single', 'hard-linked', 'swapped'])
+def test_windows_thaw_of_read_only_cache_files(tmp_path, monkeypatch, windows_thaw, shape):
+    root = tmp_path / 'generation'
+    build_tree(root, INVENTORY)
+    cache = write_cache(root / 'scripts', 'main.cpython-313.pyc')
+    proven = cache / 'main.cpython-313.pyc'
+    outside = tmp_path / 'outside.pyc'
+    outside.write_bytes(b'outside bytes')
+    outside.chmod(0o444)
+    if shape == 'hard-linked':
+        proven.unlink()
+        link_or_skip(outside, proven)
+    else:
+        proven.chmod(0o444)
+    if shape == 'swapped':
+        native_proof = published_trees._proven_bytecode_caches
+
+        def swapping_proof(*args, **kwargs):
+            proof = native_proof(*args, **kwargs)
+            proven.unlink()
+            symlink_or_skip(proven, outside)
+            return proof
+        monkeypatch.setattr(published_trees, '_proven_bytecode_caches', swapping_proof)
+    removed = published_trees.discard_private_bytecode_caches(root, INVENTORY)
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o444 and outside.read_bytes() == b'outside bytes'
+    if shape == 'single':
+        # Positive control: an ordinary read-only proven file is cleared and the cache discarded.
+        assert removed == (cache,) and not cache.exists()
+    else:
+        assert removed == () and os.path.lexists(proven)
+
+
 # A hard-linked cache file is accepted as a regular file; discarding the private copy unlinks only its staged name.
 def test_hard_linked_cache_file_is_accepted_and_only_its_name_is_unlinked(tmp_path):
     root = tmp_path / 'generation'
@@ -941,6 +982,22 @@ def record_chmods(monkeypatch) -> list[str]:
     return seen
 
 
+def assert_no_live_chmod(chmods: list[str], *roots: Path) -> None:
+    """Below the live roots only the transaction engine's own entries may change mode.
+
+    Its desired copy and the retired tree it cleans up are renamed out of the
+    live namespace (``.csk-txn-*``); descriptor-based changes act on opened
+    private directories.
+    """
+    for target in chmods:
+        if target.startswith('fd:'):
+            continue
+        path = Path(target)
+        for root in roots:
+            if path == root or root in path.parents:
+                assert any(part.startswith('.csk-txn-') for part in path.relative_to(root).parts), target
+
+
 # A read-only live context cache (left by a user or tool) is dropped from the private copy only: the context is reused
 # with its marker bytes, nothing is republished or mirrored, and csk never changes a mode in the live tree.
 @pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='POSIX directory write permission')
@@ -961,6 +1018,7 @@ def test_read_only_context_cache_is_discarded_from_the_private_copy(context_skil
     assert cli.main(['install', 'app']) == 0, capsys.readouterr()
     capsys.readouterr()
     assert not live & set(chmods)
+    assert_no_live_chmod(chmods, fixture.project, fixture.home)
     # Reused, not rebuilt: the backdated live marker bytes survive.
     assert (fixture.context / '.csk-install.json').read_bytes() == marker
     assert not any(cache.exists() for cache in caches)
@@ -1122,3 +1180,52 @@ def test_unclean_staged_generation_is_rebuilt_from_its_snapshot(cached_runtime, 
     assert (fixture.runtime / 'scripts/helper.py').read_text() == 'VALUE = 7\n'
     if os.name == 'posix':
         assert sealed(fixture.runtime)
+
+
+
+
+@pytest.fixture
+def unreadable(request):
+    """Make a directory unlistable for one test and restore it for cleanup."""
+    paths: list[Path] = []
+
+    def seal(path: Path) -> Path:
+        path.chmod(0o000)
+        paths.append(path)
+        return path
+    yield seal
+    for path in paths:
+        if os.path.lexists(path):
+            path.chmod(0o755)
+
+
+# An uninspectable cache (an unlistable __pycache__) is never proven and never reads as clean: status compares in full
+# and reports it, install refuses with a coded error and deletes nothing.
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='POSIX directory read permission')
+def test_uninspectable_context_cache_never_reads_as_clean(context_skill, capsys, unreadable):
+    fixture = context_skill
+    if fixture.adapter_mode != 'auto':
+        pytest.skip('One adapter mode suffices for the status and install verdicts')
+    cache = unreadable(run_context_script(fixture.context))
+    code, output = status_check(capsys)
+    assert code != 0, output
+    assert cli.main(['install', 'app']) == 1
+    output = capsys.readouterr()
+    diagnostic = output.out + output.err
+    assert 'generation_unreadable' in diagnostic or 'runtime_tree_modified' in diagnostic, diagnostic
+    assert os.path.lexists(cache)
+
+
+# The same holds for a runtime: install refuses with a coded error; schema-2 status compares the runtime and reports it.
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='POSIX directory read permission')
+def test_uninspectable_runtime_cache_never_reads_as_clean(cached_runtime, capsys, unreadable):
+    fixture = cached_runtime
+    cache = unreadable(run_skill(fixture.runtime, keep_modes=True))
+    if fixture.commit is None:
+        code, output = status_check(capsys)
+        assert code != 0, output
+    assert cli.main(['install', 'app']) == 1
+    output = capsys.readouterr()
+    diagnostic = output.out + output.err
+    assert 'generation_unreadable' in diagnostic or 'runtime_tree_modified' in diagnostic, diagnostic
+    assert os.path.lexists(cache)

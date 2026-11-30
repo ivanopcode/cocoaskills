@@ -247,6 +247,8 @@ _DIR_FD_REMOVAL = (
     and hasattr(os, "O_NOFOLLOW")
     and os.unlink in os.supports_dir_fd
 )
+# Windows refuses to delete a read-only file, so its attribute must be cleared first.
+_CLEARS_READ_ONLY_FILES = os.name == "nt"
 
 
 def _remove_private_cache(cache: Path, files: tuple[Path, ...]) -> bool:
@@ -273,12 +275,28 @@ def _remove_private_cache(cache: Path, files: tuple[Path, ...]) -> bool:
         if wanted != mode:
             cache.chmod(wanted)
         for file in files:
-            file_info = file.lstat()
-            # Another link would share the attribute change; leave that file in place.
-            if os.name == "nt" and not file_info.st_mode & stat.S_IWRITE and file_info.st_nlink == 1:
-                file.chmod(stat.S_IMODE(file_info.st_mode) | stat.S_IWRITE)
+            if _CLEARS_READ_ONLY_FILES and not _prepare_private_cache_file(file):
+                return False
             file.unlink()
     cache.rmdir()
+    return True
+
+
+def _prepare_private_cache_file(file: Path) -> bool:
+    """Let a proven cache file be unlinked, or report that it must stay for the backstop.
+
+    The file must still be what the proof saw: a regular, non-reparse file.
+    A read-only one loses that attribute only while it has no other link,
+    because the change would follow a link (and be shared by a hard link).
+    """
+    info = file.lstat()
+    if not stat.S_ISREG(info.st_mode) or _reparse_point(info):
+        return False
+    if info.st_mode & stat.S_IWRITE:
+        return True
+    if info.st_nlink != 1:
+        return False
+    file.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
     return True
 
 
