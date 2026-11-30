@@ -2911,6 +2911,19 @@ def _validate_runtime_inventory(spec: TargetSpec) -> None:
             inventory=spec.runtime_inventory, allow_bytecode_caches=True,
         )
         return
+    name, snapshot_id, inventory = _stored_runtime_inventory(path)
+    published_trees.validate_tree(
+        path, home=home, skill=name, member=spec.member_identity or snapshot_id,
+        inventory=inventory, allow_bytecode_caches=True,
+    )
+
+
+def _stored_runtime_inventory(path: Path) -> tuple[str, str, dict[str, str]]:
+    """Read a live runtime member's inventory from its stored source record.
+
+    Returns the skill name, the stored snapshot identity and the inventory.
+    """
+    home = path.parents[3]
     record_dir = home / "source-v1" / "snapshots" / path.parent.name / path.name
     record_path = record_dir / "record.json"
     if not record_path.is_file() or record_path.is_symlink():
@@ -2923,10 +2936,7 @@ def _validate_runtime_inventory(spec: TargetSpec) -> None:
         raise SourceError(CODE_SNAPSHOT_UNAVAILABLE, "runtime inventory record names a different member")
     stored = store.lookup_snapshot(home, name, package_key)
     frozen = record_dir / "trees" / stored.snapshot.removeprefix("sha256:")
-    published_trees.validate_tree(
-        path, home=home, skill=name, member=spec.member_identity or stored.snapshot,
-        inventory=published_trees.runtime_inventory(frozen), allow_bytecode_caches=True,
-    )
+    return name, stored.snapshot, published_trees.runtime_inventory(frozen)
 
 
 def digest_live_targets(
@@ -7542,16 +7552,22 @@ def _live_digest_without_bytecode_caches(
 ) -> str:
     """Digest a live published tree as if its regenerable bytecode caches were absent.
 
-    Runtimes use their locked inventory; contexts and copied adapter mirrors
-    use the desired tree's install marker. Such a cache is tolerated by the
-    shared predicate, so it never counts as drift. Every other live
-    difference, and any tree that cannot be inspected, keeps its own digest.
+    Runtimes use their locked inventory, or the stored record the install
+    preflight falls back to; contexts and copied adapter mirrors use the
+    desired tree's install marker. Such a cache is tolerated by the shared
+    predicate, so it never counts as drift. Every other live difference, and
+    any tree that cannot be inspected, keeps its own digest.
     """
-    inventory = (
-        spec.runtime_inventory
-        if spec.target_class == CLASS_RUNTIME
-        else published_trees.context_inventory(wanted)
-    )
+    inventory: Mapping[str, str] | None
+    if spec.target_class == CLASS_RUNTIME:
+        inventory = spec.runtime_inventory
+        if inventory is None:
+            try:
+                inventory = _stored_runtime_inventory(spec.live_path)[2]
+            except Exception:  # noqa: BLE001 - an uninspectable record compares in full
+                return live_digest
+    else:
+        inventory = published_trees.context_inventory(wanted)
     if inventory is None:
         return live_digest
     try:

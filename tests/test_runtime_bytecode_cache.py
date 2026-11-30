@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 import os
+import py_compile
+import importlib.util
 from pathlib import Path
 import shlex
 import shutil
@@ -15,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import commit_all, make_config, make_project, make_skill_repo, run, write_files, write_skillfile
-from csk import cli, config, gc, installer, locking, manifest, published_trees, status
+from csk import cli, config, gc, installer, locking, manifest, published_trees, status, transactions
 from csk.sources import lock as source_lock, publish
 from csk.sources.package_identity import package_identity_sha256
 
@@ -40,6 +42,7 @@ SKILL_FILES = {
     'scripts/tool': '#!/bin/sh\nprintf original\n',
     'scripts/main.py': 'import helper\nprint(helper.VALUE)\n',
     'scripts/helper.py': 'VALUE = 7\n',
+    'scripts/lib/util.py': 'VALUE = 1\n',
 }
 
 
@@ -106,13 +109,18 @@ def sealed(root: Path) -> bool:
     return all(not path.lstat().st_mode & 0o222 for path in (root, *root.rglob('*')))
 
 
-# CPython's cache names map back to their module; every other spelling is not a cache file.
+# CPython's cache names (cache-tag shaped <tag>, decimal opt level) map back to their module; every other spelling is not a cache file.
 @pytest.mark.parametrize('name, source', [
     ('main.cpython-313.pyc', 'main.py'),
     ('main.cpython-313.opt-1.pyc', 'main.py'),
     ('main.cpython-314.opt-2.pyc', 'main.py'),
     ('main.pypy310.pyc', 'main.py'),
+    ('main.cpython-313t.pyc', 'main.py'),
     ('main.pyc', None),
+    ('main.telemetry.pyc', None),
+    ('main.Cpython-313.pyc', None),
+    ('main.cpython_313.pyc', None),
+    ('main.313.pyc', None),
     ('main.cpython-313.py', None),
     ('main.cpython-313.PYC', None),
     ('main.cpython-313.opt-.pyc', None),
@@ -176,6 +184,63 @@ def test_reparse_points_are_not_caches(tmp_path, monkeypatch, reparse):
     monkeypatch.setattr(Path, 'lstat', junction_lstat)
     assert not published_trees.is_regenerable_bytecode_cache(cache, root=root, inventory=INVENTORY)
     assert published_trees.regenerable_bytecode_caches(root, INVENTORY) == ()
+
+
+def link_or_skip(target: Path, link: Path) -> None:
+    try:
+        os.link(target, link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f'hard links unavailable: {exc}')
+
+
+# A hard-linked cache file is accepted as a regular file; discarding the private copy unlinks only its staged name.
+def test_hard_linked_cache_file_is_accepted_and_only_its_name_is_unlinked(tmp_path):
+    root = tmp_path / 'generation'
+    build_tree(root, INVENTORY)
+    cache = write_cache(root / 'scripts')
+    outside = tmp_path / 'outside.pyc'
+    outside.write_bytes(b'\x00shared bytecode')
+    link_or_skip(outside, cache / 'main.cpython-313.pyc')
+    assert outside.stat().st_nlink == 2
+    validate(root, INVENTORY, allow=True)
+    assert published_trees.discard_private_bytecode_caches(root, INVENTORY) == (cache,)
+    assert not cache.exists()
+    assert outside.read_bytes() == b'\x00shared bytecode' and outside.stat().st_nlink == 1
+
+
+# Discarding unlinks only proven files: an entry that appears afterwards survives and the cache stays for the predicate to judge.
+def test_discard_never_removes_an_unproven_entry(tmp_path, monkeypatch):
+    root = tmp_path / 'generation'
+    build_tree(root, INVENTORY)
+    cache = write_cache(root / 'scripts', 'main.cpython-313.pyc', 'main.cpython-313.opt-1.pyc')
+    late = cache / 'notes.txt'
+    native_unlink = Path.unlink
+
+    def racing_unlink(path, *args, **kwargs):
+        if not late.exists():
+            late.write_text('written after the proof')
+        native_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'unlink', racing_unlink)
+    assert published_trees.discard_private_bytecode_caches(root, INVENTORY) == ()
+    assert late.read_text() == 'written after the proof'
+    assert cache.is_dir() and not published_trees.is_regenerable_bytecode_cache(cache, root=root, inventory=INVENTORY)
+
+
+# An unlink failure leaves that cache in place without raising; other caches are still discarded.
+def test_discard_leaves_a_cache_it_cannot_remove(tmp_path, monkeypatch):
+    root = tmp_path / 'generation'
+    build_tree(root, INVENTORY)
+    stuck = write_cache(root / 'scripts', 'main.cpython-313.pyc')
+    other = write_cache(root / 'scripts/lib', 'util.cpython-313.pyc')
+    native_unlink = Path.unlink
+
+    def failing_unlink(path, *args, **kwargs):
+        if path.parent == stuck:
+            raise PermissionError(13, 'simulated', str(path))
+        native_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'unlink', failing_unlink)
+    assert published_trees.discard_private_bytecode_caches(root, INVENTORY) == (other,)
+    assert (stuck / 'main.cpython-313.pyc').is_file() and not other.exists()
 
 
 def _notes(root, outside, inventory):
@@ -362,6 +427,24 @@ def test_cached_runtime_reinstalls_without_cache(cached_runtime, capsys, command
     assert not list((home / 'state/transactions/v1').glob('*.json*'))
 
 
+# A live cache file hard-linked to a file outside the tree is accepted; replacing the generation leaves the outside inode intact.
+def test_hard_linked_live_cache_file_survives_outside(cached_runtime, tmp_path, capsys):
+    fixture = cached_runtime
+    cache = run_skill(fixture.runtime)
+    victim = sorted(cache.iterdir())[0]
+    outside = tmp_path / 'outside.pyc'
+    outside.write_bytes(victim.read_bytes())
+    outside.chmod(0o640)
+    victim.unlink()
+    link_or_skip(outside, victim)
+    before = (outside.read_bytes(), stat.S_IMODE(outside.stat().st_mode))
+    assert cli.main(['install', 'app']) == 0, capsys.readouterr()
+    capsys.readouterr()
+    assert not cache.exists()
+    assert (outside.read_bytes(), stat.S_IMODE(outside.stat().st_mode)) == before
+    assert outside.stat().st_nlink == 1
+
+
 # Selecting a new generation removes the cached old one through journaled cleanup and publishes the new one without a cache.
 def test_upgrade_replaces_cached_generation(cached_runtime, capsys):
     fixture = cached_runtime
@@ -428,21 +511,53 @@ def test_gc_collects_cached_generation(cached_runtime):
     assert not fixture.runtime.exists()
 
 
-# Status stays current with a cache in an otherwise intact generation; schema-2 status still reports a foreign file in it as drift.
+def compile_nested_cache(runtime: Path) -> Path:
+    """Let CPython write the cache of a nested module, keeping the sealed parent modes."""
+    lib = runtime / 'scripts/lib'
+    mode = stat.S_IMODE(lib.lstat().st_mode)
+    lib.chmod(mode | stat.S_IRWXU)
+    source = lib / 'util.py'
+    py_compile.compile(str(source), cfile=importlib.util.cache_from_source(str(source)), doraise=True)
+    lib.chmod(mode)
+    return lib / '__pycache__'
+
+
+# Schema-2 status stays current with caches (also nested) in an intact generation and still reports a foreign file in one as drift; legacy status never reads runtime bytes.
 def test_status_ignores_regenerable_cache(cached_runtime, capsys):
     fixture = cached_runtime
-    assert cli.main(['status', 'app', '--check', '--json']) == 0
-    capsys.readouterr()
+    if fixture.commit is not None:
+        pytest.skip('Legacy status compares no runtime tree, so there is nothing to tolerate')
+    assert_status_clean(capsys)
     cache = run_skill(fixture.runtime, keep_modes=True)
-    assert cli.main(['status', 'app', '--check', '--json']) == 0, capsys.readouterr()
-    capsys.readouterr()
-    assert cache.is_dir()
-    if fixture.commit is None:
-        # Positive control: the schema-2 comparison still sees every non-cache difference.
-        (cache / 'notes.txt').write_text('state')
-        assert cli.main(['status', 'app', '--check', '--json']) != 0
-        output = capsys.readouterr()
-        assert 'differ from the lock' in output.out + output.err
+    nested = compile_nested_cache(fixture.runtime)
+    assert [path.name for path in nested.iterdir()] == [Path(importlib.util.cache_from_source('util.py')).name]
+    assert_status_clean(capsys)
+    assert cache.is_dir() and nested.is_dir()
+    # Positive control: the comparison still sees every non-cache difference, in either cache.
+    for foreign in (cache / 'notes.txt', nested / 'notes.txt'):
+        foreign.write_text('state')
+        code, output = status_check(capsys)
+        assert code != 0 and 'differ from the lock' in output
+        foreign.unlink()
+    assert_status_clean(capsys)
+
+
+# Without a locked inventory, schema-2 status reads the same stored record as the install preflight, so a cache is still not drift.
+def test_status_inventory_falls_back_to_stored_record(cached_runtime):
+    fixture = cached_runtime
+    if fixture.commit is not None:
+        pytest.skip('The stored-record fallback belongs to source-v1 runtimes')
+    clean = transactions.digest_path(fixture.runtime)
+    run_skill(fixture.runtime, keep_modes=True)
+    live = transactions.digest_path(fixture.runtime)
+    assert live != clean
+    spec = publish.TargetSpec(target_class=publish.CLASS_RUNTIME, identifier=f'writer/{fixture.runtime.name}',
+                              live_path=fixture.runtime, kind='entry', staged=None, runtime_inventory=None)
+    assert publish._live_digest_without_bytecode_caches(spec, fixture.runtime, live) == clean
+    # Negative control: a foreign file next to the cache keeps the full live digest.
+    (fixture.runtime / 'scripts/__pycache__/notes.txt').write_text('state')
+    live = transactions.digest_path(fixture.runtime)
+    assert publish._live_digest_without_bytecode_caches(spec, fixture.runtime, live) == live
 
 
 # Global install reuses a cached generation the same way: it is republished sealed and without the cache.
@@ -484,7 +599,7 @@ def test_staged_copy_discards_only_regenerable_caches(tmp_path):
     assert not cache.exists()
     # Negative control: a __pycache__ that is not a regenerable cache is left for preflight to refuse.
     assert (foreign / 'helper.cpython-313.pyc').is_file()
-    assert sorted(path.name for path in (staged / 'scripts').iterdir()) == ['data', 'helper.py', 'main.py', 'tool']
+    assert sorted(path.name for path in (staged / 'scripts').iterdir()) == ['data', 'helper.py', 'lib', 'main.py', 'tool']
     absent = SimpleNamespace(decl=plan.decl, resolved=SimpleNamespace(commit='b' * 40), snapshot=tmp_path / 'missing')
     installer.discard_staged_bytecode_caches(staged_home, absent)
     assert not (staged_home / 'runtime/writer' / ('b' * 40)).exists()

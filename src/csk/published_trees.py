@@ -23,6 +23,7 @@ CODE_RUNTIME_TREE_MODIFIED = "runtime_tree_modified"
 AUTHORING_GUIDE = "https://github.com/ivanopcode/cocoaskills/blob/main/docs/skill-authoring.md"
 BYTECODE_CACHE_DIRECTORY = "__pycache__"
 _BYTECODE_OPTIMIZATION = re.compile(r"opt-[0-9]+")
+_BYTECODE_TAG = re.compile(r"[a-z](?=[a-z0-9-]*[0-9])[a-z0-9-]*")
 
 
 class RuntimeTreeModified(Exception):
@@ -103,12 +104,17 @@ def runtime_inventory_from_files(spec: skillspec.SkillSpec, files: Iterable[str]
 def bytecode_cache_source(name: str) -> str | None:
     """Return the ``<stem>.py`` a CPython bytecode cache file name belongs to.
 
-    Only ``<stem>.<tag>.pyc`` and ``<stem>.<tag>.opt-<n>.pyc`` with non-empty,
-    dot-free ``<stem>`` and ``<tag>`` qualify: the names CPython's import
-    system writes into ``__pycache__`` and maps back to ``<stem>.py``.
+    Only ``<stem>.<tag>.pyc`` and ``<stem>.<tag>.opt-<n>.pyc`` qualify, the
+    names CPython's import system writes into ``__pycache__`` and maps back to
+    ``<stem>.py``: ``<stem>`` is non-empty and dot-free, ``<tag>`` has the
+    shape of an implementation cache tag (a lowercase letter, then lowercase
+    letters, digits or hyphens, with at least one digit, such as
+    ``cpython-313`` or ``pypy310``) and ``<n>`` is decimal.
     """
     parts = name.split(".")
-    if len(parts) not in (3, 4) or parts[-1] != "pyc" or not (parts[0] and parts[1]):
+    if len(parts) not in (3, 4) or parts[-1] != "pyc" or not parts[0]:
+        return None
+    if _BYTECODE_TAG.fullmatch(parts[1]) is None:
         return None
     if len(parts) == 4 and _BYTECODE_OPTIMIZATION.fullmatch(parts[2]) is None:
         return None
@@ -123,6 +129,43 @@ def _reparse_point(info: os.stat_result) -> bool:
     )
 
 
+def _bytecode_cache_files(
+    path: Path, *, root: Path, inventory: Mapping[str, str],
+) -> tuple[Path, ...] | None:
+    """Return the cache files that prove ``path`` a regenerable cache, else None."""
+    if path.name != BYTECODE_CACHE_DIRECTORY:
+        return None
+    try:
+        relative = path.relative_to(root).as_posix()
+        parent = path.parent.relative_to(root).as_posix()
+        info = path.lstat()
+    except (ValueError, OSError):
+        return None
+    if (
+        relative in inventory
+        or inventory.get(parent) != "directory"
+        or not stat.S_ISDIR(info.st_mode)
+        or _reparse_point(info)
+    ):
+        return None
+    proven: list[Path] = []
+    try:
+        for child in sorted(path.iterdir()):
+            child_info = child.lstat()
+            source = bytecode_cache_source(child.name)
+            if (
+                not stat.S_ISREG(child_info.st_mode)
+                or _reparse_point(child_info)
+                or source is None
+                or inventory.get(f"{parent}/{source}") != "file"
+            ):
+                return None
+            proven.append(child)
+    except OSError:
+        return None
+    return tuple(proven)
+
+
 def is_regenerable_bytecode_cache(
     path: Path, *, root: Path, inventory: Mapping[str, str],
 ) -> bool:
@@ -133,41 +176,12 @@ def is_regenerable_bytecode_cache(
     holding only regular cache files whose ``<stem>.py`` is an inventoried
     file of that same directory. Every other shape remains a foreign entry.
     """
-    if path.name != BYTECODE_CACHE_DIRECTORY:
-        return False
-    try:
-        relative = path.relative_to(root).as_posix()
-        parent = path.parent.relative_to(root).as_posix()
-        info = path.lstat()
-    except (ValueError, OSError):
-        return False
-    if (
-        relative in inventory
-        or inventory.get(parent) != "directory"
-        or not stat.S_ISDIR(info.st_mode)
-        or _reparse_point(info)
-    ):
-        return False
-    try:
-        for child in path.iterdir():
-            child_info = child.lstat()
-            source = bytecode_cache_source(child.name)
-            if (
-                not stat.S_ISREG(child_info.st_mode)
-                or _reparse_point(child_info)
-                or source is None
-                or inventory.get(f"{parent}/{source}") != "file"
-            ):
-                return False
-    except OSError:
-        return False
-    return True
+    return _bytecode_cache_files(path, root=root, inventory=inventory) is not None
 
 
-def regenerable_bytecode_caches(
+def _proven_bytecode_caches(
     root: Path, inventory: Mapping[str, str] | None,
-) -> tuple[Path, ...]:
-    """List a tree's regenerable bytecode caches; without an inventory there are none."""
+) -> tuple[tuple[Path, tuple[Path, ...]], ...]:
     if inventory is None:
         return ()
     try:
@@ -175,11 +189,20 @@ def regenerable_bytecode_caches(
             return ()
     except FileNotFoundError:
         return ()
-    return tuple(
-        entry
-        for entry, mode in _entries(root, inventory=inventory)
-        if stat.S_ISDIR(mode) and is_regenerable_bytecode_cache(entry, root=root, inventory=inventory)
-    )
+    proven: list[tuple[Path, tuple[Path, ...]]] = []
+    for entry, mode in _entries(root, inventory=inventory):
+        if stat.S_ISDIR(mode):
+            files = _bytecode_cache_files(entry, root=root, inventory=inventory)
+            if files is not None:
+                proven.append((entry, files))
+    return tuple(proven)
+
+
+def regenerable_bytecode_caches(
+    root: Path, inventory: Mapping[str, str] | None,
+) -> tuple[Path, ...]:
+    """List a tree's regenerable bytecode caches; without an inventory there are none."""
+    return tuple(cache for cache, _files in _proven_bytecode_caches(root, inventory))
 
 
 def discard_private_bytecode_caches(
@@ -187,15 +210,26 @@ def discard_private_bytecode_caches(
 ) -> tuple[Path, ...]:
     """Drop regenerable bytecode caches from a private staging copy before sealing.
 
-    Never call this on a live generation: a replaced live generation takes its
-    cache along through the transaction engine's journaled cleanup.
+    Only the files the predicate proved are unlinked. A cache that cannot be
+    removed completely, including one that gained another entry, stays in
+    place for the shared predicate to judge. Never call this on a live
+    generation: a replaced live generation takes its cache along through the
+    transaction engine's journaled cleanup.
     """
-    caches = regenerable_bytecode_caches(path, inventory)
-    for cache in caches:
-        for child in sorted(cache.iterdir()):
-            child.unlink()
-        cache.rmdir()
-    return caches
+    try:
+        proven = _proven_bytecode_caches(path, inventory)
+    except OSError:
+        return ()
+    removed: list[Path] = []
+    for cache, files in proven:
+        try:
+            for file in files:
+                file.unlink()
+            cache.rmdir()
+        except OSError:
+            continue
+        removed.append(cache)
+    return tuple(removed)
 
 
 def validate_tree(
@@ -304,9 +338,9 @@ def bytecode_cache_files(root: Path, inventory: Mapping[str, str] | None) -> fro
     """
     try:
         return frozenset(
-            child.relative_to(root).as_posix()
-            for cache in regenerable_bytecode_caches(root, inventory)
-            for child in cache.iterdir()
+            file.relative_to(root).as_posix()
+            for _cache, files in _proven_bytecode_caches(root, inventory)
+            for file in files
         )
     except OSError:
         return frozenset()
