@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-01
+
 ### Fixed
 
 - Tolerate CPython bytecode caches in installed runtime trees, agent contexts
@@ -23,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left writable, Windows runtimes and contexts are no longer blocked by a
   skill run. Any other entry, including any other content in or as
   `__pycache__`, is still refused with the same remedy.
+- `status` no longer reports an installed context as current when one of its
+  directories cannot be listed; it reports an error instead.
 
 ## [0.24.0] - 2026-11-25
 
