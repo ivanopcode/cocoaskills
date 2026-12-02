@@ -1,0 +1,516 @@
+import hashlib
+import json
+import os
+
+import pytest
+
+from conftest import make_project
+from csk import cli, config, hook_trust, status
+
+
+def machine(tmp_path, monkeypatch, user=None, system=None):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    user_path = home / "config.json"
+    system_path = tmp_path / "organization.json"
+    project = make_project(tmp_path, "demo")
+    (project / "Skillfile.json").write_text('{"schema_version":1,"skills":[]}')
+    monkeypatch.setenv("CSK_CONFIG", str(user_path))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(system_path))
+    if user is not None:
+        user_path.write_text(json.dumps({"schema_version": 1, "projects": {"demo": {"path": str(project)}},
+                                         "skills_root": str(home / "skills"), **user}))
+    if system is not None:
+        system_path.write_text(json.dumps({"schema_version": 1, **system}))
+    return home, project
+
+
+# U11-p1: defaults, explicit defaults, unlocked inherited settings, and locks have distinct sources.
+@pytest.mark.parametrize(("user", "system", "audit", "registry", "allowlist"), [
+    (None, None, ("advisory", "profile"), ("advisory", "profile"), (0, "profile")),
+    ({"audit": {"mode": "advisory"}, "allowed_sources": []}, None,
+     ("advisory", "explicit"), ("advisory", "profile"), (0, "explicit")),
+    ({}, {"audit": {"registry_policy": "strict"}, "allowed_sources": ["example/repo"]},
+     ("advisory", "profile"), ("strict", "explicit"), (1, "explicit")),
+    ({"audit": {"mode": "advisory"}}, {"locked": ["audit", "allowed_sources"],
+     "audit": {"mode": "strict"}, "allowed_sources": []},
+     ("strict", "lock"), ("advisory", "profile"), (0, "lock")),
+])
+def test_posture_sources(tmp_path, monkeypatch, user, system, audit, registry, allowlist):
+    home, _ = machine(tmp_path, monkeypatch, user, system)
+    before = list(home.iterdir())
+    rows = status.security_posture_rows(config.load_config())
+    assert [(r["gate"],r["value"],r["source"]) for r in rows] == [
+        ("security_posture","permissive","profile"), ("hook-trust","A-warning","shipped"),
+        ("registry-policy", *registry), ("audit-mode", *audit), ("source-allowlist", *allowlist),
+    ]
+    assert list(home.iterdir()) == before
+
+
+# U11-p2: diagnostics warn exactly once; other commands and help stay quiet.
+@pytest.mark.parametrize("args", [
+    ["status", "demo"], ["status", "--all", "--json"], ["status", "demo", "--check"],
+    ["config", "show"], ["audit", "demo", "--json"], ["list"], ["status", "--help"],
+    ["audit", "--help"], ["hook", "approvals"],
+])
+def test_posture_warning_scope(tmp_path, monkeypatch, capsys, args):
+    home, _ = machine(tmp_path, monkeypatch, {})
+    before = (home / "config.json").read_bytes()
+    assert cli.main(args) == 0
+    out, err = capsys.readouterr()
+    warns = args[0] in ("status", "config", "audit") and "--help" not in args
+    assert err.count("security_posture_permissive") == int(warns)
+    if warns:
+        assert "set security_posture: hardened in the machine configuration to adopt the hardened defaults" in err
+    if args[0] == "status" and warns:
+        if "--json" in args:
+            payload = json.loads(out)
+            assert [row["gate"] for row in payload[0]["security_posture_rows"]] == [
+                "security_posture", "hook-trust", "registry-policy", "audit-mode", "source-allowlist"]
+        else:
+            assert out.count("security_posture: permissive (profile)") == 1
+    assert (home / "config.json").read_bytes() == before
+
+
+# Status in a fresh project reads the implicit machine posture without materializing its config.
+def test_fresh_status(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch)
+    monkeypatch.chdir(project)
+    assert cli.main(["status", "--json"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)[0]["security_posture_rows"][0]["value"] == "permissive"
+    assert err.count("security_posture_permissive") == 1
+    assert not list(home.iterdir())
+
+
+def fragments(project):
+    agents = project / ".agents"
+    agents.mkdir()
+    script = agents / "env.sh"
+    script.write_bytes(b"original")
+    return script
+
+
+# U11-p3: approvals bind exact bytes, path, issuer and timestamp. Stale approvals affect --check.
+def test_approval_lifecycle_and_status(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approvals"]) == 0
+    assert not (home / hook_trust.STATE_FILE).exists()
+    assert cli.main(["status", "demo", "--check"]) == 0
+    assert "shell_hook_env_unapproved" in capsys.readouterr().out
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    approved = hook_trust.inspect_file(home, path)
+    assert approved.data == b"original" and approved.diagnostic is None
+    assert approved.record.approved_by == "operator"
+    assert cli.main(["hook", "approvals"]) == 0
+    assert approved.record.sha256 in capsys.readouterr().out
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"] == [
+        {"path": str(hook_trust.canonical_file(path)), "approved_by": "operator", "state": "approved"}]
+    path.write_bytes(b"changed")
+    assert cli.main(["status", "demo", "--check", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "shell_hook_env_changed"
+    path.unlink()
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert hook_trust.records(home)[str(hook_trust.canonical_file(path))] == approved.record
+    assert cli.main(["status", "demo", "--check"]) == 1
+    assert cli.main(["hook", "revoke", str(path)]) == 0
+    assert cli.main(["hook", "revoke", str(path)]) == 0
+    assert "No approval to revoke" in capsys.readouterr().out
+    assert hook_trust.records(home) == {}
+
+
+# A stable multi-chunk hook is approved for its exact bytes. A racing edit cannot create a grant.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor reader")
+@pytest.mark.parametrize("change", ["stable", "grow", "truncate", "replace"])
+def test_hook_approve_bounded_read(tmp_path, monkeypatch, capsys, change):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    content = b"# fixture\n" * 8000
+    path.write_bytes(content)
+    opened = path.stat()
+    original_fdopen = os.fdopen
+    requests = []
+
+    def observed_fdopen(fd, mode="r", *args, **kwargs):
+        stream = original_fdopen(fd, mode, *args, **kwargs)
+        if mode == "rb" and os.path.samestat(os.fstat(fd), opened):
+            read = stream.read
+
+            def read_chunk(size):
+                requests.append(size)
+                chunk = read(min(size, 8192))
+                if len(requests) == 1:
+                    if change == "grow":
+                        with path.open("ab") as output:
+                            output.write(b"X")
+                    elif change == "truncate":
+                        path.write_bytes(b"")
+                    elif change == "replace":
+                        other = tmp_path / "replacement"
+                        other.write_bytes(content)
+                        other.replace(path)
+                return chunk
+
+            stream.read = read_chunk
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", observed_fdopen)
+        code = cli.main(["hook", "approve", str(path)])
+    assert requests and all(0 < size <= 64 * 1024 for size in requests)
+    if change == "stable":
+        assert code == 0, capsys.readouterr()
+        observed = hook_trust.inspect_file(home, path)
+        assert observed.data == content and observed.diagnostic is None
+        assert observed.record.sha256 == hashlib.sha256(content).hexdigest()
+    else:
+        assert code == 2
+        assert "shell-hook input changed during read" in capsys.readouterr().err
+        assert not (home / hook_trust.STATE_FILE).exists()
+
+
+# A project-local registry cannot authorize anything; a linked registry is refused without mutation.
+def test_forged_approval_and_link(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    state = home / hook_trust.STATE_FILE
+    forged = project / hook_trust.STATE_FILE
+    state.rename(forged)
+    assert hook_trust.inspect_file(home, path).diagnostic == "shell_hook_env_unapproved"
+    try:
+        state.symlink_to(forged)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    before = forged.read_bytes()
+    assert cli.main(["hook", "revoke", str(path)]) == 2
+    assert "unsafe shell-hook approval file" in capsys.readouterr().err
+    assert state.is_symlink() and forged.read_bytes() == before
+
+
+# Manager approval records and published fragments participate in the same transaction.
+def test_manager_approves_published_bytes(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    assert cli.main(["install", "demo"]) == 0, capsys.readouterr()
+    for name in hook_trust.FILES:
+        seen = hook_trust.inspect_file(home, project / ".agents" / name)
+        assert seen.record and seen.record.approved_by == "manager"
+        assert seen.diagnostic is None
+    original = (home / hook_trust.STATE_FILE).read_bytes()
+    assert cli.main(["install", "demo"]) == 0
+    assert (home / hook_trust.STATE_FILE).read_bytes() == original
+
+
+
+# Missing input and revoking an unknown path leave first-use machine storage unchanged.
+def test_failed_approval_and_missing_revoke_leave_home_absent(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "absent"
+    path = tmp_path / "project/.agents/env.ps1"
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert cli.main(["hook", "revoke", str(path)]) == 0
+    assert "No approval to revoke" in capsys.readouterr().out
+    assert not home.exists()
+
+
+# Other filesystem objects cannot inherit a valid approval or damage the referring project.
+@pytest.mark.parametrize("kind", ["directory", "symlink", "hardlinked-registry", "corrupt-registry"])
+def test_unsafe_fragments_or_approval_state(tmp_path, monkeypatch, capsys, kind):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    state = home / hook_trust.STATE_FILE
+    previous = state.read_bytes()
+    if kind == "directory":
+        path.unlink()
+        path.mkdir()
+    elif kind == "symlink":
+        path.unlink()
+        other = tmp_path / "other"
+        other.write_bytes(b"original")
+        try:
+            path.symlink_to(other)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    elif kind == "hardlinked-registry":
+        (tmp_path / "other-state").hardlink_to(state)
+    else:
+        state.write_text('{"approvals":[{}]}')
+        previous = state.read_bytes()
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert state.read_bytes() == previous
+
+
+# Failed staging cannot grant authority to unpublished project bytes or materialize an approval file.
+def test_failed_install_keeps_staged_approvals_private(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    original = hook_trust.stage_manager_records
+
+    def fail_after_staging(home, project, staged, destination):
+        original(home, project, staged, destination)
+        assert destination.is_file()
+        raise OSError("approval staging interrupted")
+
+    monkeypatch.setattr(hook_trust, "stage_manager_records", fail_after_staging)
+    assert cli.main(["install", "demo"]) != 0
+    assert "approval staging interrupted" in capsys.readouterr().err
+    assert not (home / hook_trust.STATE_FILE).exists()
+    assert all(not (project / ".agents" / name).exists() for name in hook_trust.FILES)
+
+
+# Windows approval reads may admit ordinary read grants, but never another principal's write rights.
+@pytest.mark.parametrize("other_access", ["read", "write"])
+def test_windows_approval_dacl(monkeypatch, other_access):
+    from csk.builds import cache_windows as native
+
+    manager = "S-1-5-21-100"
+    mask = native._GENERIC_READ if other_access == "read" else native._GENERIC_WRITE
+    snapshot = native._SecuritySnapshot(manager, True, False, (
+        native._Ace(native._ACCESS_ALLOWED_ACE_TYPE, 0, native._GENERIC_ALL, manager),
+        native._Ace(native._ACCESS_ALLOWED_ACE_TYPE, 0, mask, "S-1-5-21-200"),
+    ))
+    monkeypatch.setattr(native, "_current_user_sid", lambda: manager)
+    monkeypatch.setattr(native, "_security_snapshot", lambda handle: snapshot)
+    if other_access == "write":
+        with pytest.raises(native._UntrustedState, match="hook-approvals.json grants mutation"):
+            native._validate_manager_home_security(None, required_access=native._READ_CONTROL, label=hook_trust.STATE_FILE)
+    else:
+        native._validate_manager_home_security(None, required_access=native._READ_CONTROL, label=hook_trust.STATE_FILE)
+
+
+# The file system decides whether two project spellings name one grant or two distinct grants.
+@pytest.mark.parametrize("historical", [False, True])
+def test_physical_project_spelling(tmp_path, historical):
+    home = tmp_path / "home"
+    project = tmp_path / "Project"
+    project.mkdir()
+    script = fragments(project)
+    alias = tmp_path / "project" / ".agents" / "env.sh"
+    original = hook_trust.mutate(home, script, revoke=False)
+    if alias.exists() and alias.samefile(script):
+        if historical:
+            state = home / hook_trust.STATE_FILE
+            raw = json.loads(state.read_bytes())
+            raw["approvals"][0]["path"] = str(alias)
+            state.write_text(json.dumps(raw))
+        assert hook_trust.inspect_file(home, alias).record == original
+        assert hook_trust.mutate(home, alias, revoke=False) == original
+        assert len(hook_trust.records(home)) == 1
+        assert hook_trust.mutate(home, alias, revoke=True) == original
+        assert hook_trust.inspect_file(home, script).diagnostic == "shell_hook_env_unapproved"
+    else:
+        alias.parent.mkdir(parents=True)
+        alias.write_bytes(script.read_bytes())
+        assert hook_trust.inspect_file(home, alias).diagnostic == "shell_hook_env_unapproved"
+        assert hook_trust.mutate(home, alias, revoke=False) != original
+        assert len(hook_trust.records(home)) == 2
+        assert hook_trust.mutate(home, alias, revoke=True)
+        assert hook_trust.inspect_file(home, script).record == original
+
+
+# Contradictory historical grants must fail without silently choosing or rewriting either grant.
+def test_duplicate_physical_grants_refused(tmp_path):
+    home = tmp_path / "home"
+    project = tmp_path / "Project"
+    project.mkdir()
+    path = fragments(project)
+    alias = tmp_path / "project" / ".agents" / path.name
+    hook_trust.mutate(home, path, revoke=False)
+    state = home / hook_trust.STATE_FILE
+    raw = json.loads(state.read_bytes())
+    alternative = str(alias) if alias.exists() and alias.samefile(path) else str(hook_trust.canonical_file(path))
+    raw["approvals"].append(dict(raw["approvals"][0], path=alternative, sha256="a"*64))
+    state.write_text(json.dumps(raw))
+    before = state.read_bytes()
+    with pytest.raises(ValueError, match="ambiguous shell-hook approvals"):
+        hook_trust.mutate(home, path, revoke=True)
+    assert state.read_bytes() == before
+
+
+# Replacing an originally real project root with a symlink cannot transfer its old approval.
+def test_old_project_symlink_never_retargets_grant(tmp_path):
+    home = tmp_path / "home"
+    project = tmp_path / "original"
+    project.mkdir()
+    original = fragments(project)
+    other = tmp_path / "other"
+    other.mkdir()
+    target = fragments(other)
+    hook_trust.mutate(home, original, revoke=False)
+    project.rename(tmp_path / "retired")
+    try:
+        project.symlink_to(other, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    assert hook_trust.inspect_file(home, target).diagnostic == "shell_hook_env_unapproved"
+    assert hook_trust.inspect_file(home, original).diagnostic == "shell_hook_env_unapproved"
+
+
+# Different casing on a fragment is admissible only for the same file on the actual volume.
+def test_fragment_spelling_obeys_native_file_identity(tmp_path):
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    canonical = fragments(project)
+    alias = project / ".AGENTS" / "ENV.SH"
+    original = hook_trust.mutate(home, canonical, revoke=False)
+    if alias.exists() and alias.samefile(canonical):
+        assert hook_trust.inspect_file(home, alias).record == original
+        assert hook_trust.mutate(home, alias, revoke=True) == original
+    else:
+        alias.parent.mkdir(exist_ok=True)
+        alias.write_bytes(canonical.read_bytes())
+        with pytest.raises(ValueError, match="expected a project"):
+            hook_trust.mutate(home, alias, revoke=True)
+        assert hook_trust.inspect_file(home, canonical).record == original
+
+
+
+# A project-controlled approvals file cannot mask the established checkout-boundary refusal.
+def test_install_refuses_checkout_before_reading_project_approvals(tmp_path, monkeypatch, capsys):
+    from csk import dispatch
+    if not dispatch.publish_supported():
+        pytest.skip("requires the native dispatch publisher")
+    _, project = machine(tmp_path, monkeypatch, {})
+    home = project / "manager"
+    home.mkdir(mode=0o700)
+    config_path = home / "config.json"
+    config_path.write_text(json.dumps({"schema_version": 1, "skills_root": str(tmp_path / "skills"),
+                                      "projects": {"demo": {"path": str(project)}}}))
+    state = home / hook_trust.STATE_FILE
+    state.write_bytes(b"invalid project-controlled approval bytes")
+    monkeypatch.setenv("CSK_CONFIG", str(config_path))
+    assert cli.main(["install", "demo"]) == 1
+    err = capsys.readouterr().err
+    assert "inside the registered checkout" in err
+    assert "outside every checkout" in err
+    assert state.read_bytes() == b"invalid project-controlled approval bytes"
+    assert not (project / ".agents" / "env.sh").exists()
+    assert not (dispatch.dispatch_dir(home) / "current").exists()
+
+# U11-p8: a stable alias can prove an empty ledger without reading grants through the link.
+def test_status_via_home_alias(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    alias = tmp_path / "machine-alias"
+    try:
+        alias.symlink_to(home, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    monkeypatch.setenv("CSK_CONFIG", str(alias / "config.json"))
+    before = {p.name for p in home.iterdir()}
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    assert "shell_hook_files" not in json.loads(capsys.readouterr().out)[0]
+    assert {p.name for p in home.iterdir()} == before
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert "verified physical manager home" in capsys.readouterr().err
+    assert not (home / hook_trust.STATE_FILE).exists()
+
+    # The verified physical spelling admits the actual grant. Its alias cannot transfer it.
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    capsys.readouterr()
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "approved"
+    state = home / hook_trust.STATE_FILE
+    saved = state.read_bytes()
+    path.unlink()
+    assert cli.main(["status", "demo", "--check", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "shell_hook_env_changed"
+    monkeypatch.setenv("CSK_CONFIG", str(alias / "config.json"))
+    assert cli.main(["status", "demo", "--check"]) == 2
+    assert "unsafe shell-hook approval directory" in capsys.readouterr().err
+    assert state.read_bytes() == saved
+
+
+# U11-p9: retargeting the alias during absence inspection must never manufacture an empty ledger.
+def test_status_home_alias_must_stay_bound(tmp_path, monkeypatch):
+    home, _ = machine(tmp_path, monkeypatch, {})
+    other = tmp_path / "another-home"
+    other.mkdir(mode=0o700)
+    (other / hook_trust.STATE_FILE).write_bytes(b"do not read")
+    alias = tmp_path / "machine-alias"
+    try:
+        alias.symlink_to(home, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    state = home / hook_trust.STATE_FILE
+    original = hook_trust._ledger_present_in_alias_target
+
+    def retarget_after_lookup(home, physical, target):
+        present = original(home, physical, target)
+        alias.unlink()
+        alias.symlink_to(other, target_is_directory=True)
+        return present
+
+    monkeypatch.setattr(hook_trust, "_ledger_present_in_alias_target", retarget_after_lookup)
+    with pytest.raises(ValueError, match="directory changed during status"):
+        hook_trust.status_records(alias)
+    assert not state.exists() and (other / hook_trust.STATE_FILE).read_bytes() == b"do not read"
+
+# U11-p10: a Windows absence observation belongs to the configured alias's pinned native object.
+@pytest.mark.parametrize(("protected_id", "final_id", "has_ledger"), [
+    (1, 1, False), (1, 1, True), (2, 1, False), (1, 2, False),
+])
+def test_windows_status_alias_binds_native_handles(tmp_path, monkeypatch, protected_id, final_id, has_ledger):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from csk.builds import cache_windows as native
+    from csk.sources import _selection_fs_windows as fs
+
+    alias, physical = tmp_path / "alias", tmp_path / "physical"
+    opened = []
+    live = set()
+    probes = []
+
+    def open_alias(path, *, directory, nofollow):
+        assert path == str(alias) and directory and not nofollow
+        handle = ("alias", len(opened))
+        opened.append(handle)
+        live.add(handle)
+        return handle
+
+    @contextmanager
+    def open_protected(path):
+        assert path == physical and opened[0] in live
+        handle = ("protected", 0)
+        live.add(handle)
+        try:
+            yield SimpleNamespace(value=handle)
+        finally:
+            live.remove(handle)
+
+    def identity(handle):
+        assert handle in live
+        if handle[0] == "protected":
+            return (7, protected_id)
+        return (7, 1 if handle[1] == 0 else final_id)
+
+    def open_child(parent, name, **kwargs):
+        assert parent == ("protected", 0) and parent in live and opened[0] in live
+        assert name == hook_trust.STATE_FILE and kwargs["nofollow"]
+        probes.append(name)
+        if not has_ledger:
+            raise FileNotFoundError(name)
+        live.add(("child", 0))
+        return ("child", 0)
+
+    monkeypatch.setattr(fs, "open_path", open_alias)
+    monkeypatch.setattr(fs, "close_handle", live.remove)
+    monkeypatch.setattr(fs, "identity_from_handle", identity)
+    monkeypatch.setattr(fs, "directory_case_sensitive", lambda handle: False)
+    monkeypatch.setattr(fs, "open_relative", open_child)
+    monkeypatch.setattr(native, "_open_manager_home", open_protected)
+    if protected_id != 1 or final_id != 1:
+        with pytest.raises(ValueError, match="directory changed during status"):
+            hook_trust._windows_alias_has_ledger(alias, physical)
+    else:
+        assert hook_trust._windows_alias_has_ledger(alias, physical) is has_ledger
+    assert probes == ([] if protected_id != 1 else [hook_trust.STATE_FILE])
+    assert len(opened) == (1 if protected_id != 1 else 2)
+    assert not live

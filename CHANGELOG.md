@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Status reports machine security posture and the origin of effective settings. Project shell environments can be approved by digest, listed and revoked. Diagnostic commands report permissive posture.
+
+- Go-built skills can reuse a trusted system installation or provision the pinned
+  Go 1.27.4 release on macOS and Linux (amd64 and arm64). Set `CSK_GO` or
+  `GOROOT` to select an installation, including on Windows. Go 1.26 requires
+  at least 1.26.11. Set `CSK_NO_AUTO_TOOLCHAIN=1` to disable downloads.
+
+- csk can initialize, install and inspect projects before creating a machine configuration.
+  Configuration writes create a validated schema-1 file on first use. The optional
+  `csk bootstrap` uses the skills directory beside the config file by default.
+- Added `csk cache prune` with per-source retention, age windows, dry runs and JSON
+  reports. Snapshot garbage collection now honors source locks and a 24-hour grace period.
+
+### Changed
+
+- Expanded regression coverage for interrupted transactions, external build activation and retention of uncertain runtime and snapshot state.
+
+### Fixed
+
+- Serialize project initialization. Preserve POSIX ownership and synchronize the directory when publishing project manifests and ignore files.
+
+- Apply incomplete-audit policy consistently and identify download pipelines that invoke a supported interpreter through an explicit path or wrapper.
+
+- Recover independent transactions after a project disappears and identify journals that need manual repair.
+
+- Report obstructed user command directories when selecting a fallback.
+
+- Resolve relative hybrid project paths at registration.
+
+- Read legacy consumer registries and give repair guidance when verification fails.
+
+- Report blocked snapshot removals and retain the ordering of complete snapshots with unexpected neighbors.
+
+- Report configuration read errors consistently and preserve inherited settings across writes.
+
+- The read-only build SSH doctor identifies effective defaults when the optional
+  machine file is absent and reports configuration read failures separately.
+
+- Report incompatible attestation flags, missing audit scopes and unproven source
+  ownership. Recover interrupted source installs before classifying canonical
+  entries and report pending recovery during dry runs. Preserve dry-run state, honor existing audit pins, and classify
+  local packages and mixed Go build commands correctly. Resolve registered
+  paths at registration, preserve native PowerShell PATH entries, and retain
+  external cache entries with unreadable boundaries.
+
+- Preserve installed state when a context marker or consumer registry cannot be
+  validated. Global installs preserve all runtimes and report uncertain consumer
+  membership while publishing migration refusals for unknown project histories.
+  Check moved tags in the owning project or hybrid store.
+- Honor spaced source revocation patterns, block truncated finding inventories
+  at the critical threshold, recognize versioned Python pipe targets, and block
+  oversized backend requests in strict audit mode.
+- Suppress askpass programs during Git credential lookup, disclose unverified
+  MCP package-manager commands before consent, and exclude disabled Codex MCP
+  entries from configured dependencies.
+- Selective global installs preserve context and commands for a directly declared, installed provider reached through a runtime dependency.
+- Global command publication reports a skipped linked user bin even when it finds a usable fallback.
+
+- Concurrent installs now publish complete snapshots from private staging directories.
+  Legacy runtime validation can read snapshots through a linked cache root. Garbage
+  collection continues to preserve it. External repository SSH accepts POSIX agent
+  socket and known-hosts paths containing spaces and refuses paths that OpenSSH
+  could expand to a different location.
+
+- Publish Skillfile and project ignore edits atomically and refuse linked files.
+  Selective global installation stops when an unselected marker cannot be read.
+  Publication accepts a stable alias above an admitted project or manager home.
+  Preparing transactions can discard private Git exclude staging after a consumer
+  disappears if the recorded Git common directory still proves its identity.
+
 ## [0.24.1] - 2026-12-01
 
 ### Fixed

@@ -10,7 +10,7 @@
 
 Схема 2 является основным форматом проектного Skillfile. Она объявляет источники и селекторы скиллов. Команды `csk check`, `csk install`, `csk upgrade` и `csk status` поддерживают её по умолчанию.
 
-Схема 1 остаётся поддерживаемым legacy-форматом и содержит список скиллов в секции `skills`.
+Схема 1 содержит список скиллов в секции `skills`. Команда `csk add` изменяет этот список. Для схем 2 и 3 редактируйте селекторы источников и примените изменения через `csk upgrade`.
 
 ### csk
 
@@ -20,7 +20,7 @@
 
 ```bash
 usage: csk [-h] [--version]
-           {bootstrap,init,skill,install,update,upgrade,global,audit,status,gc,add,remove,hybrid,list,project,config,shell-init} ...
+           {bootstrap,init,skill,install,update,upgrade,global,audit,status,gc,cache,add,remove,hybrid,list,project,config,shell-init} ...
 ```
 
 **Аргументы и флаги:**
@@ -39,6 +39,8 @@ csk --version
 ### csk init
 
 Создает манифест `Skillfile.json` и записывает управляемый блок собственных путей в `$GIT_COMMON_DIR/info/exclude`. `.gitignore` по умолчанию не создаётся и не меняется. Linked worktrees используют общий exclude-файл. Вне Git-репозитория команда отказывает без записи.
+
+Команда берёт блокировку проекта до чтения манифеста и выбора ignore-режима. Конкурирующие `init`, `add`, `remove` и установка поэтому наблюдают завершённое изменение предыдущей команды. Блокировка общего Git exclude берётся после проектной. При замене существующего файла в POSIX его владелец, группа и режим сохраняются. Если сменить владельца или группу временного файла невозможно, csk завершает операцию до замены этого файла. Если после публикации не удалось синхронизировать родительский каталог, сообщение указывает уже опубликованный файл. Проверьте его и повторите незавершённую команду.
 
 CocoaSkill хранит отдельный блок для каждого проекта/worktree между `# CocoaSkill project <key>` и `# End CocoaSkill project <key>`. Непрозрачный ключ определяется метаданными worktree и путём к корню проекта относительно репозитория. При обновлении меняется только собственный блок; остальные блоки и пользовательские байты остаются без изменений. Все операции записи выполняются по очереди под OS lock в постоянном файле `$GIT_COMMON_DIR/csk-exclude.lock`. При завершении процесса ОС освобождает lock; replay и rollback транзакции объединяют с текущим файлом только записанный блок проекта. Не удаляйте lock-файл, пока csk работает. Старые exclude-блоки без ключа сохраняются как существующие правила; удаляйте устаревшие записи вручную.
 
@@ -154,6 +156,12 @@ csk remove skill-tracker
 
 ### csk status
 
+Конфигурация машины схемы 1 использует режим `permissive`. В начале текстового отчёта csk показывает `security_posture`, затем `hook-trust`, `registry-policy`, `audit-mode` и `source-allowlist`. Последняя строка содержит число разрешённых источников. Рядом с каждым значением указан его источник: `profile` для значения по умолчанию, `explicit` для настройки в конфигурации, `lock` для заблокированной системной настройки и `shipped` для ревизии хука. В JSON каждый объект проекта содержит те же строки в массиве `security_posture_rows` с полями `gate`, `value` и `source`.
+
+`status`, `config show` и `audit` однократно выводят предупреждение `security_posture_permissive` в stderr. Если `audit` отклоняет аргументы или имя проекта до начала проверки, выводится только сообщение об ошибке. Режим `hardened` требует более новой схемы конфигурации. В схеме 1 по-прежнему можно настроить строгий аудит и политику реестров по отдельности.
+
+Для известных файлов окружения текстовый отчёт показывает путь, состояние доверия и автора записи. В JSON список `shell_hook_files` появляется при наличии таких записей или файлов. Неодобренный файл даёт предупреждение. Изменение или исчезновение одобренного файла даёт `shell_hook_env_changed` и код 1 у `status --check`.
+
 Сравнивает объявленный манифест с фактически установленным состоянием файлов скиллов и project MCP configs schema 3.
 
 **Синопсис:**
@@ -168,7 +176,7 @@ usage: csk status [-h] [--all] [--check] [--attest] [--json] [target]
 * `-h`, `--help`: выводит краткое справочное сообщение.
 * `--all`: показывает статус для всех зарегистрированных проектов.
 * `--check`: завершает выполнение с кодом 1 при неактуальном скилле, ошибке проекта или MCP-состоянии кроме `current`, `skipped: unsupported` и informational updates.
-* `--attest`: проверяет установленные скиллы через доверенные реестры аудита.
+* `--attest` проверяет установленные скиллы через доверенные реестры аудита. Совместный вызов с `--json` или `--check` возвращает ошибку использования.
 * `--json`: выводит данные в формате JSON вместо таблицы.
 
 **Пример использования:**
@@ -265,6 +273,8 @@ csk list --paths
 
 ### csk project add
 
+Относительный путь сохраняется как абсолютный на момент регистрации.
+
 Регистрирует путь к проекту в конфигурации `config.json` и создает `Skillfile.json`, если файл отсутствует.
 
 **Синопсис:**
@@ -316,6 +326,8 @@ csk project resolve .
 
 ### csk install
 
+Для проектов со схемой 2 или 3 установка сначала завершает сохранённые транзакции, а затем проверяет владельцев записей в `.agents/skills`. При незавершённой транзакции `--dry-run` возвращает `transaction_recovery_required` и сохраняет состояние на диске. Запустите обычную установку для восстановления. Файлы и каталоги с суффиксами `.desired` и `.rollback`, которые не принадлежат транзакции, проходят обычную проверку владельца.
+
 Выполняет установку объявленных скиллов из `Skillfile.json` по локальным git-ссылкам и скачивает отсутствующие URL-источники.
 
 Если при установке закрытого SSH-репозитория сборки не заданы ни флаги, ни переменные окружения, ни скоупы в конфигурации: на интерактивном терминале (TTY) открывается меню обнаруженных кандидатов (агент с числом загруженных ключей и публичные ключи `*.pub` из `~/.ssh`) ; выбор сохраняется в конфиг только после явного выбора скоупа. В неинтерактивном окружении (без TTY) установка прерывается с ошибкой `build_repository_ssh_credential_missing` и выводит готовые команды `csk config build-ssh add`, сформированные из найденных кандидатов.
@@ -338,7 +350,7 @@ usage: csk install [-h] [--all] [--dry-run] [--verbose] [--fix-gitignore]
 * `--dry-run`: рассчитывает план действий без изменения файлов на диске.
 * `--verbose`: выводит подробный ход выполнения.
 * `--fix-gitignore`: устаревший флаг; в режиме `gitignore` дописывает недостающие правила как раньше. В режиме `exclude` ничего не меняет и сообщает `no-op in exclude mode`; `.gitignore` не записывается.
-* `--strict-tags`: завершает работу ошибкой, если тег локально указывает на другой коммит.
+* `--strict-tags`: завершает работу ошибкой, если тег локально указывает на другой коммит. Для гибридного скилла команда сверяет тег с опубликованным маркером в гибридном хранилище. Без флага она выводит предупреждение и продолжает установку.
 * `--audit [{advisory,strict}]`: запускает проверку аудита перед установкой (по умолчанию: `advisory`).
 * `--build-ssh-identity PATH`: файл идентичности SSH для приватных репозиториев сборки; приватный ключ или соответствующий публичный ключ в сочетании с `--build-ssh-agent` (переменная: `CSK_BUILD_SSH_IDENTITY`).
 * `--build-ssh-agent [SOCKET]`: сокет SSH-агента для приватных репозиториев сборки; голый флаг или `auto` берёт `SSH_AUTH_SOCK` на POSIX, а на Windows выбирает стандартный pipe службы OpenSSH и игнорирует `SSH_AUTH_SOCK` (переменная: `CSK_BUILD_SSH_AGENT`).
@@ -467,6 +479,8 @@ Local targets are keyed by canonical project identity in `<config-dir>/state/mcp
 `mcp migrate` removes only legacy Cursor array members, preserving other bytes, and records local Cursor targets in the same recoverable transaction. Mixed lists retain their canonical subset. Cursor-only lists refuse unchanged without `--targets`: fully local declarations are unsupported before 0.22, so explicitly choose canonical targets. The other deprecated form, `ignore_mode`, is preserved for `csk ignore-mode set`; both migrations are exempt from the other form's writer gate. Every ordinary Skillfile writer refuses deprecated input with `skillfile_deprecated_form` and migration guidance. Warnings go once per form to stderr, including for JSON status, and do not alone fail `status --check`. Both forms must be migrated before claiming portability; 0.22 stops reading them. Existing inline, launcher and install-option interoperability limits remain.
 
 An unfinished transaction makes a migration retry refuse with `transaction_recovery_required` before publishing anything. Complete recovery with `csk install`, or abandon an uncommitted publication with `csk recover --rollback ID`, then retry the migration. The retry reads fresh Skillfile and local-state preimages and checks them again under the publication locks. All Skillfile writers reject unknown, empty or duplicate environment selectors with `mcp_declaration_invalid` before writes.
+
+During recovery, csk checks each journal under the manager-home lock. A failed journal retains its sidecars and reports its ID; independent journals can finish. For a deleted Git worktree, csk abandons an unfinished publication when both the recorded project and Git common directory are provably absent. It rolls back surviving destinations using their recorded preimages. After commit it finishes cleanup while preserving surviving published files. A shared common directory that still exists, a replacement, a link, or an unreadable ancestor requires operator intervention. Preserve the journal and sidecars, restore or remount the original directories at the paths shown in the diagnostic, then rerun `csk install`. To abandon a publication that has not committed, use `csk recover --rollback TRANSACTION_ID`.
 
 ### csk update
 
@@ -696,6 +710,8 @@ csk global status --check
 
 ### csk global install
 
+При `--only` ранее установленный явно объявленный провайдер сохраняет контекст и команды, даже если выбранный скилл требует его только в режиме `runtime`.
+
 Устанавливает глобальные скиллы из `~/.cocoaskills/global/Skillfile.json` в пользовательский профиль.
 
 Для закрытых SSH-репозиториев сборок команда аналогично выполняет предварительную проверку кредов: на интерактивном терминале (TTY) открывает меню кандидатов (выбор сохраняется в конфиг только после явного выбора скоупа), а без TTY завершается ошибкой `build_repository_ssh_credential_missing`.
@@ -728,7 +744,7 @@ usage: csk global install [-h] [--dry-run] [--verbose] [--strict-tags]
 csk global install --only skill-metrics
 ```
 
-Команда разворачивает файлы скилла `skill-metrics` в пользовательские директории. Если каталог форвардеров команд (`~/.local/bin`, `~/bin` или `CSK_GLOBAL_USER_BIN`) является символической ссылкой, публикация в него пропускается с предупреждением (задайте реальный каталог через `CSK_GLOBAL_USER_BIN`, добавьте `~/.cocoaskills/global/bin` в `PATH` или используйте `csk shell-init`); символическая ссылка вместо управляемого каталога `~/.cocoaskills/global/bin` отклоняется с ошибкой.
+Команда разворачивает файлы скилла `skill-metrics` в пользовательские директории. Если предпочтительный каталог команд в `PATH` или один из его компонентов занят обычным файлом либо недоступен, предупреждение указывает проблемный путь и причину пропуска. Если каталог форвардеров команд (`~/.local/bin`, `~/bin` или `CSK_GLOBAL_USER_BIN`) является символической ссылкой, csk пропускает его и выдаёт предупреждение, даже если выбран запасной каталог (задайте реальный каталог через `CSK_GLOBAL_USER_BIN`, добавьте `~/.cocoaskills/global/bin` в `PATH` или используйте `csk shell-init`); символическая ссылка вместо управляемого каталога `~/.cocoaskills/global/bin` отклоняется с ошибкой.
 
 ### csk global update
 
@@ -788,6 +804,8 @@ csk global upgrade
 Команда запрашивает изменения из репозиториев и пересобирает файлы глобального контекста.
 
 ### csk hybrid add
+
+Точный путь с разделителем, например `team/app`, разрешается относительно текущего каталога в момент добавления и сохраняется как абсолютный. Значение `app` обозначает допустимый псевдоним проекта. Для одноимённого каталога укажите `./app`. Имена `My Project` и `.hidden` не являются допустимыми псевдонимами и разрешаются как точные пути. Шаблоны сопоставляются с полным путём проекта. Чтобы обновить старую запись с относительным путём, повторите `hybrid add` из каталога, относительно которого указан путь.
 
 Добавляет объявление гибридного скилла с привязкой к целевым проектам по алиасу, пути или глоб-шаблону.
 
@@ -890,6 +908,8 @@ csk hybrid status
 
 ### csk audit
 
+При `--all` ошибка одного зарегистрированного проекта или глобального манифеста сохраняется в результате. Остальные доступные отчёты возвращаются вместе с ненулевым кодом завершения. Аудит считает локальными скиллы без указанного Git-источника.
+
 Запускает детерминированный статический аудит безопасности для объявленных скиллов.
 
 **Синопсис:**
@@ -924,6 +944,34 @@ csk audit --all --json
 
 Команда сканирует декларации и выводит отчет безопасности в формате JSON.
 
+### csk cache prune
+
+`csk cache prune [--keep-last N] [--older-than D] [--dry-run] [--json]`
+plans removal of commit-keyed snapshots. Reachable commits and snapshots published
+within the last 24 hours are retained. The optional windows additionally retain
+the N newest commits per source (including reachable commits) and snapshots whose
+age is at most D. Use a duration such as `72h30m`, whole days such as `14`, or
+`14d`. Age comparisons preserve nanoseconds. JSON reports the whole-second
+portion of the age window. csk uses publication time for last use.
+
+Snapshots referenced by registered consumers, global or hybrid installations,
+source locks, or an in-flight transaction remain protected. Unreadable reference
+sources retain everything and produce exit 1. A dry run refuses pending transaction
+recovery and preserves all state. A real invocation completes recovery before
+pruning. Interrupted snapshot removals are cleaned only after reference discovery
+succeeds. Destructive removal uses held directory descriptors on POSIX and native
+directory handles on Windows. Without a supported mutation API, entries remain
+intact and the command reports failure. JSON includes each entry’s reason and both allocated and logical sizes.
+Hard links count once per entry. Filesystem clones may share their storage.
+A real skill directory whose install marker is proven absent supplies no snapshot
+reference. An unreadable marker or directory still prevents collection. If an
+otherwise valid snapshot has unexpected siblings or encloses another referenced
+snapshot, it counts towards the per-source window and byte totals. Its policy action can be `remove`, but a real run refuses
+the unsafe removal, leaves `removed` false, warns and exits 1. A warning for a
+foreign cache entry outside the managed layout does not itself fail the run.
+Temporary snapshot publication directories have no recorded owner or lease. A
+collector preserves them because another install may still be extracting there.
+
 ### csk gc
 
 Удаляет неиспользуемые runtime-директории, snapshot-записи, просроченный кэш сборок (старше 24 часов) и устаревшие записи реестра клиентов.
@@ -944,7 +992,10 @@ usage: csk gc [-h]
 csk gc
 ```
 
-Команда удаляет неиспользуемые файлы под блокировкой менеджера.
+Команда удаляет неиспользуемые файлы под блокировкой менеджера. Если проверка
+ссылок или границ хранилища не позволяет завершить очистку snapshot, `gc`
+возвращает код 1. Предупреждение о посторонней записи за пределами управляемого
+кэша само по себе не меняет код возврата.
 
 ## Группа: Сервисные
 
@@ -952,7 +1003,11 @@ csk gc
 
 ### csk bootstrap
 
-Создает файл конфигурации `~/.cocoaskills/config.json` в интерактивном режиме или по флагам. В интерактивном режиме утилита запрашивает базовые настройки (`skills_root`, `preferred_locale`, `default_agents`), а также предлагает опциональный вопрос по настройке параметров SSH-кредов сборки (`build_ssh`).
+Необязательная команда сохраняет настройки машины в файле `~/.cocoaskills/config.json` или по пути из `CSK_CONFIG`. До первой записи csk использует настройки в памяти и учитывает системную конфигурацию. По умолчанию каталог скиллов — `skills` рядом с файлом конфигурации. Команды чтения оставляют файл отсутствующим. Повреждённая конфигурация приводит к ошибке.
+
+В схеме 1 пользовательский файл обязан содержать `skills_root`. Если установка 0.24.1 читала старый файл без этого поля за счёт системной настройки, перенесите действующее значение из системной конфигурации в пользовательский файл. Первая запись на новой машине, включая `bootstrap`, сохраняет действующий каталог. Изменение системного каталога позже требует обновления пользовательского поля. Унаследованные необязательные настройки, например `preferred_locale`, продолжают поступать из системного файла после последующих операций записи.
+
+csk публикует конфигурацию атомарно. После аварийного завершения перед публикацией в каталоге конфигурации может остаться временный файл `.config-*.tmp`. Он не используется при чтении. Проверив, что все процессы csk с этой конфигурацией завершены, можно удалить оставшийся временный файл.
 
 **Синопсис:**
 
@@ -969,7 +1024,7 @@ usage: csk bootstrap [-h] [--skills-root SKILLS_ROOT]
 * `--skills-root SKILLS_ROOT`: каталог для хранения git-репозиториев скиллов.
 * `--preferred-locale PREFERRED_LOCALE`: предпочитаемая локаль установки (например, `ru`).
 * `--default-agents DEFAULT_AGENTS`: список агентов по умолчанию через запятую (`codex_cli`, `claude_code`, `cursor`, `gemini`, `opencode`, `windsurf`).
-* `--non-interactive`: отключает интерактивные вопросы и требует указания параметров флагами.
+* `--non-interactive`: сохранён для совместимости. Команда всегда работает без вопросов.
 * `--force`: перезаписывает действующий файл конфигурации без подтверждения.
 * `--if-missing`: создает файл только при его отсутствии.
 
@@ -1072,8 +1127,10 @@ usage: csk config build-ssh add [-h] [--agent [SOCKET]] [--identity PATH]
 csk config build-ssh doctor [scope-or-identity] [--identity PATH] [--agent SOCKET] [--all-os]
 ```
 
-Doctor работает и без глобального конфига. Отсутствующий или некорректный конфиг
-вызывает уведомление; явные флаги и переменные окружения остаются доступны.
+Doctor сообщает, когда файл конфигурации машины отсутствует, и использует
+настройки по умолчанию с учётом системной конфигурации. При ошибке чтения или
+некорректном конфиге диагностика сообщает об этом и использует явные флаги и
+переменные окружения.
 Команда не создаёт и не исправляет конфиг. При корректном конфиге выбирается
 самый длинный подходящий скоуп; явные флаги и `CSK_BUILD_SSH_*` имеют приоритет.
 `--agent auto` выбирает стандартный pipe службы OpenSSH на Windows и
@@ -1300,9 +1357,27 @@ usage: csk config build-https remove [-h] scope
 
 ### csk shell-init
 
+В ревизии `A-warning` проектные фрагменты `.agents/env.sh` и `.agents/env.ps1` исполняются с предупреждением, если их содержимое впервые увидено или изменилось после одобрения. Хук предупреждает об одном пути один раз за сеанс shell. После обновления csk заново выполните `csk shell-init --install`, если используете ранее сохранённую копию хука.
+
+`csk hook approve <путь>` записывает SHA-256 прочитанного файла и время одобрения. `csk hook approvals` показывает состояние машины. `csk hook revoke <путь>` удаляет одобрение. csk хранит записи в `hook-approvals.json` рядом с машинной конфигурацией. При установке сгенерированных проектных фрагментов csk публикует их одобрения той же транзакцией. Для изменённого фрагмента требуется новое одобрение.
+
+Для проекта без shell-фрагментов и без записей одобрения `csk status` работает и через стабильную ссылку на каталог машины. Команды, которые читают или публикуют одобрения, требуют физический путь. При сообщении `unsafe shell-hook approval directory` проверьте назначение ссылки и укажите в `CSK_CONFIG` путь к `config.json` в проверенном физическом каталоге.
+
 Генерирует код интеграции с оболочкой или устанавливает хук автоматического добавления `.agents/bin` в PATH.
 
 Проектные `env.sh` и `env.ps1` добавляют `.agents/bin` в конец `PATH`, поэтому уже доступные команды имеют приоритет. Для обновления ранее созданных файлов окружения выполните `csk install`.
+
+Хук `A-warning` проверяет дайджест выбранного проектного файла перед активацией.
+Для нового или изменённого файла оболочка один раз за сеанс выводит путь и
+команду `csk hook approve`. В этой ревизии активация продолжается. Проектный
+скрипт выполняется из проверенного буфера. В пользовательском `.agents/env.sh`
+`BASH_SOURCE[0]` может указывать на файл хука, а `%N` в zsh — на контекст
+выполнения. Чтобы найти соседний файл, используйте путь выбранного скрипта:
+`env_dir=$(dirname -- "$CSK_ACTIVE_ENV")` в Bash и zsh или
+`$envDir = Split-Path -LiteralPath $env:CSK_ACTIVE_ENV` в PowerShell. Кавычки
+в POSIX-примере сохраняют пробелы в пути. Хук привязан к установке csk, которая его
+создала. После её перемещения заново выполните `csk shell-init --install` и
+подключите обновлённый хук.
 
 **Синопсис:**
 
@@ -1376,3 +1451,29 @@ scope, or the audit record path supplied to `audit --publish PATH`. This bound
 does not cover usage errors: those never show argv values. Credential-only
 values (`--token-file`, `--token-env`, `--token-source`) remain absent from error
 and diagnostic output; successful `config build-https list` may show NAME.
+
+В проверках MCP-зависимостей запись Codex с `enabled = false` считается отключённой. При согласовании запуска через менеджер пакетов csk показывает аргументы и сообщает, что не может проверить запускаемую программу. Проверенные рецепты `npx` и `uvx` по-прежнему требуют согласия.
+
+## Go toolchain selection
+
+Both Go build drivers use an absolute launcher. An explicit `CSK_GO` executable or
+`GOROOT` directory takes precedence and must pass the existing native executable,
+Go family and toolchain fingerprint checks. If both variables are set they must identify
+the same executable. Package content and the caller's PATH cannot select the launcher.
+
+On macOS and Linux (amd64 and arm64), csk can download the official Go 1.27.4
+archive after checking the explicit selection, the validated stored toolchain and
+the compatible installation at each of these fixed roots in order:
+`/opt/homebrew/opt/go/libexec`, `/usr/local/go`, `/usr/lib/go`, `/usr/local/opt/go/libexec`. It verifies
+the entire archive digest before extraction. The manager publishes the toolchain at
+`<csk-home>/tools/store/go/1.27.4/<os>-<arch>/go` alongside a private csk receipt.
+`CSK_NO_AUTO_TOOLCHAIN=1` disables the download and still allows a validated stored
+installation or a compatible fixed host root. Status and dry runs only inspect existing selections. Windows uses an
+explicit installation.
+
+
+A damaged stored receipt or executable stops selection so it can be inspected.
+When all csk processes using that home have stopped, move the affected platform
+directory outside the Go store. The next install can publish a fresh verified copy.
+A private `.csk-go-*` staging directory from an interrupted process can also be
+removed after confirming that no install is running.

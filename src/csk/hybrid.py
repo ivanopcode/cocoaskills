@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import fnmatch
+import glob
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .identifiers import is_valid_identifier
 from .terminal import terminal_text
 
 from . import manifest, protocol_json, skillfile_deprecations
@@ -45,10 +47,12 @@ def hybrid_skills_root(csk_home: Path) -> Path:
 
 def load_hybrid_decls(csk_home: Path) -> list[HybridDecl]:
     path = hybrid_manifest_path(csk_home)
-    if not path.exists():
+    if not manifest._skillfile_present(path):
         return []
     try:
-        data = protocol_json.loads(protocol_json.read_bytes(path))
+        data = protocol_json.loads(protocol_json.read_bytes(path, follow_symlinks=False))
+    except OSError as exc:
+        raise HybridError(f"Cannot read hybrid Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     except protocol_json.ProtocolJSONError as exc:
         raise HybridError(f"Malformed JSON in {terminal_text(path)}: {terminal_text(exc)}") from exc
     if not isinstance(data, dict):
@@ -70,9 +74,31 @@ def applies_to_project(hybrid_decl: HybridDecl, *, aliases: tuple[str, ...], pro
         candidate = target.replace("\\", "/")
         if candidate == resolved:
             return True
-        if fnmatch.fnmatchcase(resolved, candidate):
-            return True
+        if glob.has_magic(candidate):
+            if fnmatch.fnmatchcase(resolved, candidate):
+                return True
+        elif Path(candidate).expanduser().is_absolute():
+            target_path = Path(candidate).expanduser()
+            if target_path.resolve() == project_path.resolve():
+                return True
+            try:
+                if target_path.samefile(project_path):
+                    return True
+            except (FileNotFoundError, NotADirectoryError):
+                pass
     return False
+
+
+def _normalize_target(target: str) -> str:
+    # Globs match the full project path; a single component can name a project alias.
+    if not target or glob.has_magic(target) or is_valid_identifier(target):
+        return target
+    spelling = target.replace("\\", "/")
+    path = Path(spelling)
+    try:
+        return str(path.expanduser().resolve())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HybridError(f"Cannot resolve hybrid target {terminal_text(target)!r}: {terminal_text(exc)}") from exc
 
 
 def add_hybrid_decl(
@@ -85,11 +111,12 @@ def add_hybrid_decl(
     targets: list[str],
 ) -> Path:
     path = hybrid_manifest_path(csk_home)
-    data = _read_or_init(path)
+    original, data = _read_or_init(path)
     skills = data.setdefault("skills", [])
     if not isinstance(skills, list):
         raise HybridError("Hybrid Skillfile field 'skills' must be a list")
-    entry: dict[str, Any] = {"name": name, ref_kind: ref, "targets": targets}
+    normalized = [_normalize_target(target) for target in targets]
+    entry: dict[str, Any] = {"name": name, ref_kind: ref, "targets": normalized}
     if git:
         entry["git"] = git
     replaced = False
@@ -100,13 +127,13 @@ def add_hybrid_decl(
             break
     if not replaced:
         skills.append(entry)
-    _validate_and_write(path, data)
+    _validate_and_write(path, data, expected=original)
     return path
 
 
 def remove_hybrid_decl(csk_home: Path, name: str) -> Path:
     path = hybrid_manifest_path(csk_home)
-    data = _read_or_init(path)
+    original, data = _read_or_init(path)
     skills = data.get("skills")
     if not isinstance(skills, list):
         raise HybridError("Hybrid Skillfile field 'skills' must be a list")
@@ -114,7 +141,7 @@ def remove_hybrid_decl(csk_home: Path, name: str) -> Path:
     if len(kept) == len(skills):
         raise HybridError(f"Skill not declared in hybrid Skillfile: {terminal_text(name)}")
     data["skills"] = kept
-    _validate_and_write(path, data)
+    _validate_and_write(path, data, expected=original)
     return path
 
 
@@ -144,21 +171,24 @@ def _targets_by_name(data: dict[str, Any], path: Path) -> dict[str, tuple[str, .
     return targets
 
 
-def _read_or_init(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {"schema_version": manifest.SCHEMA_VERSION, "skills": []}
+def _read_or_init(path: Path) -> tuple[bytes | None, dict[str, Any]]:
+    if not manifest._skillfile_present(path):
+        return None, {"schema_version": manifest.SCHEMA_VERSION, "skills": []}
     try:
-        data = protocol_json.loads(protocol_json.read_bytes(path))
+        raw = protocol_json.read_bytes(path, follow_symlinks=False)
+        data = protocol_json.loads(raw)
+    except OSError as exc:
+        raise HybridError(f"Cannot read hybrid Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     except protocol_json.ProtocolJSONError as exc:
         raise HybridError(f"Malformed JSON in {terminal_text(path)}: {terminal_text(exc)}") from exc
     if not isinstance(data, dict):
         raise HybridError(f"{terminal_text(path)} must contain a JSON object")
-    return data
+    return raw, data
 
 
-def _validate_and_write(path: Path, data: dict[str, Any]) -> None:
+def _validate_and_write(path: Path, data: dict[str, Any], *, expected: bytes | None) -> None:
     skillfile_deprecations.require_writable(data)
     manifest.parse_manifest(data, path, skill_extension_fields={"targets"})
     _targets_by_name(data, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest._write_skillfile_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", expected=expected)

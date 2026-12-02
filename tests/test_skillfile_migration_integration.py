@@ -104,9 +104,16 @@ def test_joint_migrations_real_cli(project_cli, first, mode, selector, canonical
     checked = subprocess.run([sys.executable, "-m", "csk", "check", "app"], cwd=root, capture_output=True, text=True, timeout=60)
     assert checked.returncode == 0, checked
     assert "schema_version 3 valid" in checked.stdout
+    # A clean source Skillfile still refuses legacy additions; schema 1 accepts the same declaration.
+    before = _snapshot(root, home)
+    result = command(root, "add", "next", "--tag", "v1")
+    assert result.returncode == 2 and "source selectors" in result.stderr
+    assert "skillfile_deprecated_form" not in result.stderr
+    assert _snapshot(root, home) == before
+    path.write_text(json.dumps({"schema_version": 1, "agents": ["claude_code"], "skills": []}))
     result = command(root, "add", "next", "--tag", "v1")
     assert result.returncode == 0, result
-    assert json.loads(path.read_bytes())["skills"][0]["name"] == "next"
+    assert json.loads(path.read_bytes())["skills"] == [{"name": "next", "tag": "v1"}]
 
 
 # Both real read-only command routes warn once per form on each invocation; clean neighbours produce valid stdout without warnings.

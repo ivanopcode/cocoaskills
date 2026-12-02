@@ -13,9 +13,9 @@ Completeness is derived, not hand-listed:
   guarded and multiplicity-singleton per (module, function, op);
 * each driver fault-injects its seam through the fault helper, which
   records every firing;
-* the linkage test at the end of this module (it must stay last: the
-  suite runs single-process in file order) requires every enumerated
-  (module, function, op) to have been faulted with all four errnos.
+* each driver checks its own actual firing on its assigned worker;
+* the linkage test independently checks that the selected drivers cover
+  every enumerated (module, function, op) with all four errnos.
 
 A seam added later fails either the guard test, the multiplicity test,
 or the linkage test instead of going unguarded.
@@ -56,6 +56,38 @@ _POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits 
 _NOT_ROOT = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses permission bits"
 )
+
+
+def _covers(module, function, operation=None, *, err=None):
+    """Declare the actual syscall/errno pair this individual driver must exercise."""
+    def decorate(test):
+        test.seam_contract = (module, function, operation, err)
+        return test
+    return decorate
+
+
+def _expected_firing(item):
+    contract = getattr(item.obj, "seam_contract", None)
+    if contract is None:
+        return None
+    module, function, operation, err = contract
+    params = item.callspec.params if hasattr(item, "callspec") else {}
+    return (module, function, operation if operation is not None else params["op"],
+            err if err is not None else params["err"])
+
+
+@pytest.fixture(autouse=True)
+def _check_driver_firing(request):
+    # Each worker observes only its current test; a sibling or an earlier run cannot provide evidence.
+    FIRED.clear()
+    try:
+        yield
+        expected = _expected_firing(request.node)
+        assert FIRED == ([expected] if expected is not None else []), (
+            f"{request.node.nodeid}: expected {expected!r}; actual firings {FIRED!r}"
+        )
+    finally:
+        FIRED.clear()
 
 
 def _configured(tmp_path: Path, skills_root: Path, csk_home: Path, monkeypatch) -> Path:
@@ -137,10 +169,11 @@ def test_enumeration_pins_known_seams():
     assert ("csk.audit.trust", "pin_content_hash", "write_text") in groups
     assert ("csk.manifest", "load_manifest", "read_bytes") in groups
     assert ("csk.manifest", "_require_project_dir", "stat") in groups
-    assert ("csk.manifest", "_write_skillfile_text", "write_text") in groups
+    assert ("csk.manifest", "_write_skillfile_text", "os.replace") in groups
+    assert ("csk.manifest", "_write_skillfile_text", "os.link") in groups
     assert ("csk.cli", "_cmd_audit_publish", "read_bytes") in groups
     assert ("csk.cli", "_nearest_parent_manifest", "stat") in groups
-    assert len(groups) == 20, sorted(groups)
+    assert len(groups) == 27, sorted(groups)
 
 
 def test_checker_flags_synthetic_unguarded_seam():
@@ -280,6 +313,7 @@ def test_canonical_chmod0_trust_dir_refuses_csk_audit(
 # ---------------------------------------------------------------------------
 
 
+@_covers('csk.audit.trust', 'load_trust_record', 'read_bytes')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_trust_record_read_refuses(monkeypatch, tmp_path, err):
     csk_home = tmp_path / "home"
@@ -416,6 +450,7 @@ def test_trust_record_parent_recheck_os_error_refuses(monkeypatch, tmp_path):
     assert "re-check denied" in excinfo.value.detail
 
 
+@_covers('csk.audit.trust', '_confirm_missing_trust_path', 'stat')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_trust_record_missing_parent_recheck_fault_refuses(monkeypatch, tmp_path, err):
     """The new parent-stat seam refuses all filesystem faults."""
@@ -439,6 +474,7 @@ def test_trust_record_missing_parent_recheck_fault_refuses(monkeypatch, tmp_path
     assert excinfo.value.code == audit_trust.CODE_TRUST_UNREADABLE
 
 
+@_covers('csk.audit.trust', 'load_cached_verdict', 'read_bytes')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_cached_verdict_read_refuses(monkeypatch, tmp_path, err):
     csk_home = tmp_path / "home"
@@ -482,6 +518,7 @@ def test_cached_verdict_absence_is_miss(tmp_path):
     assert audit_trust.load_cached_verdict(csk_home, _TRUST_HASH, "null", None) is None
 
 
+@_covers('csk.audit.trust', 'store_verdict', 'mkdir')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_store_verdict_mkdir_refuses(monkeypatch, tmp_path, err):
     csk_home = tmp_path / "home"
@@ -499,6 +536,7 @@ def test_store_verdict_mkdir_refuses(monkeypatch, tmp_path, err):
     assert excinfo.value.code == audit_trust.CODE_TRUST_UNWRITABLE
 
 
+@_covers('csk.audit.trust', 'store_verdict', 'write_text')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_store_verdict_write_refuses(monkeypatch, tmp_path, err):
     csk_home = tmp_path / "home"
@@ -513,6 +551,7 @@ def test_store_verdict_write_refuses(monkeypatch, tmp_path, err):
     assert excinfo.value.code == audit_trust.CODE_TRUST_UNWRITABLE
 
 
+@_covers('csk.audit.trust', 'pin_content_hash', 'mkdir')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_pin_mkdir_refuses(monkeypatch, tmp_path, err):
     csk_home = tmp_path / "home"
@@ -526,6 +565,7 @@ def test_pin_mkdir_refuses(monkeypatch, tmp_path, err):
     assert excinfo.value.code == audit_trust.CODE_TRUST_UNWRITABLE
 
 
+@_covers('csk.audit.trust', 'pin_content_hash', 'write_text')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_pin_write_refuses(monkeypatch, tmp_path, err):
     csk_home = tmp_path / "home"
@@ -545,6 +585,7 @@ def test_pin_write_refuses(monkeypatch, tmp_path, err):
 # ---------------------------------------------------------------------------
 
 
+@_covers('csk.manifest', 'load_manifest', 'read_bytes')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_load_manifest_read_refuses(monkeypatch, tmp_path, err):
     project = make_project(tmp_path)
@@ -567,6 +608,7 @@ def test_load_manifest_absence_is_none(tmp_path):
     assert manifest.load_manifest(project) is None
 
 
+@_covers('csk.manifest', '_read_payload', 'read_bytes')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_read_payload_read_refuses(monkeypatch, tmp_path, err):
     """The add/remove reader refuses through its public entry point."""
@@ -594,22 +636,33 @@ def test_read_payload_missing_keeps_not_found_message(tmp_path):
     )
 
 
+@_covers('csk.manifest', '_write_skillfile_text')
 @pytest.mark.parametrize("err", ERRNO_CASES)
-def test_write_payload_write_refuses(monkeypatch, tmp_path, err):
-    project = make_project(tmp_path)
-    write_skillfile(project, {"schema_version": 1, "skills": []})
-    path = project / manifest.MANIFEST_NAME
+@pytest.mark.parametrize("op", ["read_bytes", "stat", "chmod", "os.replace", "os.link", "os.fsync", "unlink", "open"])
+def test_write_payload_write_refuses(monkeypatch, tmp_path, err, op):
+    # A failed replacement leaves its original intact. A failed cleanup follows a complete exclusive creation.
+    path = tmp_path / manifest.MANIFEST_NAME
+    raw = b'{"schema_version":1,"skills":[]}'
+    creating = op in {"os.link", "unlink", "open"}
+    if not creating:
+        path.write_bytes(raw)
     with (
-        fault_at(
-            monkeypatch, module="csk.manifest", func="_write_skillfile_text", op="write_text",
-            target=path, err=err,
-        ) as firings,
-        pytest.raises(manifest.ManifestError, match="Cannot write Skillfile at"),
+        monkeypatch.context() as patch,
+        fault_at(patch, module="csk.manifest", func="_write_skillfile_text",
+                 op=op, target=path, err=err) as firings,
+        pytest.raises(manifest.ManifestError, match="Cannot (write|clean temporary) Skillfile"),
     ):
-        manifest.add_skill_decl(project, name="skill-a", ref_kind="tag", ref="v1")
+        manifest._write_skillfile_text(path, raw.decode() + "\n", expected=None if creating else raw)
     assert firings == [err]
+    if op in {"os.link", "open"}:
+        assert not path.exists()
+    elif op == "unlink":
+        assert path.read_bytes() == raw + b"\n"
+    else:
+        assert path.read_bytes() == raw
 
 
+@_covers('csk.manifest', '_require_project_dir', 'stat')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_require_project_dir_stat_refuses(monkeypatch, tmp_path, err):
     project = make_project(tmp_path)
@@ -637,6 +690,7 @@ def test_require_project_dir_absence_reports_does_not_exist(tmp_path, shape):
     assert str(excinfo.value) == f"project path does not exist: {target}"
 
 
+@_covers('csk.manifest', '_skillfile_present', 'stat')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_skillfile_present_stat_refuses(monkeypatch, tmp_path, err):
     project = make_project(tmp_path)
@@ -660,6 +714,7 @@ def test_ensure_empty_manifest_present_is_untouched(tmp_path):
     assert (project / manifest.MANIFEST_NAME).read_text(encoding="utf-8") == sentinel
 
 
+@_covers('csk.manifest', '_require_project_dir', 'stat', err=errno.EACCES)
 def test_ensure_project_manifest_caller_proof(monkeypatch, tmp_path):
     """The shared project probe refuses through the second ensure entry."""
 
@@ -684,6 +739,7 @@ def _hybrid_status_setup(tmp_path, skills_root, csk_home, monkeypatch):
     return project
 
 
+@_covers('csk.cli', '_cmd_hybrid', 'read_bytes')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_hybrid_status_marker_read_degrades(monkeypatch, tmp_path, skills_root, csk_home, capsys, err):
     _hybrid_status_setup(tmp_path, skills_root, csk_home, monkeypatch)
@@ -720,6 +776,7 @@ def test_hybrid_status_marker_states(monkeypatch, tmp_path, skills_root, csk_hom
     assert "[unreadable marker]" in capsys.readouterr().out
 
 
+@_covers('csk.cli', '_cmd_bootstrap', 'stat')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_bootstrap_stat_refuses(monkeypatch, tmp_path, capsys, err):
     cfg_path = tmp_path / "cfg" / "config.json"
@@ -736,6 +793,7 @@ def test_bootstrap_stat_refuses(monkeypatch, tmp_path, capsys, err):
     assert "cannot inspect config" in capsys.readouterr().err
 
 
+@_covers('csk.cli', '_cmd_init', 'stat')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_init_stat_refuses(monkeypatch, tmp_path, capsys, err):
     # resolve() is bypassed so the fault can only fire at the stat probe:
@@ -782,6 +840,7 @@ def test_init_symlink_loop_is_structured_refusal(tmp_path, capsys):
     assert capsys.readouterr().err.startswith("error: ")
 
 
+@_covers('csk.cli', '_cmd_config_show', 'read_bytes')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_config_show_read_refuses(monkeypatch, tmp_path, skills_root, csk_home, capsys, err):
     """Each injected bounded-read error keeps config display's typed refusal."""
@@ -810,6 +869,7 @@ def test_config_show_missing_reports_does_not_exist(monkeypatch, tmp_path, capsy
     assert "Config does not exist" in captured.out
 
 
+@_covers('csk.cli', '_cmd_audit_publish', 'read_bytes')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_audit_publish_read_refuses(monkeypatch, tmp_path, skills_root, csk_home, capsys, err):
     _configured(tmp_path, skills_root, csk_home, monkeypatch)
@@ -841,6 +901,7 @@ def test_audit_publish_missing_is_structured_refusal(
     assert "cannot read audit record file" in capsys.readouterr().err
 
 
+@_covers('csk.cli', '_project_path_suffix', 'stat')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_list_suffix_stat_degrades(monkeypatch, tmp_path, csk_home, skills_root, capsys, err):
     project = make_project(tmp_path)
@@ -865,6 +926,7 @@ def test_list_suffix_stat_degrades(monkeypatch, tmp_path, csk_home, skills_root,
     assert f"path={project} (unreadable)" in capsys.readouterr().out
 
 
+@_covers('csk.cli', '_nearest_parent_manifest', 'stat')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_parent_manifest_stat_refuses(monkeypatch, tmp_path, capsys, err):
     target = tmp_path / "project"
@@ -880,6 +942,7 @@ def test_parent_manifest_stat_refuses(monkeypatch, tmp_path, capsys, err):
     assert "Cannot inspect" in capsys.readouterr().err
 
 
+@_covers('csk.cli', '_render_configured_project_resolution', 'stat')
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_configured_resolution_stat_refuses(
     monkeypatch, tmp_path, csk_home, skills_root, capsys, err
@@ -979,36 +1042,25 @@ def test_gate_plans_trust_refusal_blocks_without_warning(
 
 # ---------------------------------------------------------------------------
 # Linkage: every derived seam was fault-injected with every errno.
-# This test must stay last in this module.
+# Collection and per-driver evidence are independent of test order.
 # ---------------------------------------------------------------------------
 
 
-def test_linkage_every_enumerated_seam_faulted():
-    """The derived enumeration and the fired faults cover each other.
-
-    Every (module, function, op) found by inspection must have been
-    fault-injected with all four errnos by its driver, and every firing
-    must name a real enumerated seam, so neither a new seam nor a stale
-    driver passes silently.
-    """
-
+def test_linkage_every_enumerated_seam_faulted(request):
+    """The selected, mandatory drivers must cover exactly the independent syscall/errno matrix."""
     assert set(IN_SCOPE_MODULES) == {"csk.audit.trust", "csk.manifest", "csk.cli"}
-    enumerated = {(seam.module, seam.func, seam.op) for seam in enumerate_all_seams()}
-    assert enumerated, "empty enumeration proves nothing"
-    fired = {(module, func, op, err) for module, func, op, err in FIRED}
-    assert fired, "no fault fired; drivers did not run before the linkage test"
-
-    missing = [
-        (module, func, op, name)
-        for module, func, op in sorted(enumerated)
-        for err, name in FAULT_ERRNOS
-        if (module, func, op, err) not in fired
-    ]
-    assert not missing, missing
-
-    stale = [
-        (module, func, op)
-        for module, func, op, _ in sorted(fired)
-        if (module, func, op) not in enumerated
-    ]
-    assert not stale, stale
+    required = {(seam.module, seam.func, seam.op, err)
+                for seam in enumerate_all_seams() for err, _ in FAULT_ERRNOS}
+    selected = set()
+    for item in request.session.items:
+        if item.path != request.node.path:
+            continue
+        expected = _expected_firing(item)
+        if expected is not None:
+            # A collected driver that can skip or xfail cannot guarantee dynamic coverage.
+            for name in ("skip", "skipif", "xfail"):
+                assert item.get_closest_marker(name) is None, f"{item.nodeid}: optional seam driver ({name})"
+            selected.add(expected)
+    assert required, "empty enumeration proves nothing"
+    assert selected == required, (f"Missing firings: {sorted(required - selected)}; "
+                                  f"Unrecognized firings: {sorted(selected - required)}")

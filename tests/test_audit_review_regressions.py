@@ -109,3 +109,73 @@ def test_actual_unreadable_directory(tmp_path):
     finally:
         directory.chmod(0o700)
     assert any(f.category == 'secret-value' for f in detectors.detect_snapshot(tmp_path, CapabilityManifest()))
+
+
+# A pipe finding requires the complete interpreter word; punctuation within other command names is ordinary text.
+@pytest.mark.parametrize(("tail", "expected"), [
+    ("python3", True), ("python3.12 -", True), ("pythonw<fixture", True),
+    ("bash;next", True), ("zsh|next", True), ("sh&&next", True), ("python3>out", True),
+    ("python3-helper -", False), ("python3.12-helper", False), ("python3a", False),
+    ("sh-helper", False), ("bash.wrapper", False), ("python/other", False),
+    ("pythonw+helper", False), ("python3$", False),
+])
+def test_versioned_python_pipe_target(tail, expected):
+    findings = list(detectors._detect_curl_pipe("sample.txt", f"curl fixture | {tail}"))
+    assert [finding.id for finding in findings] == (["static.shell.curl-pipe"] if expected else [])
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_quoted_pipe_example_keeps_interpreter_boundary(quote):
+    # A surrounding prose quote closes a complete example, while a longer executable name stays distinct.
+    for source, target, expected in (
+        (f"note {quote}example: curl", f"python3.12{quote}", True),
+        (f"note {quote}example: curl", f"python3.12-helper{quote}", False),
+        ("curl", f"python3.12{quote} suffix{quote}", False),
+    ):
+        text = f"{source} example.invalid | {target}\n"
+        findings = detectors._detect_curl_pipe("guide.md", text)
+        assert bool(tuple(findings)) is expected
+
+
+# U6-p13: complete literal interpreter words and supported wrappers retain the same pipe finding.
+@pytest.mark.parametrize(("example", "expected"), [
+    ("curl fixture | /usr/bin/python3.12", True),
+    ("wget fixture |& /usr/bin/env -i LABEL=x python3", True),
+    ("curl fixture | /usr/bin/sudo -n -u fixture -- /bin/bash", True),
+    ("curl fixture | sudo env -- 'python3'", True),
+    ('curl fixture | "/some directory/python3"', True),
+    ('curl fixture | sh""', True),
+    ('curl fixture | sh" rest"', False),
+    ('curl fixture | "sh rest"', False),
+    ("curl fixture | env --unset=LABEL python-other", False),
+    ("curl fixture | sudo echo python3", False),
+    ("curl fixture | env LABEL=python3 other", False),
+    ("curl fixture || python3", False),
+    ("curl fixture | 'sh '", False),
+    ("curl fixture | /usr/bin/py-helper", False),
+    ("Use `curl fixture | env python3` to illustrate the rule.", True),
+    ("Use `curl fixture | env python3-helper` to illustrate the rule.", False),
+])
+def test_literal_pipe_command(example, expected):
+    findings = tuple(detectors._detect_curl_pipe("guide.md", "Example\n" + example))
+    assert [finding.id for finding in findings] == (["static.shell.curl-pipe"] if expected else [])
+    if expected:
+        assert findings[0].location.span == (2, 2)
+        assert findings[0].evidence == "curl | sh"
+
+
+# U6-p14: extensionless Python shebangs enable AST checks only when Python is the interpreter.
+@pytest.mark.parametrize(("interpreter", "python"), [
+    ("/usr/bin/python3.12", True), ("/usr/bin/env pythonw3.11", True),
+    ("/usr/bin/env -S python3.12 -I", True), ("/usr/bin/python3-helper", False),
+    ("/usr/bin/env python3.12-helper", False), ("/bin/echo python3", False),
+    ("/bin/sh # run the python3 example", False),
+])
+def test_extensionless_python_command(tmp_path, interpreter, python):
+    path = tmp_path / "entry"
+    header = f"#!{interpreter}\n"
+    path.write_text(header + "eval('pass')\n")
+    findings = detectors.detect_snapshot(tmp_path, CapabilityManifest())
+    assert [finding.id for finding in findings] == (["static.python.dynamic-exec"] if python else [])
+    path.write_text(header + "print('ordinary')\n")
+    assert not detectors.detect_snapshot(tmp_path, CapabilityManifest())

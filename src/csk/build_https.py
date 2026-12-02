@@ -204,6 +204,8 @@ def _credential_environment(home: str | None) -> dict[str, str]:
         environment["HOME"] = home
         environment["USERPROFILE"] = home
     environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment["GIT_ASKPASS"] = ""
+    environment["SSH_ASKPASS"] = ""
     environment["GCM_INTERACTIVE"] = "never"
     return environment
 
@@ -217,7 +219,7 @@ def _run_credential(
     payload = "".join(f"{key}={value}\n" for key, value in request.items()) + "\n"
     try:
         completed = git_ops.run_git(
-            (resolve_tool("git", executable=git), "credential", action),
+            (resolve_tool("git", executable=git), "-c", "core.askPass=", "credential", action),
             input=payload.encode("utf-8"),
             capture_output=True,
             timeout=_GIT_TIMEOUT,

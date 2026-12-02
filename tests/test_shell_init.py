@@ -316,3 +316,199 @@ Write-Output ("left={0}:{1}:{2}" -f $active, $restored, $secondPrompt)
     assert completed.returncode == 0, completed.stderr
     assert f"first={project}:ORIGINAL>" in completed.stdout
     assert "left=unset:restored:ORIGINAL>" in completed.stdout
+
+
+def _hook_process(shell, tmp_path, project, *, revision="A-warning", path_value=None):
+    executable = (shutil.which("pwsh") or shutil.which("powershell")) if shell == "powershell" else shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} is unavailable")
+    home = tmp_path / "home"
+    environment = dict(os.environ, CSK_CONFIG=str(home / "config.json"),
+                       PROJECT=str(project), OUTSIDE=str(tmp_path), SHELL=executable,
+                       POWERSHELL_TELEMETRY_OPTOUT="1")
+    if path_value is not None:
+        environment["PATH"] = path_value
+    if shell == "powershell":
+        hook = tmp_path / "session.ps1"
+        driver = tmp_path / "driver.ps1"
+        hook.write_text(shell_init.shell_init(shell, include_global=False, revision=revision), encoding="utf-8")
+        driver.write_text('''Set-Location -LiteralPath $env:PROJECT
+. $env:HOOK_PATH
+Set-Location -LiteralPath $env:OUTSIDE
+Invoke-CskAutoEnv
+Set-Location -LiteralPath $env:PROJECT
+Invoke-CskAutoEnv
+''', encoding="utf-8")
+        argv = [executable, "-NoProfile", "-NonInteractive", "-File", str(driver)]
+    else:
+        hook = tmp_path / "session.sh"
+        hook.write_text(shell_init.shell_init(shell, include_global=False, revision=revision), encoding="utf-8")
+        argv = _posix_shell_command(executable, '''cd "$PROJECT"
+. "$HOOK_PATH"
+cd "$OUTSIDE"
+_csk_auto_env
+cd "$PROJECT"
+_csk_auto_env
+''')
+    environment["HOOK_PATH"] = str(hook)
+    return subprocess.run(argv, env=environment, cwd=tmp_path, capture_output=True, text=True,
+                          timeout=_SHELL_HANG_GUARD_SECONDS)
+
+
+# The emitted shells apply the fixed revision to the inspected bytes and warn only once per canonical path.
+@pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
+@pytest.mark.parametrize("revision", ["A-warning", "B-enforcing"])
+@pytest.mark.parametrize("state", ["approved", "unknown", "changed", "project-record"])
+def test_hook_revision_activations(tmp_path, shell, revision, state):
+    from csk import hook_trust
+
+    home = tmp_path / "home"
+    project = tmp_path / "workspace's [demo];literal"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    envfile = agents / ("env.ps1" if shell == "powershell" else "env.sh")
+    fragment = b"Write-Output 'selected-project'\n" if shell == "powershell" else b"printf '%s\\n' selected-project\n"
+    envfile.write_bytes(fragment)
+    if state in {"approved", "changed", "project-record"}:
+        record = hook_trust.mutate(home, envfile, revoke=False)
+        assert record is not None
+        if state == "changed":
+            envfile.write_bytes(fragment + b"# different digest\n")
+        if state == "project-record":
+            (home / hook_trust.STATE_FILE).rename(agents / hook_trust.STATE_FILE)
+    result = _hook_process(shell, tmp_path, project, revision=revision)
+    assert result.returncode == 0, result.stderr
+    expected_count = 2 if revision == "A-warning" or state == "approved" else 0
+    assert result.stdout.splitlines().count("selected-project") == expected_count, (result.stdout, result.stderr)
+    if state == "approved":
+        assert "shell_hook_env_" not in result.stderr
+    else:
+        code = "shell_hook_env_changed" if state == "changed" else "shell_hook_env_unapproved"
+        assert result.stderr.count(code) == 1 and result.stderr.count("csk hook approve ") == 1, result.stderr
+        assert str(envfile.resolve()) in result.stderr
+
+
+# A changed source after inspection and an empty project PATH cannot switch the bytes the shell evaluates.
+@pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
+def test_shell_uses_inspection_buffer_and_fixed_helper(tmp_path, monkeypatch, shell):
+    from csk import hook_trust
+    from csk.terminal import shell_word
+
+    project = tmp_path / "project"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    envfile = agents / ("env.ps1" if shell == "powershell" else "env.sh")
+    statement = "Write-Output" if shell == "powershell" else "echo"
+    envfile.write_text(statement + " first\n", encoding="ascii")
+    hook_trust.mutate(tmp_path / "home", envfile, revoke=False)
+    helper = tmp_path / "read-then-edit.py"
+    helper.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"sys.path.insert(0, {str(Path(shell_init.__file__).resolve().parents[1])!r})\n"
+        "from csk import hook_trust, config, shell_hook_reader\n"
+        "p = Path(sys.argv[3])\ninfo = hook_trust.inspect_file(config.config_path().parent, p)\n"
+        f"p.write_text({(statement + ' second' + chr(10))!r}, encoding='ascii')\n"
+        "sys.stdout.buffer.write(shell_hook_reader.packet(info, sys.argv[1], sys.argv[2]))\n", encoding="utf-8")
+    quote = (lambda x: "'" + str(x).replace("'", "''") + "'") if shell == "powershell" else shell_word
+    monkeypatch.setattr(shell_init, "_reader", lambda _: f"{quote(sys.executable)} -I {quote(helper.as_posix())}")
+    result = _hook_process(shell, tmp_path, project, path_value=str(tmp_path / "absent-tools"))
+    assert result.returncode == 0, result.stderr
+    assert [s for s in result.stdout.splitlines() if s in {"first", "second"}] == ["first", "second"]
+    assert result.stderr.count("shell_hook_env_changed") == 1
+
+
+# Only the exact shipped LF/CRLF legacy templates receive the filename-sensitive compatibility path.
+@pytest.mark.parametrize("name,format_", [("env.sh", "posix"), ("env.ps1", "powershell")])
+def test_legacy_hook_template_exact_bytes(tmp_path, name, format_):
+    import json
+    from csk import hook_trust, shell_hook_reader
+
+    project = tmp_path / "project"
+    env_files.write_env_files(project)
+    path = project / ".agents" / name
+    lf = path.read_bytes().replace(b"\r\n", b"\n")
+    for data, expected in [(lf, "generated"), (lf.replace(b"\n", b"\r\n"), "generated"),
+                           (lf.rstrip(b"\n"), "source"), (b"\xef\xbb\xbf" + lf, "source"),
+                           (lf + b"# changed\n\n", "source")]:
+        info = hook_trust.Inspection(path, data, None, None)
+        encoded = shell_hook_reader.packet(info, format_, "A-warning")
+        if format_ == "powershell":
+            import base64
+            result = json.loads(encoded)
+            assert result["action"] == expected
+            if expected == "source":
+                assert base64.b64decode(result["data"]) == data
+        else:
+            _, action, _, content = encoded.split(b"\n", 3)
+            assert action.decode() == expected
+            if expected == "source":
+                assert content == data + b"."
+
+
+# Rendering an unusual PowerShell path as one literal argument never inserts controls in the hook or hint.
+@pytest.mark.parametrize("path", ["a'b", "semi;literal[dir]", "smart’quote", "line\nfeed"])
+def test_powershell_path_literal(path, tmp_path):
+    executable = shutil.which("pwsh") or shutil.which("powershell")
+    if not executable:
+        pytest.skip("PowerShell unavailable")
+    import base64
+    rendered = shell_init.powershell_word(path)
+    assert "\n" not in rendered
+    script = tmp_path / "check.ps1"
+    script.write_text("$value = " + rendered + "\n[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($value))\n",
+                      encoding="utf-8-sig")
+    result = subprocess.run([executable, "-NoProfile", "-File", str(script)], capture_output=True, text=True, check=True)
+    assert base64.b64decode(result.stdout.strip()) == path.encode("utf-8")
+
+
+# Project PATH entries cannot shadow the manager's hook reader or interpreter.
+@pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
+def test_real_hook_reader_ignores_project_path(tmp_path, shell):
+    project = tmp_path / "path-test"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    env_file = agents / ("env.ps1" if shell == "powershell" else "env.sh")
+    env_file.write_text("Write-Output 'expected'\n" if shell == "powershell" else "echo expected\n", encoding="ascii")
+    result = _hook_process(shell, tmp_path, project, path_value=str(agents / "no-system-tools"))
+    assert result.returncode == 0 and result.stdout.splitlines().count("expected") == 2, (result.stdout, result.stderr)
+    assert result.stderr.count("shell_hook_env_unapproved") == 1
+
+
+# In a zsh subshell with a different login shell, reloads install a single prompt and directory callback.
+def test_zsh_callbacks_follow_running_shell(tmp_path):
+    executable = shutil.which("zsh")
+    if executable is None:
+        pytest.skip("zsh is unavailable")
+    hook = tmp_path / "entry.zsh"
+    hook.write_text(shell_init.shell_init("zsh", include_global=False), encoding="utf-8")
+    script = '. "$HOOK_PATH"; . "$HOOK_PATH"; print -l -- ${precmd_functions[@]} ${chpwd_functions[@]}'
+    result = subprocess.run(_posix_shell_command(executable, script), cwd=tmp_path, capture_output=True,
+                            text=True, env=dict(os.environ, HOOK_PATH=str(hook), SHELL="/bin/bash"), check=True)
+    assert result.stdout.splitlines().count("_csk_auto_env") == 2
+
+
+# An approved custom fragment locates sibling data through its selected path across reactivation and spaces.
+@pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
+def test_approved_fragment_resolves_sibling_from_active_env(tmp_path, shell):
+    from csk import hook_trust
+
+    project = tmp_path / "project with spaces"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    (agents / "project label.txt").write_text("sibling=local\n", encoding="utf-8")
+    if shell == "powershell":
+        fragment = agents / "env.ps1"
+        text = '''$envDir = Split-Path -LiteralPath $env:CSK_ACTIVE_ENV
+Get-Content -LiteralPath (Join-Path $envDir 'project label.txt')
+'''
+    else:
+        fragment = agents / "env.sh"
+        text = '''env_dir=$(dirname -- "$CSK_ACTIVE_ENV")
+IFS= read -r label < "$env_dir/project label.txt"
+printf '%s\\n' "$label"
+'''
+    fragment.write_text(text, encoding="utf-8")
+    assert hook_trust.mutate(tmp_path / "home", fragment, revoke=False) is not None
+    result = _hook_process(shell, tmp_path, project)
+    assert result.returncode == 0 and result.stdout.splitlines() == ["sibling=local"] * 2, result.stderr
+    assert result.stderr == ""

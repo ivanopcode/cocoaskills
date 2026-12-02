@@ -5,6 +5,8 @@ import os
 import shutil
 import stat
 
+import pytest
+
 from conftest import make_config, make_project, make_skill_repo, write_skillfile
 
 from csk import gc, installer
@@ -254,8 +256,10 @@ def test_snapshot_cache_gc_removes_unreferenced_keeps_referenced(tmp_path, skill
 
     stale = csk_home / "cache" / "skill-tool" / ("0" * 40) / "snapshot"
     stale.mkdir(parents=True)
+    os.utime(stale, (1, 1))  # Outside the snapshot publication grace period.
     nested_stale = csk_home / "cache" / "internal" / "skill-x" / ("1" * 40) / "snapshot"
     nested_stale.mkdir(parents=True)
+    os.utime(nested_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     stats = gc_mod.collect_runtime(cfg, csk_home)
 
@@ -287,6 +291,7 @@ def test_successful_install_runs_snapshot_and_remaining_orphan_gc(
         csk_home / "cache" / "stale-source" / ("0" * 40) / "snapshot"
     )
     stale_snapshot.mkdir(parents=True)
+    os.utime(stale_snapshot, (1, 1))  # Outside the snapshot publication grace period.
     process = subprocess.run(
         [sys.executable, "-c", "import os; print(os.getpid())"],
         check=True,
@@ -346,19 +351,20 @@ def test_collect_snapshots_preserves_live_snapshot_containing_snapshot_dirs(
     from csk import cli
 
     # Function-level regression witness + positive control.
-    live_snap = csk_home / "cache" / "src" / "c1" / "snapshot"
+    live_snap = csk_home / "cache" / "src" / ("1" * 40) / "snapshot"
     (live_snap / "snapshot").mkdir(parents=True)
     (live_snap / "snapshot" / "a.txt").write_text("top-level", encoding="utf-8")
     (live_snap / "foo" / "snapshot").mkdir(parents=True)
     (live_snap / "foo" / "snapshot" / "b.txt").write_text("nested", encoding="utf-8")
     (live_snap / "SKILL.md").write_text("---\nname: src\n---\n", encoding="utf-8")
 
-    stale_snap = csk_home / "cache" / "src" / "c2" / "snapshot"
+    stale_snap = csk_home / "cache" / "src" / ("2" * 40) / "snapshot"
     stale_snap.mkdir(parents=True)
     (stale_snap / "SKILL.md").write_text("---\nname: src\n---\n", encoding="utf-8")
+    os.utime(stale_snap, (1, 1))
 
     warnings: list[str] = []
-    removed = gc._collect_snapshots(csk_home, {("src", "c1")}, warnings=warnings)
+    removed = gc._collect_snapshots(csk_home, {("src", "1" * 40)}, warnings=warnings)
     assert removed == 1
     assert warnings == []
     assert (live_snap / "SKILL.md").is_file()
@@ -414,6 +420,7 @@ def test_collect_snapshots_preserves_live_snapshot_containing_snapshot_dirs(
 
     extra_stale = csk_home / "cache" / "skill-snap" / ("0" * 40) / "snapshot"
     extra_stale.mkdir(parents=True)
+    os.utime(extra_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
     assert cli.main(["gc"]) == 0
@@ -436,8 +443,9 @@ def test_collect_snapshots_retains_shallow_snapshot_dirs_with_warnings(
     one_below.mkdir(parents=True)
     (one_below / "keep.txt").write_text("one", encoding="utf-8")
 
-    stale = csk_home / "cache" / "valid-source" / "deadbeef" / "snapshot"
+    stale = csk_home / "cache" / "valid-source" / ("1" * 40) / "snapshot"
     stale.mkdir(parents=True)
+    os.utime(stale, (1, 1))  # Outside the snapshot publication grace period.
 
     project = make_project(tmp_path, "shallow-proj")
     write_skillfile(project, {"schema_version": 1, "skills": []})
@@ -457,42 +465,45 @@ def test_collect_snapshots_retains_sources_with_snapshot_path_segment_with_warni
     tmp_path, skills_root, csk_home
 ):
     # Sources whose path contains a `snapshot` segment (including host/snapshot/repo and deeper org/team/snapshot/repo) are retained with warnings, live sibling sources under the same host/org survive, and unreferenced sibling/normal snapshots are still collected.
-    shallow_source = csk_home / "cache" / "snapshot" / "skill-a" / "c1" / "snapshot"
+    shallow_source = csk_home / "cache" / "snapshot" / "skill-a" / ("1" * 40) / "snapshot"
     shallow_source.mkdir(parents=True)
     (shallow_source / "SKILL.md").write_text("a", encoding="utf-8")
 
-    host_snapshot_repo = csk_home / "cache" / "host" / "snapshot" / "repo" / "c2" / "snapshot"
+    host_snapshot_repo = csk_home / "cache" / "host" / "snapshot" / "repo" / ("2" * 40) / "snapshot"
     host_snapshot_repo.mkdir(parents=True)
     (host_snapshot_repo / "SKILL.md").write_text("b", encoding="utf-8")
-    host_sibling_live = csk_home / "cache" / "host" / "other-repo" / "c2live" / "snapshot"
+    host_sibling_live = csk_home / "cache" / "host" / "other-repo" / ("2" * 40) / "snapshot"
     host_sibling_live.mkdir(parents=True)
     (host_sibling_live / "SKILL.md").write_text("live-sibling", encoding="utf-8")
-    host_sibling_stale = csk_home / "cache" / "host" / "stale-repo" / "c2stale" / "snapshot"
+    host_sibling_stale = csk_home / "cache" / "host" / "stale-repo" / ("6" * 40) / "snapshot"
     host_sibling_stale.mkdir(parents=True)
+    os.utime(host_sibling_stale, (1, 1))  # Outside the snapshot publication grace period.
 
-    deep_live = csk_home / "cache" / "org" / "team" / "snapshot" / "c3" / "snapshot"
+    deep_live = csk_home / "cache" / "org" / "team" / "snapshot" / ("3" * 40) / "snapshot"
     deep_live.mkdir(parents=True)
     (deep_live / "SKILL.md").write_text("c", encoding="utf-8")
 
     deep_with_sibling = csk_home / "cache" / "corp" / "eng" / "snapshot" / "repo" / "c4" / "snapshot"
     deep_with_sibling.mkdir(parents=True)
     (deep_with_sibling / "SKILL.md").write_text("d", encoding="utf-8")
-    deep_sibling_live = csk_home / "cache" / "corp" / "eng" / "other-repo" / "c4live" / "snapshot"
+    deep_sibling_live = csk_home / "cache" / "corp" / "eng" / "other-repo" / ("4" * 40) / "snapshot"
     deep_sibling_live.mkdir(parents=True)
     (deep_sibling_live / "SKILL.md").write_text("corp-live-sibling", encoding="utf-8")
-    deep_sibling_stale = csk_home / "cache" / "corp" / "eng" / "stale-repo" / "c4stale" / "snapshot"
+    deep_sibling_stale = csk_home / "cache" / "corp" / "eng" / "stale-repo" / ("7" * 40) / "snapshot"
     deep_sibling_stale.mkdir(parents=True)
+    os.utime(deep_sibling_stale, (1, 1))  # Outside the snapshot publication grace period.
 
-    stale_normal = csk_home / "cache" / "normal-src" / "c5" / "snapshot"
+    stale_normal = csk_home / "cache" / "normal-src" / ("5" * 40) / "snapshot"
     stale_normal.mkdir(parents=True)
+    os.utime(stale_normal, (1, 1))  # Outside the snapshot publication grace period.
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(
         csk_home,
         {
-            ("host/other-repo", "c2live"),
-            ("org/team/snapshot", "c3"),
-            ("corp/eng/other-repo", "c4live"),
+            ("host/other-repo", "2" * 40),
+            ("org/team/snapshot", "3" * 40),
+            ("corp/eng/other-repo", "4" * 40),
         },
         warnings=warnings,
     )
@@ -513,12 +524,13 @@ def test_collect_snapshots_retains_sources_with_snapshot_path_segment_with_warni
 def test_collect_snapshots_never_touches_or_prunes_registry_cache(csk_home):
     # The audit registry cache under cache/registry is skipped by snapshot enumeration and never deleted or pruned, even when it holds nested directories named snapshot, while a stale snapshot beside it is removed.
     registry_dir = csk_home / "cache" / "registry"
-    (registry_dir / "nested" / "c1" / "snapshot").mkdir(parents=True)
-    (registry_dir / "nested" / "c1" / "snapshot" / "data.json").write_text("{}", encoding="utf-8")
+    (registry_dir / "nested" / ("1" * 40) / "snapshot").mkdir(parents=True)
+    (registry_dir / "nested" / ("1" * 40) / "snapshot" / "data.json").write_text("{}", encoding="utf-8")
     (registry_dir / "records-abc.json").write_text("{}", encoding="utf-8")
 
-    stale = csk_home / "cache" / "stale-src" / "c2" / "snapshot"
+    stale = csk_home / "cache" / "stale-src" / ("2" * 40) / "snapshot"
     stale.mkdir(parents=True)
+    os.utime(stale, (1, 1))  # Outside the snapshot publication grace period.
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, set(), warnings=warnings)
@@ -527,7 +539,7 @@ def test_collect_snapshots_never_touches_or_prunes_registry_cache(csk_home):
     assert warnings == []
     assert not stale.parent.exists()
     assert (registry_dir / "records-abc.json").is_file()
-    assert (registry_dir / "nested" / "c1" / "snapshot" / "data.json").is_file()
+    assert (registry_dir / "nested" / ("1" * 40) / "snapshot" / "data.json").is_file()
 
 
 def test_validate_legacy_runtime_ignores_nested_snapshot_content_decoy(tmp_path, csk_home):
@@ -597,8 +609,9 @@ def test_collect_snapshots_retains_symlinked_snapshot_and_warns(tmp_path, csk_ho
     linked_commit.mkdir(parents=True)
     (linked_commit / "snapshot").symlink_to(outside)
 
-    real_stale = csk_home / "cache" / "real-src" / "c2" / "snapshot"
+    real_stale = csk_home / "cache" / "real-src" / ("2" * 40) / "snapshot"
     real_stale.mkdir(parents=True)
+    os.utime(real_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, set(), warnings=warnings)
@@ -616,8 +629,9 @@ def test_collect_snapshots_does_not_descend_into_staging_tmp_dirs(csk_home):
     (orphan_tmp / "snapshot").mkdir(parents=True)
     (orphan_tmp / "snapshot" / "inside.txt").write_text("staging", encoding="utf-8")
 
-    real_stale = csk_home / "cache" / "src" / "c2" / "snapshot"
+    real_stale = csk_home / "cache" / "src" / ("2" * 40) / "snapshot"
     real_stale.mkdir(parents=True)
+    os.utime(real_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, set(), warnings=warnings)
@@ -710,6 +724,7 @@ def test_validate_legacy_runtime_and_install_succeed_with_ds_store_registry_skil
 
     stale_ds = csk_home / "cache" / "stale-ds" / ("6" * 40) / "snapshot"
     stale_ds.mkdir(parents=True)
+    os.utime(stale_ds, (1, 1))  # Outside the snapshot publication grace period.
     (stale_ds.parent / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
 
     # Second install runs validate_legacy_store over every runtime generation AND post-install GC.
@@ -721,9 +736,127 @@ def test_validate_legacy_runtime_and_install_succeed_with_ds_store_registry_skil
     # Direct GC positive control: stale snapshot with .DS_Store is removed with zero warnings.
     stale_ds2 = csk_home / "cache" / "stale-ds-2" / ("7" * 40) / "snapshot"
     stale_ds2.mkdir(parents=True)
+    os.utime(stale_ds2, (1, 1))  # Outside the snapshot publication grace period.
     (stale_ds2.parent / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, {("skill-ds", live_commit_dir.name)}, warnings=warnings)
     assert removed == 1
     assert not stale_ds2.parent.exists()
     assert not any("stale-ds-2" in w for w in warnings)
+
+
+# A corrupt or unreadable registry cannot be replaced with just the current consumer.
+@pytest.mark.parametrize("fault", ["syntax", "shape", "unreadable"])
+def test_record_consumer_refuses_uncertain_registry(tmp_path, monkeypatch, fault):
+    from csk import consumers, snapshot_retention
+
+    home = tmp_path / "home"
+    home.mkdir()
+    registry = consumers.registry_path(home)
+    first, second = tmp_path / "first", tmp_path / "second"
+    consumers.record_consumer(home, first)
+    good = registry.read_bytes()
+    if fault == "unreadable":
+        def denied(*args, **kwargs):
+            raise PermissionError("unreadable test registry")
+        monkeypatch.setattr(snapshot_retention, "read_reference", denied)
+    else:
+        registry.write_bytes(b"{" if fault == "syntax" else b'{"schema_version":1,"consumers":false}')
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="consumers.json"):
+        consumers.record_consumer(home, second)
+    assert registry.read_bytes() == before
+    monkeypatch.undo()
+    registry.write_bytes(good)
+    consumers.record_consumer(home, second)
+    assert consumers.load_consumers(home) == [first, second]
+
+# Refusing a damaged registry on reinstall protects already-published contexts and membership.
+def test_install_preserves_context_when_consumer_registry_is_corrupt(tmp_path, skills_root, csk_home):
+    project = make_project(tmp_path)
+    make_skill_repo(skills_root, "one", tag="v1")
+    write_skillfile(project, {"schema_version": 1, "skills": [{"name": "one", "tag": "v1"}]})
+    config = make_config(csk_home, skills_root, project)
+    assert not installer.install(config)[0].errors
+    marker = project / ".agents/skills/one/.csk-install.json"
+    installed = marker.read_bytes()
+    registry = csk_home / "consumers.json"
+    good = registry.read_bytes()
+    registry.write_bytes(b"broken")
+    write_skillfile(project, {"schema_version": 1, "skills": []})
+    refused = installer.install(config)[0]
+    assert any("consumers.json" in error for error in refused.errors)
+    assert registry.read_bytes() == b"broken"
+    assert marker.read_bytes() == installed
+    registry.write_bytes(good)
+    assert not installer.install(config)[0].errors
+    assert not marker.exists()
+
+
+def test_project_install_upgrades_legacy_consumer_registry(tmp_path, skills_root, csk_home):
+    # A project install preserves complete pre-schema membership and republishes canonical v1.
+    from csk import consumers
+
+    other = make_project(tmp_path, "other")
+    current = make_project(tmp_path, "current")
+    make_skill_repo(skills_root, "one", tag="v1")
+    for project in (other, current):
+        write_skillfile(project, {"schema_version": 1, "skills": [{"name": "one", "tag": "v1"}]})
+    assert not installer.install(make_config(csk_home, skills_root, other))[0].errors
+    marker = other / ".agents/skills/one/.csk-install.json"
+    original_marker = marker.read_bytes()
+    registry = consumers.registry_path(csk_home)
+    legacy = json.dumps({"consumers": [str(other.resolve()), str(other.resolve())]}).encode()
+    registry.write_bytes(legacy)
+    assert set(consumers.load_consumers(csk_home)) == {other.resolve()}
+    assert registry.read_bytes() == legacy
+    assert not installer.install(make_config(csk_home, skills_root, current))[0].errors
+    assert json.loads(registry.read_bytes()) == {
+        "schema_version": 1, "consumers": sorted(map(str, (other.resolve(), current.resolve()))),
+    }
+    assert marker.read_bytes() == original_marker
+
+
+@pytest.mark.parametrize("value", [
+    {"consumers": ["relative"]}, {"consumers": [""]}, {"consumers": [3]},
+    {"consumers": [], "extra": 1}, {"consumers": [], "schema_version": True},
+    {"consumers": [], "schema_version": 2},
+])
+def test_invalid_legacy_consumer_membership_is_repairable(tmp_path, value):
+    # Old files still require complete absolute membership, and new schema versions stay closed.
+    from csk import consumers
+
+    registry = consumers.registry_path(tmp_path)
+    original = json.dumps(value).encode()
+    registry.write_bytes(original)
+    with pytest.raises(ValueError, match="restore the complete registry from backup"):
+        consumers.record_consumer(tmp_path, tmp_path / "new")
+    assert registry.read_bytes() == original
+    registry.write_bytes(b'{"consumers":[]}')
+    consumers.record_consumer(tmp_path, tmp_path / "new")
+    assert consumers.load_consumers(tmp_path) == [(tmp_path / "new").resolve()]
+
+
+def test_replaced_registry_is_preserved_until_retry(tmp_path, monkeypatch):
+    # An atomic replacement during the read cannot drop the winning writer's membership.
+    from csk import consumers, snapshot_retention
+
+    registry = consumers.registry_path(tmp_path)
+    first, second, third = (tmp_path / name for name in ("a", "b", "c"))
+    consumers.record_consumer(tmp_path, first)
+    winning_bytes = consumers.encode_consumers([first, second])
+    replacement = tmp_path / "next-registry"
+    replacement.write_bytes(winning_bytes)
+    original_reader = snapshot_retention.read_reference
+
+    def replace_then_read(path, info):
+        replacement.replace(path)
+        return original_reader(path, info)
+
+    with monkeypatch.context() as race:
+        race.setattr(snapshot_retention, "read_reference", replace_then_read)
+        with pytest.raises(ValueError, match="Retry after concurrent writes"):
+            consumers.record_consumer(tmp_path, third)
+    assert registry.read_bytes() == winning_bytes
+    consumers.record_consumer(tmp_path, third)
+    assert registry.read_bytes() == consumers.encode_consumers([first, second, third])

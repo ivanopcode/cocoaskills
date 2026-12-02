@@ -14,15 +14,15 @@ def test_env_files_generated(tmp_path):
     project = tmp_path / "project"
     env_files.write_env_files(project)
     assert ".agents/bin" in (project / ".agents" / "env.sh").read_text(encoding="utf-8")
-    assert ".agents\\bin" in (project / ".agents" / "env.ps1").read_text(encoding="utf-8")
+    assert "Join-Path $CskAgentsDir 'bin'" in (project / ".agents" / "env.ps1").read_text(encoding="utf-8")
 
 
 def test_env_ps1_appends_project_bin(tmp_path):
     env_files.write_env_files(tmp_path)
     env_ps1 = (tmp_path / ".agents" / "env.ps1").read_text(encoding="utf-8")
     assert 'if ($env:PATH) {' in env_ps1
-    assert '$env:PATH = "$env:PATH;$CskProjectRoot\\.agents\\bin"' in env_ps1
-    assert '$env:PATH = "$CskProjectRoot\\.agents\\bin"' in env_ps1
+    assert "$env:PATH + [IO.Path]::PathSeparator + $CskProjectBin" in env_ps1
+    assert "$env:PATH = $CskProjectBin" in env_ps1
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="native POSIX PATH semantics")
@@ -51,7 +51,7 @@ def test_env_sh_never_introduces_empty_path_entry(tmp_path, shell, initial_path)
     assert "" not in path.split(":")
 
 
-@pytest.mark.parametrize("initial_path", ["", "trusted;other"], ids=["empty", "set"])
+@pytest.mark.parametrize("initial_path", ["", os.pathsep.join(("trusted", "other"))], ids=["empty", "set"])
 def test_env_ps1_never_introduces_empty_path_entry(tmp_path, initial_path):
     executable = shutil.which("pwsh") or shutil.which("powershell")
     if executable is None:
@@ -68,10 +68,10 @@ def test_env_ps1_never_introduces_empty_path_entry(tmp_path, initial_path):
         text=True, capture_output=True, timeout=120, check=False,
     )
     assert completed.returncode == 0, completed.stderr
-    expected = ([initial_path] if initial_path else []) + [f"{project}\\.agents\\bin"]
+    expected = ([initial_path] if initial_path else []) + [str(project / ".agents" / "bin")]
     path = completed.stdout.strip()
-    assert path == ";".join(expected)
-    assert "" not in path.split(";")
+    assert path == os.pathsep.join(expected)
+    assert "" not in path.split(os.pathsep)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="native POSIX PATH semantics")
@@ -222,3 +222,23 @@ def test_env_sh_resolves_project_root_when_sourced_from_elsewhere(tmp_path, shel
     root = _source_and_print_root(shell, project / ".agents" / "env.sh", elsewhere)
 
     assert root == str(project.resolve())
+
+
+@pytest.mark.parametrize("initial", ["", os.pathsep.join(("trusted", "other"))])
+def test_global_powershell_native_path(tmp_path, initial):
+    # Both hook scopes keep distinct native PATH entries, also when PATH starts empty.
+    env_files.write_global_env_files(tmp_path)
+    hook = tmp_path / "global" / "env.ps1"
+    script = hook.read_text(encoding="utf-8")
+    assert "$CskGlobalBin + [IO.Path]::PathSeparator + $env:PATH" in script
+    assert "Join-Path $env:CSK_GLOBAL_ROOT 'bin'" in script
+    executable = shutil.which("pwsh") or shutil.which("powershell")
+    if executable:
+        result = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+             "$env:PATH=$env:INITIAL_PATH; . $env:ENV_FILE; Write-Output $env:PATH"],
+            cwd=tmp_path, env={**os.environ, "INITIAL_PATH": initial, "ENV_FILE": str(hook)},
+            text=True, capture_output=True, check=True, timeout=120,
+        )
+        expected = [str(tmp_path / "global" / "bin")] + ([initial] if initial else [])
+        assert result.stdout.strip() == os.pathsep.join(expected)

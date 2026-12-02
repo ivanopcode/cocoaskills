@@ -15,7 +15,7 @@ import os
 import stat
 import tempfile
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING
@@ -334,6 +334,7 @@ def plan_builds(
     expected_generation: Mapping[str, str] | None = None,
     max_generation_attempts: int = 2,
     read_only_preflight: bool = False,
+    allow_toolchain_download: bool = False,
     audit: Callable[[tuple[BuildProvider, ...]], None] | None = None,
 ) -> tuple[BuildPlan, ...]:
     """Produce a complete immutable plan without source-aware Go or mutation.
@@ -396,6 +397,7 @@ def plan_builds(
             establish_toolchain=establish_toolchain,
             go_future_families=go_future_families,
             read_only_preflight=read_only_preflight,
+            allow_toolchain_download=allow_toolchain_download,
         )
         after = _capture_generation(generation_probe)
         if before == after:
@@ -419,6 +421,7 @@ def _plan_once(
     establish_toolchain: ToolchainFactory | None,
     go_future_families: str,
     read_only_preflight: bool,
+    allow_toolchain_download: bool,
 ) -> tuple[BuildPlan, ...]:
     if not providers:
         return ()
@@ -433,34 +436,29 @@ def _plan_once(
         if establish_toolchain is None
         else establish_toolchain
     )
-    forbidden = tuple(
+    package_roots = tuple(
         path
         for path in _unique_paths(
-            (
-                home,
-                *(provider.snapshot.path for provider in providers),
-                *forbidden_roots,
-            )
+            (*(provider.snapshot.path for provider in providers), *forbidden_roots)
         )
         if path.exists()
     )
+    config = toolchain.ToolchainConfig(
+        private_base=home,
+        operator_search_path=operator_search_path,
+        forbidden_roots=package_roots,
+        go_future_families=go_future_families,
+        provisioning_home=home,
+        allow_toolchain_download=allow_toolchain_download and not read_only_preflight,
+    )
     if read_only_preflight:
-        toolchain.preflight_toolchain(
-            toolchain.ToolchainConfig(
-                private_base=home,
-                operator_search_path=operator_search_path,
-                forbidden_roots=forbidden,
-                go_future_families=go_future_families,
-            )
-        )
+        toolchain.preflight_toolchain(config)
     plans: list[BuildPlan] = []
     with tempfile.TemporaryDirectory(prefix="csk-build-plan-") as private:
-        config = toolchain.ToolchainConfig(
-            private_base=Path(private),
-            operator_search_path=operator_search_path,
-            forbidden_roots=forbidden,
-            go_future_families=go_future_families,
-        )
+        config = replace(config, private_base=Path(private))
+        if establish_toolchain is not None:
+            # An explicitly provided resolver owns selection and receives all protected roots.
+            config = replace(config, forbidden_roots=(home, *package_roots), provisioning_home=None)
         with establish(config) as session:
             for provider in providers:
                 def inspect_current(

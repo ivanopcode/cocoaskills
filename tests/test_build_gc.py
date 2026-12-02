@@ -441,6 +441,19 @@ def test_journal_filesystem_error_is_reported_as_retain_all(
     assert entry.exists()
 
 
+def _collectible_generations(home: Path) -> tuple[Path, Path]:
+    commit = "1" * 40
+    snapshot = home / "cache" / "collectible" / commit / "snapshot"
+    runtime = home / "runtime" / "collectible" / commit
+    snapshot.mkdir(parents=True)
+    (snapshot / "SKILL.md").write_text("# Offline fixture\n", encoding="utf-8")
+    runtime.mkdir(parents=True)
+    runtime.chmod(0o555)
+    for path in (snapshot, snapshot.parent, runtime):
+        os.utime(path, (1, 1))
+    return runtime, snapshot
+
+
 @POSIX_BUILD_GC
 def test_corrupt_journal_or_marker_retains_uncertain_build_state(
     monkeypatch: pytest.MonkeyPatch,
@@ -456,6 +469,7 @@ def test_corrupt_journal_or_marker_retains_uncertain_build_state(
     )
     entry = _cache_entry(csk_home, marker)
     os.utime(entry, (1, 1), follow_symlinks=False)
+    runtime, snapshot = _collectible_generations(csk_home)
     marker_path.write_bytes(b"not-json")
 
     marker_stats = gc.collect_runtime(
@@ -463,6 +477,9 @@ def test_corrupt_journal_or_marker_retains_uncertain_build_state(
         csk_home,
         now=gc.BUILD_GRACE_SECONDS + 100,
     )
+    # Uncertain markers retain all three stores even when these generations are stale.
+    assert marker_stats.runtime_removed == marker_stats.snapshots_removed == 0
+    assert runtime.is_dir() and snapshot.is_dir()
     assert marker_stats.builds_removed == 0
     assert any("mark phase was incomplete" in item for item in marker_stats.warnings)
     assert entry.exists()
@@ -476,6 +493,9 @@ def test_corrupt_journal_or_marker_retains_uncertain_build_state(
         csk_home,
         now=gc.BUILD_GRACE_SECONDS + 100,
     )
+    # Journals with unknown references provide the same retain-all guarantee.
+    assert journal_stats.runtime_removed == journal_stats.snapshots_removed == 0
+    assert runtime.is_dir() and snapshot.is_dir()
     assert journal_stats.builds_removed == 0
     assert any("journals are uncertain" in item for item in journal_stats.warnings)
     assert entry.exists()
@@ -530,6 +550,7 @@ def test_corrupt_consumer_registry_fails_safe_before_any_sweep(
     entry = _cache_entry(csk_home, marker)
     shutil.rmtree(marker_path.parent)
     os.utime(entry, (1, 1), follow_symlinks=False)
+    runtime, snapshot = _collectible_generations(csk_home)
     (csk_home / "consumers.json").write_text(
         json.dumps({"schema_version": 999, "consumers": []}),
         encoding="utf-8",
@@ -541,9 +562,16 @@ def test_corrupt_consumer_registry_fails_safe_before_any_sweep(
         now=gc.BUILD_GRACE_SECONDS + 100,
     )
 
+    # Unreadable ownership retains all stores; repairing it makes the stale entries collectible.
+    assert stats.runtime_removed == stats.snapshots_removed == 0
+    assert runtime.is_dir() and snapshot.is_dir()
     assert stats.builds_removed == 0
     assert any("consumer registry is uncertain" in item for item in stats.warnings)
     assert entry.exists()
+    (csk_home / "consumers.json").unlink()
+    repaired = gc.collect_runtime(_without_projects(config), csk_home, now=2 * gc.BUILD_GRACE_SECONDS + 100)
+    assert repaired.runtime_removed >= 1 and repaired.snapshots_removed >= 1
+    assert not runtime.exists() and not snapshot.exists()
 
 
 def test_marker_v1_keeps_runtime_and_snapshot_gc_compatibility(

@@ -435,11 +435,10 @@ def validate_operator_ssh_credentials(
         ("known_hosts", "SSH known hosts", "file"),
     ):
         path: Path | None = getattr(credentials, field)
-        if sys.platform == "win32" and path is not None:
-            _validate_windows_ssh_literal_path(path)
         if path is None:
             admitted[field] = None
             continue
+        _validate_ssh_literal_path(path)
         if kind == "socket" and os.name == "nt":
             if path != Path(_WINDOWS_SSH_AGENT_PIPE):
                 raise GitAdmissionError(
@@ -458,8 +457,7 @@ def validate_operator_ssh_credentials(
             raise GitAdmissionError(
                 IDENTITY_INVALID, f"{label} is unavailable"
             ) from exc
-        if sys.platform == "win32":
-            _validate_windows_ssh_literal_path(target)
+        _validate_ssh_literal_path(target)
         valid = (
             stat.S_ISSOCK(info.st_mode)
             if kind == "socket"
@@ -520,20 +518,20 @@ def ssh_endpoint(source: RepositorySource) -> tuple[str, str]:
     return host, path
 
 
-def _validate_windows_ssh_literal_path(path: Path) -> None:
+def _validate_ssh_literal_path(path: Path) -> None:
     if "%" in os.fspath(path) or "${" in os.fspath(path):
         raise GitAdmissionError(
             IDENTITY_INVALID,
-            "Windows SSH paths cannot contain '%' or '${': SSH would expand the pinned path",
+            "SSH paths cannot contain '%' or '${': SSH would expand the pinned path",
         )
 
 
 def _ssh_config_path(path: Path) -> str:
     value = os.fspath(path)
+    _validate_ssh_literal_path(path)
     if sys.platform == "win32":
-        _validate_windows_ssh_literal_path(path)
-        return '"' + value.replace("\\", "/").replace('"', '\\"') + '"'
-    return value
+        value = value.replace("\\", "/")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]:
@@ -633,12 +631,8 @@ def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]
         raise GitAdmissionError(
             IDENTITY_INVALID, "SSH authentication material must be absolute"
         )
-    # ssh parses -o values as configuration text: native backslashes are
-    # escapes there. Windows accepts the slash form of its local pipe path.
-    agent_option = (
-        agent_socket.as_posix() if os.name == "nt" and agent_socket is not None
-        else str(agent_socket)
-    )
+    if identity is not None:
+        _validate_ssh_literal_path(identity)
     if identity is not None and agent_socket is not None:
         # The agent holds the private key, and the identity pins which agent key
         # is offered.  Without the pin a populated agent walks every loaded key
@@ -649,7 +643,7 @@ def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]
                 "-o",
                 "IdentitiesOnly=yes",
                 "-o",
-                f"IdentityAgent={agent_option}",
+                "IdentityAgent=" + _ssh_config_path(agent_socket),
                 "-i",
                 os.fspath(identity),
             )
@@ -673,7 +667,7 @@ def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]
                 "-o",
                 "IdentityFile=none",
                 "-o",
-                f"IdentityAgent={agent_option}",
+                "IdentityAgent=" + _ssh_config_path(agent_socket),
             )
         )
     else:

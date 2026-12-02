@@ -475,52 +475,16 @@ def _installed_consumer_roots(
     its write-time working directory, and a member that cannot even
     be canonicalized proves nothing about what was installed.
     """
-    path = Path(home) / "consumers.json"
+    from . import consumers
+
     try:
-        raw = protocol_json.read_bytes(path)
-    except FileNotFoundError:
-        return set(), [], False
-    except OSError as exc:
+        history = consumers.load_consumers(Path(home))
+        roots = {os.path.realpath(path) for path in history}
+    except (OSError, ValueError) as exc:
         return set(), [
-            f"dispatch consumers record {path} cannot be read ({exc}); "
-            f"install history is unknown, so the scope is flagged for "
-            f"migration"
+            f"dispatch consumers record {consumers.registry_path(Path(home))} cannot be read ({exc}); "
+            "install history is unknown, so the scope is flagged for migration"
         ], True
-    try:
-        data = protocol_json.loads_compatible(raw)
-    except (UnicodeDecodeError, ValueError):
-        return set(), [
-            f"dispatch consumers record {path} is not valid JSON; install "
-            f"history is unknown, so the scope is flagged for migration"
-        ], True
-    items = data.get("consumers") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        return set(), [
-            f"dispatch consumers record {path} is malformed; install "
-            f"history is unknown, so the scope is flagged for migration"
-        ], True
-    roots: set[str] = set()
-    for item in items:
-        if (
-            not isinstance(item, str)
-            or not item
-            or "\x00" in item
-            or not os.path.isabs(item)
-        ):
-            return set(), [
-                f"dispatch consumers record {path} holds a history "
-                f"member that is not a non-empty absolute path; install "
-                f"history is unknown, so the scope is flagged for "
-                f"migration"
-            ], True
-        try:
-            roots.add(os.path.realpath(item))
-        except (OSError, ValueError):
-            return set(), [
-                f"dispatch consumers record {path} holds a history "
-                f"member that cannot be resolved; install history is "
-                f"unknown, so the scope is flagged for migration"
-            ], True
     return roots, [], False
 
 
@@ -1669,6 +1633,13 @@ def manager_home_inside_root(home: Path, root: Path) -> bool:
         return os.stat(ancestor).st_ino == want
     except OSError:
         return False
+
+
+def check_project_home_separation(home: Path, project: Path) -> None:
+    """Validate the current checkout before staging manager-owned project approvals."""
+    _refuse_manager_inside_checkout(
+        home, new_root=canonical_root_for_project(project), registry=_dispatch_runtime.empty_registry(),
+    )
 
 
 def _refuse_manager_inside_checkout(

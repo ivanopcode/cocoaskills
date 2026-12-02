@@ -258,6 +258,10 @@ Stages:
 
 ## 8. Detector Layer
 
+A full per-file finding budget emits a CRITICAL coverage finding when additional findings exist. The text scanner also reports files skipped for exceeding its byte limit. Either condition, or an oversized raw or serialized audit request, blocks strict mode at every threshold, including `fail_on=off`. Advisory mode warns. Incomplete coverage produces no reusable verdict. A complete scan continues to use the configured severity threshold. Source revocation patterns discard whitespace around the pattern before matching.
+
+The pipe detector checks literal shell and Python interpreter names, including versioned Python, after `|` and `|&`. It reads quoted names, absolute paths, and common `env` and `sudo` wrappers. It also scans quoted examples in documentation. A quoted suffix forms part of the executable name, so `sh" rest"` names the program `sh rest`. Extensionless files use the Python AST rules when their shebang selects a Python interpreter. These checks analyze static text without running it.
+
 ```python
 # csk/audit/detectors/base.py
 class Detector(Protocol):

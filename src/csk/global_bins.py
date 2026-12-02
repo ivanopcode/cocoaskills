@@ -75,7 +75,7 @@ def plan_user_bin_targets(
     )
     managed = _read_managed(target)
     next_managed: set[str] = set()
-    messages: list[str] = []
+    messages: list[str] = [selection.warning] if selection.warning else []
     targets: list[UserBinTarget] = []
     canonical_bin = shims.global_bin_dir(csk_home)
     root_key = hashlib.sha256(
@@ -263,7 +263,7 @@ def refresh_user_bin_shims(
         return []
     managed = _read_managed(target)
     next_managed: set[str] = set()
-    messages: list[str] = []
+    messages: list[str] = [selection.warning] if selection.warning else []
     canonical_bin = shims.global_bin_dir(csk_home)
 
     for command_name in managed - expected_commands:
@@ -335,32 +335,29 @@ def select_user_bin_with_warning(
         (home / ".local" / "bin", (".local", "bin")),
         (home / "bin", ("bin",)),
     ]
-    skipped_symlink: Path | None = None
+    warning: str | None = None
     for candidate, rel_parts in preferred:
         if _path_contains(path_dirs, candidate):
-            if _is_real_or_creatable_under(home, rel_parts):
-                return UserBinSelection(candidate)
-            if skipped_symlink is None and _has_link_under(home, rel_parts):
-                skipped_symlink = candidate
+            reason = _preferred_bin_obstruction(home, rel_parts)
+            if reason is None:
+                return UserBinSelection(candidate, warning)
+            message = (
+                f"global: {candidate} was skipped because {reason}; "
+                f"set {USER_BIN_ENV} to a real writable directory, add "
+                "~/.cocoaskills/global/bin to PATH, or run csk shell-init"
+            )
+            warning = f"{warning}\n{message}" if warning else message
 
     csk_executable = shutil.which("csk", path=env.get("PATH"))
     if csk_executable:
         csk_bin = Path(csk_executable).expanduser().parent
         if _is_safe_home_bin(csk_bin, home=home, csk_home=csk_home):
-            return UserBinSelection(csk_bin)
+            return UserBinSelection(csk_bin, warning)
 
     for candidate in path_dirs:
         if _is_safe_home_bin(candidate, home=home, csk_home=csk_home):
-            return UserBinSelection(candidate)
-    if skipped_symlink is not None:
-        return UserBinSelection(
-            None,
-            "global: command shims were installed in ~/.cocoaskills/global/bin, "
-            f"but {skipped_symlink} is a symbolic link and was skipped; "
-            f"set {USER_BIN_ENV} to a real writable directory, add "
-            "~/.cocoaskills/global/bin to PATH, or run csk shell-init",
-        )
-    return UserBinSelection(None)
+            return UserBinSelection(candidate, warning)
+    return UserBinSelection(None, warning)
 
 
 def _path_dirs(path_env: str) -> list[Path]:
@@ -379,7 +376,7 @@ def _path_contains(paths: list[Path], candidate: Path) -> bool:
 def _resolve_for_compare(path: Path) -> Path:
     try:
         return path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return path.absolute()
 
 
@@ -388,7 +385,7 @@ def _is_link_entry(path: Path) -> bool:
         info = path.lstat()
     except OSError:
         return False
-    return stat.S_ISLNK(info.st_mode)
+    return bool(stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _has_link_under(base: Path, rel_parts: tuple[str, ...]) -> bool:
@@ -400,23 +397,29 @@ def _has_link_under(base: Path, rel_parts: tuple[str, ...]) -> bool:
     return False
 
 
-def _is_real_or_creatable_under(base: Path, rel_parts: tuple[str, ...]) -> bool:
+def _preferred_bin_obstruction(base: Path, rel_parts: tuple[str, ...]) -> str | None:
     current = base
     for part in rel_parts:
         current = current / part
         try:
             info = current.lstat()
         except FileNotFoundError:
-            return True
-        except OSError:
-            return False
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            return False
-    return True
+            if _is_writable_or_creatable(current):
+                return None
+            return f"{current} cannot be created"
+        except OSError as exc:
+            return f"{current} could not be inspected ({exc.strerror or exc})"
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return f"{current} is a symbolic link or reparse point"
+        if not stat.S_ISDIR(info.st_mode):
+            return f"{current} is not a directory"
+    if not os.access(current, os.W_OK | os.X_OK):
+        return f"{current} is not writable or searchable"
+    return None
 
 
 def _is_safe_home_bin(path: Path, *, home: Path, csk_home: Path) -> bool:
-    if _is_link_entry(path):
+    if not path.is_relative_to(home) or _has_link_under(home, path.relative_to(home).parts):
         return False
     try:
         info = path.lstat()
@@ -430,7 +433,7 @@ def _is_safe_home_bin(path: Path, *, home: Path, csk_home: Path) -> bool:
         path.resolve().relative_to(home.resolve())
     except ValueError:
         return False
-    return os.access(path, os.W_OK)
+    return os.access(path, os.W_OK | os.X_OK)
 
 
 def _is_writable_or_creatable(path: Path) -> bool:

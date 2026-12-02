@@ -22,9 +22,9 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, NamedTuple, Protocol, cast
 
-from csk.locking import canonical_manager_home_identity
+from csk.locking import canonical_manager_home_identity, canonical_project_identity
 
 ABSENT_DIGEST = "absent"
 JOURNAL_SCHEMA = "csk-install-transaction-v1"
@@ -187,6 +187,14 @@ _ACTIVE_RENAME_THAW: ContextVar[tuple[JournalTarget, RenameThawRecord] | None] =
 )
 
 
+_PREPARING_CLEANUP: ContextVar[JournalTarget | None] = ContextVar("_PREPARING_CLEANUP", default=None)
+
+
+def is_preparing_cleanup(target: JournalTarget) -> bool:
+    """This witness is transient and cannot be supplied by an on-disk journal."""
+    return _PREPARING_CLEANUP.get() is target
+
+
 @dataclass
 class Journal:
     schema: str
@@ -228,6 +236,7 @@ class TransactionEngine:
         self._mutex = threading.Lock()
         self._active_witness: HomeLockWitness | None = None
         self._active_home_identity: str | None = None
+        self._vanished_roots: tuple[Path, ...] = ()
 
     def prepare(self, lock: HomeLockWitness, plan: TransactionPlan) -> Journal:
         lock.assert_held()
@@ -446,42 +455,101 @@ class TransactionEngine:
         """Refuse read-before-recovery callers without changing journal state."""
         lock.assert_held()
         with self._mutex, self._witness_scope(lock):
-            pending = self._journal_ids()
+            self.check_recovery_for_plan()
+
+    def first_pending_transaction(self) -> str | None:
+        """Inspect journal names without taking a lock or authorizing recovery."""
+        pending = self._journal_ids()
+        return pending[0] if pending else None
+
+    def check_recovery_for_plan(self) -> None:
+        """Inspect journal names without creating locks or authorizing any mutation."""
+        pending = self.first_pending_transaction()
         if pending:
             raise TransactionError(
                 "transaction_recovery_required: unfinished publication; "
                 "finish recovery with csk install or, to abandon an uncommitted "
-                f"publication, run csk recover --rollback {pending[0]}; then retry"
+                f"publication, run csk recover --rollback {pending}; then retry"
             )
 
     def recover(self, lock: HomeLockWitness) -> None:
         """Recover every home journal, regardless of the initiating project."""
         lock.assert_held()
         with self._mutex, self._witness_scope(lock):
-            for transaction_id in self._journal_ids():
-                journal, deleting = self._load_journal_record(transaction_id)
+            failures: list[TransactionError] = []
+            records: list[tuple[Journal, bool]] = []
+            for transaction_id in self._journal_ids(failures=failures):
                 try:
-                    if deleting:
-                        with self._shared_exclude_locks(journal):
-                            self._finish_journal_removal(journal)
-                    elif journal.phase in {"prepared", "committing"} and any(
-                        t.publication_recheck is not None and t.publication_recheck.get("ignore_mode_switch") is True
-                        for t in journal.targets
+                    records.append(self._load_journal_record(transaction_id))
+                except TransactionError as exc:
+                    failures.append(exc)
+            if failures:
+                # A malformed record may name any destination. Establish the
+                # full set of write claims before recovering even the first ID.
+                failures.extend(TransactionError(
+                    f"Retained journal {journal.transaction_id}: an unreadable journal has unknown targets"
+                ) for journal, _ in records)
+                self._raise_recovery_failures(failures)
+            blocked_paths: list[tuple[str, ...]] = []
+            for journal, deleting in records:
+                transaction_id = journal.transaction_id
+                if len(records) > 1:
+                    # A later record must still be the one that owned the paths
+                    # inventoried before an earlier journal was replayed.
+                    try:
+                        current, current_deleting = self._load_journal_record(transaction_id)
+                        if current != journal or current_deleting != deleting:
+                            raise TransactionCorruptionError(f"Journal changed during recovery: {transaction_id}")
+                    except TransactionError as exc:
+                        failures.append(exc)
+                        break
+                try:
+                    if blocked_paths and any(
+                        path[:len(blocked)] == blocked or blocked[:len(path)] == path
+                        for path in self._recovery_target_paths(journal) for blocked in blocked_paths
                     ):
-                        # A mode migration publishes three coupled policy files.
-                        # Interrupted switches restore their preimages, never finish forward.
-                        with self._shared_exclude_locks(journal):
+                        raise TransactionError("A previous unresolved journal owns an overlapping target")
+                    with self._recovery_scope(journal):
+                        if deleting:
+                            self._finish_journal_removal(journal)
+                        elif journal.phase in {"prepared", "committing"} and (
+                            self._vanished_roots or any(
+                                t.publication_recheck is not None
+                                and t.publication_recheck.get("ignore_mode_switch") is True
+                                for t in journal.targets
+                            )
+                        ):
+                            # A vanished consumer cannot finish a forward publication.
+                            # An interrupted mode switch must restore its coupled files.
                             self._rollback(journal)
-                    else:
-                        self._resume(journal)
-                except TransactionIncompleteError:
-                    raise
+                        else:
+                            self._resume_locked(journal)
+                    continue
+                except TransactionIncompleteError as exc:
+                    failures.append(exc)
                 except Exception as exc:
-                    # Preserve recovery's operation context alongside the
-                    # retained-state diagnostic and its underlying cause.
-                    raise self._incomplete_error(
-                        journal, exc, operation=f"recover transaction {transaction_id}",
-                    ) from exc
+                    failure = self._incomplete_error(journal, exc, operation=f"recover transaction {transaction_id}")
+                    failure.__cause__ = exc
+                    failures.append(failure)
+                blocked_paths.extend(self._recovery_target_paths(journal))
+            self._raise_recovery_failures(failures)
+
+    @staticmethod
+    def _raise_recovery_failures(failures: list[TransactionError]) -> None:
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise TransactionError("Unresolved recovery journals:\n" + "\n".join(map(str, failures)))
+
+    @staticmethod
+    def _recovery_target_paths(journal: Journal) -> Iterator[tuple[str, ...]]:
+        for target in journal.targets:
+            # Overlap is conservative across case-folding filesystems. Keep
+            # the journal's lexical path when a moved boundary cannot resolve.
+            for raw in (target.live_path, target.staged_path, target.backup_path, target.rollback_path):
+                if raw is not None:
+                    path = Path(raw)
+                    yield tuple(_normalize_namespace_component(part) for part in path.parts)
 
     def rollback(self, lock: HomeLockWitness, transaction_id: str) -> None:
         """Explicitly abandon one unfinished publication, retaining boundary checks.
@@ -492,10 +560,10 @@ class TransactionEngine:
         lock.assert_held()
         with self._mutex, self._witness_scope(lock):
             journal, deleting = self._load_journal_record(transaction_id)
-            if journal.phase == "cleanup":
+            if journal.phase == "cleanup" and not deleting:
                 raise TransactionError("installation already committed; rerun csk install to finish cleanup")
             try:
-                with self._shared_exclude_locks(journal):
+                with self._recovery_scope(journal):
                     if deleting:
                         self._finish_journal_removal(journal)
                     elif journal.phase == "preparing":
@@ -568,6 +636,15 @@ class TransactionEngine:
             "Remedy: restore the recorded trusted launcher and publication boundaries, "
             "then rerun csk install to recover. Keep the journal and its sidecars."
         )
+        for target in journal.targets:
+            payload = target.publication_recheck
+            if payload and payload.get("kind") in {"git-common-exclude", "git-common-exclude-block"}:
+                remedy += (
+                    f" Restore or remount the original worktree at {payload.get('project')} "
+                    f"and its original Git common directory at {payload.get('root')} "
+                    "if the paths were moved or are inaccessible. Preserve the journal and sidecars."
+                )
+                break
         return TransactionIncompleteError(code, journal.phase, "\n".join([
             summary, f"Recovery journal={path}; phase={journal.phase}", *rows,
             f"Cause: {operation + ': ' if operation else ''}{cause_text(cause)}",
@@ -645,16 +722,70 @@ class TransactionEngine:
             return tuple(groups)
 
     @contextmanager
+    def _recovery_scope(self, journal: Journal) -> Iterator[None]:
+        """Recognize whole missing namespaces only while recovering a validated record."""
+        roots: set[Path] = set()
+        for target in journal.targets:
+            payload = target.publication_recheck
+            if not payload or payload.get("kind") not in {"git-common-exclude", "git-common-exclude-block"}:
+                continue
+            project, common = payload.get("project"), payload.get("root")
+            if not isinstance(project, str) or not isinstance(common, str):
+                continue
+            root = Path(common)
+            worktree = Path(project)
+            if (root.is_absolute() and Path(target.live_path) == root / "info" / "exclude"
+                    and _directory_provably_absent(worktree) and _directory_provably_absent(root)
+                    and canonical_project_identity(worktree) == journal.project_identity):
+                from .sources.boundaries import _identity_from_json
+                for field in ("root_identity", "ancestors"):
+                    identities = payload.get(field)
+                    if (not isinstance(identities, list) or len(identities) != 1
+                            or _identity_from_json(identities[0], subject=field) is None):
+                        raise TransactionCorruptionError(f"Invalid Git exclude journal {field}")
+                if (target.target_class != "mcp-gitignore" or target.kind != "bytes"
+                        or payload.get("expected_live") != target.expected_preimage_digest):
+                    raise TransactionCorruptionError("Invalid Git exclude target for missing project")
+                _shared_key(target)
+                roots.update((worktree, root))
+        self._vanished_roots = tuple(roots)
+        try:
+            with self._shared_exclude_locks(journal):
+                yield
+        finally:
+            self._vanished_roots = ()
+
+    def _target_vanished(self, target: JournalTarget) -> bool:
+        # Sidecars and their tombs are validated siblings of the live target.
+        # Recheck both roots before relinquishing any of their recorded state.
+        if not self._vanished_roots or not any(
+            Path(target.live_path).parent.is_relative_to(root) for root in self._vanished_roots
+        ):
+            return False
+        self._check_vanished_roots()
+        return True
+
+    def _check_vanished_roots(self) -> None:
+        if any(not _directory_provably_absent(root) for root in self._vanished_roots):
+            raise TransactionCorruptionError("Recorded worktree or Git common directory reappeared during recovery")
+
+    @contextmanager
     def _shared_exclude_locks(self, journal: Journal) -> Iterator[None]:
         # All publication paths, including explicit rollback and cleanup,
         # acquire the same validated locks after the home lock, in stable order.
         self._assert_mutation_witness()
+        if journal.phase == "preparing":
+            # No live target has been swapped. Cleanup authenticates the
+            # private staged entries even if the original Git project is gone.
+            yield
+            return
         from . import gitignore_gate
         with ExitStack() as stack:
             for path in sorted({
                 t.live_path for t in journal.targets
                 if t.publication_recheck is not None
                 and t.publication_recheck.get("kind") in {"git-common-exclude", "git-common-exclude-block"}
+                and not self._target_vanished(t)
             }):
                 # A journal cannot grant authority to create a lock beside an
                 # arbitrary path. Resolve its project through real Git first.
@@ -900,9 +1031,11 @@ class TransactionEngine:
                     block = staged.read_bytes()
                 self._assert_mutation_witness()
                 self._run_pre_write_hook(target)
-                gitignore_gate.write_exclude(live, gitignore_gate.replace_project_block(
-                    gitignore_gate._exclude_bytes(live), key, block,
-                ))
+                current_bytes = gitignore_gate._exclude_bytes(live)
+                gitignore_gate.write_exclude(
+                    live, gitignore_gate.replace_project_block(current_bytes, key, block),
+                    expected=current_bytes,
+                )
                 _sync_tree(live)
                 self._assert_mutation_witness()
             # A crash after replacement may leave staging; replay consumes it.
@@ -936,7 +1069,8 @@ class TransactionEngine:
         if current not in {target.expected_preimage_digest, target.desired_digest}:
             raise TransactionCorruptionError("Shared project block changed before rollback")
         if current != target.expected_preimage_digest:
-            data = gitignore_gate.replace_project_block(gitignore_gate._exclude_bytes(live), key, old)
+            current_bytes = gitignore_gate._exclude_bytes(live)
+            data = gitignore_gate.replace_project_block(current_bytes, key, old)
             # Undo our joining newline only if the entire original file remains;
             # a subsequent writer's separator is never removed.
             if data.endswith(b"\n") and hashlib.sha256(data[:-1]).hexdigest() == payload["original_sha256"]:
@@ -944,10 +1078,12 @@ class TransactionEngine:
             self._assert_mutation_witness()
             self._run_pre_write_hook(target)
             if not data and not payload["file_existed"]:
+                if gitignore_gate._exclude_bytes(live) != current_bytes:
+                    raise TransactionCorruptionError("Git info/exclude changed before rollback")
                 live.unlink(missing_ok=True)
                 _sync_directory(live.parent)
             else:
-                gitignore_gate.write_exclude(live, data)
+                gitignore_gate.write_exclude(live, data, expected=current_bytes)
                 _sync_tree(live)
             self._assert_mutation_witness()
         self._emit("after_restore", target)
@@ -964,6 +1100,11 @@ class TransactionEngine:
 
     def _rollback_target(self, journal: Journal, target: JournalTarget) -> None:
         self._assert_mutation_witness()
+        if self._target_vanished(target):
+            if target.state not in {"pending", "rolled_back"}:
+                target.state = "rolled_back"
+                self._save_journal(journal)
+            return
         if _shared_key(target) is not None:
             self._rollback_shared_block(journal, target)
             return
@@ -1093,6 +1234,8 @@ class TransactionEngine:
 
     def _cleanup_committed(self, journal: Journal) -> None:
         for target in journal.targets:
+            if self._target_vanished(target):
+                continue
             if _target_digest(target, Path(target.live_path)) != target.desired_digest:
                 raise TransactionCorruptionError(
                     f"cleanup refused changed target: {target.target_class}/{target.identifier}"
@@ -1665,6 +1808,10 @@ class TransactionEngine:
             return
         self._assert_mutation_witness()
         target = journal.targets[record.target_index]
+        if self._target_vanished(target):
+            journal.pending_rename_thaw = None
+            self._save_journal(journal)
+            return
         source = Path(record.source_path)
         destination = Path(record.destination_path)
         if (
@@ -1908,7 +2055,8 @@ class TransactionEngine:
         if journal.phase != "preparing":
             return
         for target in journal.targets:
-            _validate_preparing_staging_target(target)
+            if not self._target_vanished(target):
+                _validate_preparing_staging_target(target)
 
     def _prepare_sidecar_cleanup(self, journal: Journal) -> None:
         if journal.cleanup_sidecars:
@@ -1918,6 +2066,15 @@ class TransactionEngine:
         for target_index, role, path in _cleanup_sidecar_specs(journal.targets):
             target = journal.targets[target_index]
             tomb = _cleanup_tomb(path)
+            if self._target_vanished(target):
+                # The containing directory and all of its children are absent.
+                # Record that observation before cleaning any remaining sidecars.
+                if journal.phase == "cleanup" and role == "backup":
+                    target.backup_digest = ABSENT_DIGEST
+                cleanup_sidecars.append(JournalCleanupSidecar(
+                    target_index, role, str(path), str(tomb), ABSENT_DIGEST, [], "removed",
+                ))
+                continue
             if _path_exists(tomb):
                 raise TransactionCorruptionError(
                     f"unrecorded cleanup tomb exists: {tomb}"
@@ -1956,7 +2113,7 @@ class TransactionEngine:
 
     def _discard_sidecars(self, journal: Journal, *, persist: bool) -> None:
         for cleanup in journal.cleanup_sidecars:
-            if cleanup.state != "removed":
+            if cleanup.state != "removed" or self._target_vanished(journal.targets[cleanup.target_index]):
                 continue
             path = Path(cleanup.path)
             tomb = Path(cleanup.tomb_path)
@@ -1972,6 +2129,13 @@ class TransactionEngine:
             path = Path(cleanup.path)
             tomb = Path(cleanup.tomb_path)
             if cleanup.state == "removed":
+                continue
+            if self._target_vanished(target):
+                cleanup.state = "removed"
+                cleanup.writable_index = len(_cleanup_writable_order(cleanup.entries))
+                cleanup.writable_active = False
+                if persist:
+                    self._save_journal(journal)
                 continue
 
             if cleanup.state == "pending":
@@ -2112,7 +2276,13 @@ class TransactionEngine:
         # bogus "removed" states and leak the hidden files). Targets
         # without a payload proceed untouched.
         for target in journal.targets:
-            self._run_pre_write_hook(target)
+            if self._target_vanished(target):
+                continue
+            token = _PREPARING_CLEANUP.set(target if journal.phase == "preparing" else None)
+            try:
+                self._run_pre_write_hook(target)
+            finally:
+                _PREPARING_CLEANUP.reset(token)
         path = self._journal_path(journal.transaction_id)
         tomb = self._journal_tomb_path(journal.transaction_id)
         path_exists = _path_exists(path)
@@ -2160,6 +2330,7 @@ class TransactionEngine:
             )
         self._discard_sidecars(journal, persist=False)
         self._emit("before_journal_unlink", None)
+        self._check_vanished_roots()
         self._assert_mutation_witness()
         tomb.unlink()
         _sync_directory(self.journal_root)
@@ -2200,7 +2371,7 @@ class TransactionEngine:
                 f"{journal.transaction_id}"
             )
 
-    def _journal_ids(self) -> list[str]:
+    def _journal_ids(self, *, failures: list[TransactionError] | None = None) -> list[str]:
         try:
             before = self.journal_root.lstat()
         except FileNotFoundError:
@@ -2220,7 +2391,8 @@ class TransactionEngine:
                 f"cannot list transaction state: {self.journal_root}"
             ) from exc
         records: dict[str, str] = {}
-        for path in paths:
+        unsafe: set[str] = set()
+        for path in sorted(paths, key=lambda path: _utf8_key(path.name)):
             name = path.name
             if name.endswith(".json.delete"):
                 transaction_id = name[: -len(".json.delete")]
@@ -2230,23 +2402,23 @@ class TransactionEngine:
                 continue
             try:
                 entry = path.lstat()
-            except OSError as exc:
-                raise TransactionError(
+                if stat.S_ISLNK(entry.st_mode) or not stat.S_ISREG(entry.st_mode):
+                    raise TransactionCorruptionError(f"journal is not a regular file: {path.name}")
+                if not _TRANSACTION_ID.fullmatch(transaction_id):
+                    raise TransactionCorruptionError(f"invalid journal filename: {path.name}")
+                previous = records.setdefault(transaction_id, name)
+                if previous != name:
+                    raise TransactionCorruptionError(f"transaction has multiple journal records: {transaction_id}")
+            except (TransactionError, OSError) as exc:
+                error = exc if isinstance(exc, TransactionError) else TransactionError(
                     f"cannot inspect transaction journal: {path.name}"
-                ) from exc
-            if stat.S_ISLNK(entry.st_mode) or not stat.S_ISREG(entry.st_mode):
-                raise TransactionCorruptionError(
-                    f"journal is not a regular file: {path.name}"
                 )
-            if not _TRANSACTION_ID.fullmatch(transaction_id):
-                raise TransactionCorruptionError(
-                    f"invalid journal filename: {path.name}"
-                )
-            previous = records.setdefault(transaction_id, name)
-            if previous != name:
-                raise TransactionCorruptionError(
-                    f"transaction has multiple journal records: {transaction_id}"
-                )
+                if failures is None:
+                    if error is exc:
+                        raise
+                    raise error from exc
+                failures.append(error)
+                unsafe.add(transaction_id)
         try:
             after = self.journal_root.lstat()
         except OSError as exc:
@@ -2269,7 +2441,7 @@ class TransactionEngine:
             raise TransactionError(
                 f"transaction state changed while scanning: {self.journal_root}"
             )
-        return sorted(records, key=_utf8_key)
+        return sorted(records.keys() - unsafe, key=_utf8_key)
 
     def _journal_record_path(self, transaction_id: str) -> tuple[Path, bool]:
         path = self._journal_path(transaction_id)
@@ -2692,6 +2864,36 @@ def _sync_regular(path: Path) -> None:
         os.fsync(handle.fileno())
 
 
+class FileRevision(NamedTuple):
+    device: int
+    inode: int
+    mode: int
+    uid: int
+    gid: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result) -> FileRevision:
+        return cls(info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                   info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def still_at(self, path: Path) -> bool:
+        try:
+            return self == self.from_stat(path.lstat())
+        except FileNotFoundError:
+            return False
+
+
+def preserve_replacement_owner(fd: int, uid: int, gid: int) -> None:
+    """Keep POSIX ownership on a private stage, or refuse before publication."""
+    if sys.platform != "win32" and os.name == "posix":
+        staged = os.fstat(fd)
+        if (staged.st_uid, staged.st_gid) != (uid, gid):
+            os.fchown(fd, uid if staged.st_uid != uid else -1, gid if staged.st_gid != gid else -1)
+
+
 def _sync_directory(path: Path) -> None:
     if _is_windows():
         _windows_sync_directory(path)
@@ -3065,6 +3267,28 @@ def _remove_path(path: Path) -> None:
     else:
         path.unlink()
     _sync_directory(path.parent)
+
+
+def _directory_provably_absent(path: Path) -> bool:
+    """An ENOENT below real directories proves absence. Link traversal never does."""
+    if not path.is_absolute() or ".." in path.parts or path == path.parent:
+        return False
+    # The common case is a live project. Its discovery and identity checks
+    # remain with the regular shared lock and publication hook.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return False
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            return True
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise TransactionCorruptionError(f"Cannot prove missing directory through a linked or non-directory path: {part}")
+    return False
 
 
 def _path_exists(path: Path) -> bool:

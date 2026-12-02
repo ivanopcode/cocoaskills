@@ -299,7 +299,12 @@ print(json.dumps({
         tag="v1",
     )
     project = make_project(tmp_path)
-    write_skillfile(project, {"schema_version": 1, "skills": [{"name": "skill-a", "tag": "v1"}]})
+    # The cloud fixture declares an explicit public remote; all content is already local.
+    from conftest import run
+
+    remote = "https://example.test/public/skill-a.git"
+    run(["git", "remote", "add", "origin", remote], skills_root / "skill-a")
+    write_skillfile(project, {"schema_version": 1, "skills": [{"name": "skill-a", "tag": "v1", "git": remote}]})
     cfg = replace(
         make_config(csk_home, skills_root, project),
         audit=config.AuditConfig(

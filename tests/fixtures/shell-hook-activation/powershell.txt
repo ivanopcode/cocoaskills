@@ -1,0 +1,26 @@
+    $packetText = & @READER@ powershell @REVISION@ $envFile
+    if ($LASTEXITCODE -ne 0) { return }
+    $packet = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $packetText
+    if ($packet.notice) {
+      if ($null -eq $global:CskHookWarnedPaths) { $global:CskHookWarnedPaths = @{} }
+      if (-not $global:CskHookWarnedPaths.ContainsKey($packet.key)) {
+        [Console]::Error.WriteLine($packet.notice)
+        $global:CskHookWarnedPaths[$packet.key] = $true
+      }
+    }
+    if ($packet.action -eq 'skip') { return }
+    $env:CSK_OLD_PATH = $env:PATH
+    $env:CSK_ACTIVE_ENV = $envFile
+    if ($packet.action -eq 'generated') {
+      $agents = [IO.Path]::GetDirectoryName($envFile)
+      $env:CSK_PROJECT_ROOT = [IO.Path]::GetDirectoryName($agents)
+      $bin = [IO.Path]::Combine($agents, 'bin')
+      if ($env:PATH) { $env:PATH += [IO.Path]::PathSeparator + $bin } else { $env:PATH = $bin }
+    } elseif ($packet.action -eq 'source') {
+      $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($packet.data))
+      $decoder = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true), $true)
+      try { $source = $decoder.ReadToEnd() } finally { $decoder.Dispose() }
+      $tokens = $null; $parseErrors = $null
+      $tree = [Management.Automation.Language.Parser]::ParseInput($source, $envFile, [ref]$tokens, [ref]$parseErrors)
+      . ($tree.GetScriptBlock())
+    }

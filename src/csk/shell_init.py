@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import os
+import sys
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -35,11 +37,13 @@ def detect_shell(
     return "bash"
 
 
-def shell_init(shell: str, *, include_global: bool = True) -> str:
+def shell_init(shell: str, *, include_global: bool = True, revision: str = "A-warning") -> str:
+    if revision not in {"A-warning", "B-enforcing"}:
+        raise ValueError("unsupported shell hook revision")
     if shell in {"zsh", "bash"}:
-        return _posix_hook(include_global=include_global)
+        return _posix_hook(include_global=include_global, revision=revision)
     if shell == "powershell":
-        return _powershell_hook(include_global=include_global)
+        return _powershell_hook(include_global=include_global, revision=revision)
     raise ValueError(f"Unsupported shell: {shell}")
 
 
@@ -68,7 +72,7 @@ def install_shell_hook(shell: str, csk_home: Path, *, include_global: bool = Tru
 def source_command(shell: str, hook_path: Path) -> str:
     value = str(hook_path)
     if shell == "powershell":
-        return ". '" + value.replace("'", "''") + "'"
+        return ". " + powershell_word(value)
     if shell in {"zsh", "bash"}:
         from .terminal import shell_word, terminal_text
 
@@ -78,7 +82,26 @@ def source_command(shell: str, hook_path: Path) -> str:
     raise ValueError(f"Unsupported shell: {shell}")
 
 
-def _posix_hook(*, include_global: bool) -> str:
+def powershell_word(value: str) -> str:
+    from .terminal import terminal_text
+
+    # PowerShell also interprets typographic quotation marks as delimiters.
+    if terminal_text(value) != value or any(c in value for c in "‘’‚‛“”„‟"):
+        encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+        return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _reader(shell: str) -> str:
+    interpreter = Path(sys.executable).absolute()
+    reader = Path(__file__).resolve().with_name("shell_hook_reader.py")
+    if shell == "powershell":
+        return f"{powershell_word(str(interpreter))} -I {powershell_word(str(reader))}"
+    from .terminal import shell_word
+    return f"{shell_word(interpreter.as_posix())} -I {shell_word(reader.as_posix())}"
+
+
+def _posix_hook(*, include_global: bool, revision: str) -> str:
     global_part = r'''
 _csk_global_env_file() {
   local cfg="${CSK_CONFIG:-$HOME/.cocoaskills/config.json}"
@@ -151,22 +174,40 @@ _csk_auto_env() {{
     unset CSK_OLD_PATH
   fi
   if [ -n "$env_file" ] && [ "$CSK_ACTIVE_ENV" != "$env_file" ]; then
+    local _csk_packet _csk_key _csk_action _csk_notice _csk_bytes
+    _csk_packet="$({_reader("posix")} posix {revision} "$env_file")" || return 0
+    _csk_key=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
+    _csk_action=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
+    _csk_notice=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
+    _csk_bytes=${{_csk_packet%.}}
+    if [ -n "$_csk_notice" ]; then
+      case " ${{_csk_warned_paths:-}} " in
+        *" $_csk_key "*) ;;
+        *) printf '%s\\n' "$_csk_notice" >&2; _csk_warned_paths="${{_csk_warned_paths:-}} $_csk_key" ;;
+      esac
+    fi
+    [ "$_csk_action" != skip ] || return 0
     CSK_OLD_PATH="$PATH"
     export CSK_OLD_PATH
-    # Mark the environment active before sourcing it. zsh runs chpwd hooks for
-    # a cd inside env.sh command substitutions, so setting this afterwards can
-    # recursively source the same file.
     CSK_ACTIVE_ENV="$env_file"
     export CSK_ACTIVE_ENV
-    . "$env_file"
+    case "$_csk_action" in
+      generated)
+        CSK_PROJECT_ROOT="$(cd -P -- "${{env_file%/*}}/.." && pwd -P)"
+        export CSK_PROJECT_ROOT
+        export PATH="${{PATH:+$PATH:}}$CSK_PROJECT_ROOT/.agents/bin" ;;
+      source) builtin eval "$_csk_bytes" ;;
+    esac
   fi
 }}
 
-case "$SHELL" in
-  *zsh*)
+case "${{ZSH_VERSION:+zsh}}" in
+  zsh)
     autoload -Uz add-zsh-hook 2>/dev/null || true
     add-zsh-hook -d chpwd _csk_auto_env 2>/dev/null || true
     add-zsh-hook chpwd _csk_auto_env 2>/dev/null || true
+    add-zsh-hook -d precmd _csk_auto_env 2>/dev/null || true
+    add-zsh-hook precmd _csk_auto_env 2>/dev/null || true
     ;;
 esac
 case ";${{PROMPT_COMMAND:-}};" in
@@ -177,7 +218,7 @@ _csk_auto_env
 '''
 
 
-def _powershell_hook(*, include_global: bool) -> str:
+def _powershell_hook(*, include_global: bool, revision: str) -> str:
     global_part = r'''
 function Get-CskGlobalEnvFile {
   $cfg = if ($env:CSK_CONFIG) { $env:CSK_CONFIG } else { Join-Path $HOME ".cocoaskills/config.json" }
@@ -211,7 +252,7 @@ function Invoke-CskAutoEnv {{
   $envFile = $null
   while ($dir) {{
     $candidate = Join-Path $dir ".agents/env.ps1"
-    if (Test-Path $candidate) {{ $envFile = $candidate; break }}
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {{ $envFile = $candidate; break }}
     $parent = Split-Path -Parent $dir
     if ($parent -eq $dir) {{ break }}
     $dir = $parent
@@ -222,9 +263,32 @@ function Invoke-CskAutoEnv {{
     Remove-Item Env:\\CSK_OLD_PATH -ErrorAction SilentlyContinue
   }}
   if ($envFile -and $env:CSK_ACTIVE_ENV -ne $envFile) {{
+    $packetText = & {_reader("powershell")} powershell {revision} $envFile
+    if ($LASTEXITCODE -ne 0) {{ return }}
+    $packet = Microsoft.PowerShell.Utility\\ConvertFrom-Json -InputObject $packetText
+    if ($packet.notice) {{
+      if ($null -eq $global:CskHookWarnedPaths) {{ $global:CskHookWarnedPaths = @{{}} }}
+      if (-not $global:CskHookWarnedPaths.ContainsKey($packet.key)) {{
+        [Console]::Error.WriteLine($packet.notice)
+        $global:CskHookWarnedPaths[$packet.key] = $true
+      }}
+    }}
+    if ($packet.action -eq 'skip') {{ return }}
     $env:CSK_OLD_PATH = $env:PATH
-    . $envFile
     $env:CSK_ACTIVE_ENV = $envFile
+    if ($packet.action -eq 'generated') {{
+      $agents = [IO.Path]::GetDirectoryName($envFile)
+      $env:CSK_PROJECT_ROOT = [IO.Path]::GetDirectoryName($agents)
+      $bin = [IO.Path]::Combine($agents, 'bin')
+      if ($env:PATH) {{ $env:PATH += [IO.Path]::PathSeparator + $bin }} else {{ $env:PATH = $bin }}
+    }} elseif ($packet.action -eq 'source') {{
+      $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($packet.data))
+      $decoder = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true), $true)
+      try {{ $source = $decoder.ReadToEnd() }} finally {{ $decoder.Dispose() }}
+      $tokens = $null; $parseErrors = $null
+      $tree = [Management.Automation.Language.Parser]::ParseInput($source, $envFile, [ref]$tokens, [ref]$parseErrors)
+      . ($tree.GetScriptBlock())
+    }}
   }}
 }}
 if (-not $global:CskPromptWrapped) {{

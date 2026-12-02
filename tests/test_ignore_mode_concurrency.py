@@ -74,14 +74,16 @@ def observed_lock(path):
     with (nullcontext() if disabled else original_lock(path)):
         yield
 gate.exclude_file_lock = observed_lock
-def paused_write(path, data):
+def paused_write(path, data, **kwargs):
+    if sys.argv[5:] == ["drop-preimage"]:
+        kwargs.pop("expected", None)
     (barrier / ('write-' + label)).touch()
     if label == '0':
         deadline = time.monotonic() + 30
         while not (barrier / 'release').exists():
             if time.monotonic() > deadline: raise RuntimeError('publication barrier timed out')
             time.sleep(0.01)
-    return original_write(path, data)
+    return original_write(path, data, **kwargs)
 gate.write_exclude = paused_write
 args = (['init', '.', '--no-interactive'] if operation == 'init' else
         ['ignore-mode', 'set', 'exclude'] if operation == 'ignore-mode' else ['install', 'app'])
@@ -89,7 +91,7 @@ raise SystemExit(cli.main(args))
 '''
 
 
-def _concurrent_witness(consumers, tmp_path, schema, operation, linked, disabled=False):
+def _concurrent_witness(consumers, tmp_path, schema, operation, linked, disabled=False, drop_preimage=False):
     repository, projects, configs = consumers(schema, linked)
     barrier = tmp_path / 'barrier'
     barrier.mkdir()
@@ -98,7 +100,8 @@ def _concurrent_witness(consumers, tmp_path, schema, operation, linked, disabled
     try:
         for index in range(2):
             children.append(subprocess.Popen(
-                [sys.executable, '-c', _BOOTSTRAP, str(barrier), str(index), str(disabled), operation],
+                [sys.executable, '-c', _BOOTSTRAP, str(barrier), str(index), str(disabled), operation,
+                 *(['drop-preimage'] if drop_preimage else [])],
                 cwd=projects[index], env=_env(configs[index]), text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
@@ -106,11 +109,9 @@ def _concurrent_witness(consumers, tmp_path, schema, operation, linked, disabled
         if disabled:
             # Widen exactly the reviewer's lost-update interleaving. With the
             # real OS lock the second process cannot finish before release.
-            outputs.append(children[1].communicate(timeout=40))
+            children[1].communicate(timeout=40)
         (barrier / 'release').touch()
-        for child in children:
-            outputs.append(child.communicate(timeout=60))
-            assert child.returncode == 0, (child.returncode, outputs)
+        outputs = [child.communicate(timeout=60) for child in children]
     finally:
         (barrier / 'release').touch()
         for child in children:
@@ -118,6 +119,16 @@ def _concurrent_witness(consumers, tmp_path, schema, operation, linked, disabled
                 child.kill()
                 child.wait()
     data = (repository / '.git/info/exclude').read_bytes()
+    if disabled and not drop_preimage:
+        assert children[0].returncode == (2 if operation == 'init' else 1), outputs
+        assert "Git info/exclude changed during planning" in outputs[0][1]
+        assert children[1].returncode == 0, outputs
+        assert gitignore_gate.project_block(data, gitignore_gate.project_key(projects[0])) is None
+        assert gitignore_gate.project_block(data, gitignore_gate.project_key(projects[1])) is not None
+        assert _ignored(repository, projects[1], '.agents/probe')
+        assert data.count(b'# CocoaSkill project ') == 1
+        return
+    assert all(child.returncode == 0 for child in children), outputs
     # Same oracle for the positive control and the disabled-lock plant: both
     # successful consumers retain their own block and real Git ignores paths.
     for project in projects:
@@ -142,12 +153,17 @@ def test_concurrent_writers(consumers, tmp_path, schema, operation, linked):
     _concurrent_witness(consumers, tmp_path, schema, operation, linked)
 
 
-# Disabling only the common OS lock makes the unchanged retention oracle fail,
-# establishing that the synchronization witness detects the original defect.
+# Without the common lock, the preimage check alone must preserve the successful writer's block.
+@pytest.mark.parametrize('schema,operation', [(1, 'init'), (3, 'install')])
+def test_exclude_preimage_protects_without_common_lock(consumers, tmp_path, schema, operation):
+    _concurrent_witness(consumers, tmp_path, schema, operation, False, disabled=True)
+
+
+# Removing both protections reproduces the lost block and keeps the original retention oracle decisive.
 @pytest.mark.parametrize('schema,operation', [(1, 'init'), (3, 'install')])
 def test_lock_control_plant(consumers, tmp_path, schema, operation):
     with pytest.raises(AssertionError, match='lost a successful project block'):
-        _concurrent_witness(consumers, tmp_path, schema, operation, False, disabled=True)
+        _concurrent_witness(consumers, tmp_path, schema, operation, False, disabled=True, drop_preimage=True)
 
 
 _CRASH = '''
@@ -179,10 +195,10 @@ def pause():
             raise RuntimeError('rollback barrier timed out')
         time.sleep(.01)
 original_write = gitignore_gate.write_exclude
-def write(path, data):
+def write(path, data, **kwargs):
     if point == 'write':
         pause()
-    return original_write(path, data)
+    return original_write(path, data, **kwargs)
 gitignore_gate.write_exclude = write
 original_engine = transactions.TransactionEngine
 def engine(home, **kwargs):

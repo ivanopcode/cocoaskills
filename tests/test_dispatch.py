@@ -7076,8 +7076,10 @@ def test_d7_never_installed_project_gets_plain_empty_scope(
     assert proc.stdout.startswith("GLOBAL-G")
 
 
+# U6-p12: a global migration preserves every runtime on uncertain history and refuses bare fallback.
+@pytest.mark.parametrize("history", ["invalid-json", "mixed-nul", "linked-empty", "wrong-schema", "duplicate-key", "unreadable"])
 def test_d7_malformed_consumers_refuses_unknown_history(
-    tmp_path, skills_root, csk_home
+    tmp_path, skills_root, csk_home, history
 ):
     """D7: an unreadable consumers record refuses; it never falls back.
 
@@ -7093,7 +7095,35 @@ def test_d7_malformed_consumers_refuses_unknown_history(
     ``_dispatch_runtime.select_command``.
     """
     project = make_project(tmp_path, "fresh")
-    (csk_home / "consumers.json").write_text("{malformed", encoding="utf-8")
+    record = csk_home / "consumers.json"
+    target = tmp_path / "external-history"
+    valid_empty = b'{"schema_version":1,"consumers":[]}'
+    if history == "linked-empty":
+        target.write_bytes(valid_empty)
+        record.symlink_to(target)
+    else:
+        record.write_bytes({
+            "invalid-json": b"{malformed",
+            "mixed-nul": json.dumps({"schema_version": 1, "consumers": [str(project), "/x\0y"]}).encode(),
+            "unreadable": valid_empty,
+            "wrong-schema": b'{"schema_version":2,"consumers":[]}',
+            "duplicate-key": b'{"schema_version":1,"consumers":["/old"],"consumers":[]}',
+        }[history])
+    original = record.read_bytes()
+    if history == "unreadable":
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            pytest.skip("requires POSIX permission bits")
+        record.chmod(0)
+    from csk import shims, skillspec, snapshot
+
+    repo, commit = _make_command_skill(skills_root, "unregistered", {"retained": "STILL-HERE"}, tag="v1")
+    frozen = snapshot.get_snapshot(csk_home, "unregistered", repo, commit)
+    retained = shims.install_runtime_command(
+        csk_home=csk_home, skill_name="unregistered", commit=commit, snapshot=frozen,
+        command=skillspec.load_skill_spec(frozen).commands["retained"],
+    )
+    runtime_dir = shims.runtime_directory(csk_home, "unregistered", commit)
+    original_runtime = retained.read_bytes()
     _make_command_skill(
         skills_root, "skill-g", {"gtool": "GLOBAL-G"}, tag="v1"
     )
@@ -7112,6 +7142,7 @@ def test_d7_malformed_consumers_refuses_unknown_history(
     )
     result = global_install.install(cfg)
     assert not result.errors, result.errors
+    assert any("retaining existing runtimes" in message for message in result.messages)
     assert any("consumers record" in message for message in result.messages), (
         result.messages
     )
@@ -7124,6 +7155,18 @@ def test_d7_malformed_consumers_refuses_unknown_history(
     assert "before dispatch records existed" in proc.stderr, proc.stderr
     assert "'csk install'" in proc.stderr, proc.stderr
     assert "GLOBAL-G" not in proc.stdout.splitlines(), proc.stdout
+    if history == "unreadable":
+        record.chmod(0o600)
+    assert record.read_bytes() == original
+    assert record.is_symlink() == (history == "linked-empty")
+    assert retained.read_bytes() == original_runtime
+    if history == "linked-empty":
+        record.unlink()
+        assert target.read_bytes() == valid_empty
+    record.write_bytes(valid_empty)
+    assert not global_install.install(cfg).errors
+    assert not runtime_dir.exists()
+
 
 
 @pytest.mark.parametrize(

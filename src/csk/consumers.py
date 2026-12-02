@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from . import protocol_json
+from . import dispatch, protocol_json, snapshot_retention
 
 import json
+import os
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -21,17 +23,49 @@ def registry_path(csk_home: Path) -> Path:
 
 
 def load_consumers(csk_home: Path) -> list[Path]:
+    """Read current or pre-schema membership without changing the registry."""
     path = registry_path(csk_home)
-    if not path.exists():
-        return []
+
+    def invalid(detail: str) -> ValueError:
+        return ValueError(
+            f"cannot verify consumer registry {path}: {detail}. Retry after concurrent writes "
+            "finish. If this persists, check access and restore the complete registry from backup"
+        )
+
     try:
-        data = protocol_json.loads_compatible(protocol_json.read_bytes(path))
-    except (protocol_json.ProtocolJSONError, OSError):
+        info = path.lstat()
+    except FileNotFoundError:
         return []
-    raw = data.get("consumers") if isinstance(data, dict) else None
-    if not isinstance(raw, list):
-        return []
-    return [Path(item) for item in raw if isinstance(item, str) and item]
+    except OSError as exc:
+        raise invalid(f"cannot inspect file: {exc}") from exc
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise invalid("not a regular non-link file")
+    try:
+        value = protocol_json.loads(snapshot_retention.read_reference(path, info))
+    except (OSError, ValueError) as exc:
+        raise invalid(f"cannot read file: {exc}") from exc
+    if not isinstance(value, dict):
+        raise invalid("invalid object shape")
+    legacy = set(value) == {"consumers"}
+    if not legacy:
+        if set(value) != {"schema_version", "consumers"}:
+            raise invalid("invalid object shape")
+        if type(value.get("schema_version")) is not int or value["schema_version"] != SCHEMA_VERSION:
+            raise invalid("unsupported schema_version")
+    raw = value.get("consumers")
+    if (
+        not isinstance(raw, list)
+        or not all(isinstance(item, str) and item and "\x00" not in item for item in raw)
+        or (not legacy and raw != sorted(set(raw)))
+    ):
+        raise invalid("invalid consumers list")
+    result: list[Path] = []
+    for item in raw:
+        candidate = Path(item)
+        if not candidate.is_absolute() or (not legacy and Path(os.path.abspath(candidate)) != candidate):
+            raise invalid("non-canonical consumer path")
+        result.append(candidate)
+    return result
 
 
 def record_consumer(csk_home: Path, project_root: Path) -> None:
@@ -60,6 +94,6 @@ def encode_consumers(values: Iterable[Path]) -> bytes:
 
 def _write(csk_home: Path, consumers: list[str]) -> None:
     csk_home.mkdir(parents=True, exist_ok=True)
-    registry_path(csk_home).write_bytes(
-        encode_consumers(Path(path) for path in consumers)
+    dispatch.atomic_write_bytes(
+        registry_path(csk_home), encode_consumers(Path(path) for path in consumers), mode=0o600
     )

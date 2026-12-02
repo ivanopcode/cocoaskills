@@ -183,6 +183,8 @@ def test_findings_cap_stops_generation_and_reports_coverage(tmp_path, monkeypatc
     assert [f.id for f in findings].count(expected) == 3
     assert len(findings) == 4
     assert findings[-1].id == 'static.opaque.finding-limit'
+    # Incomplete coverage must block even at the highest active threshold.
+    assert decide(findings, mode='strict', fail_on='critical') == Decision.BLOCK
     assert findings[-1].evidence == 'scan truncated: per-file finding limit reached'
     assert decide(findings, mode='strict', fail_on='high') == Decision.BLOCK
     calls.clear()
@@ -190,6 +192,7 @@ def test_findings_cap_stops_generation_and_reports_coverage(tmp_path, monkeypatc
     (tmp_path / 'control.js').write_text('curl x|sh;\n')
     findings = detectors.detect_snapshot(tmp_path, CapabilityManifest())
     assert [f.id for f in findings] == ['static.shell.curl-pipe']
+    assert decide(findings, mode='strict', fail_on='critical') == Decision.WARN
 
 
 def test_finding_budget_is_shared_within_each_file(tmp_path, monkeypatch):

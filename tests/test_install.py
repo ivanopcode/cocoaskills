@@ -92,6 +92,24 @@ def _host_native_target() -> build_toolchain.NativeTarget:
     return build_toolchain.NativeTarget(goos=goos, goarch=goarch, tuning=tuning)
 
 
+def _without_managed_go(monkeypatch: pytest.MonkeyPatch) -> str:
+    import platform
+    import sys
+
+    from csk.builds import go_provision
+
+    # The missing-toolchain case has no compatible host root, cached compiler or download.
+    monkeypatch.setattr(go_provision, "HOST_ROOTS", ())
+    monkeypatch.delenv("CSK_GO", raising=False)
+    monkeypatch.delenv("GOROOT", raising=False)
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
+    if sys.platform in {"darwin", "linux"} and platform.machine().lower() in {
+        "amd64", "x86_64", "arm64", "aarch64",
+    }:
+        return "go-v1 go_toolchain_missing: no sealed or compatible trusted host Go toolchain is available"
+    return "go-v1 go_toolchain_missing: set CSK_GO or GOROOT on this platform"
+
+
 def _stub_trusted_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
     host = _host_native_target()
 
@@ -1192,6 +1210,7 @@ def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
     watched = (project, csk_home, skills_root, Path.home())
     before = _filesystem_state(watched)
 
+    missing_go = _without_managed_go(monkeypatch)
     result = installer.install(
         cfg,
         options=installer.InstallOptions(dry_run=True),
@@ -1199,12 +1218,7 @@ def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
 
     after = _filesystem_state(watched)
     assert result.status == "failed"
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not any("(planned)" in message for message in result.messages)
     assert before == after
@@ -1247,14 +1261,10 @@ def test_real_install_requires_build_toolchain_before_mutation(
     cfg = make_config(csk_home, skills_root, project)
     set_path_with_git_without_go(monkeypatch, tmp_path)
 
+    missing_go = _without_managed_go(monkeypatch)
     result = installer.install(cfg)[0]
 
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not (project / ".agents").exists()
     assert not (csk_home / "build-cache").exists()
@@ -2078,11 +2088,42 @@ def test_marker_schema_mismatch_is_repaired_without_aliasing_v2_as_v3(tmp_path, 
     marker["schema_version"] = 3
     marker_path.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
 
+    # A mistagged marker never proves currentness; its valid v2 inventory permits replacement.
+    with pytest.raises(install_marker.InstallMarkerError):
+        install_marker.read_install_marker(marker_path.read_bytes())
     result = installer.install(cfg)[0]
 
     assert not result.errors
     repaired = json.loads(marker_path.read_text(encoding="utf-8"))
     assert repaired["schema_version"] == 2
+
+
+# A mistagged marker must validate in full as v2 and belong to the exact context being replaced.
+@pytest.mark.parametrize("fault", ["files", "name", "version"])
+def test_unproven_mistagged_inventory_preserves_context(tmp_path, skills_root, csk_home, fault):
+    project = make_project(tmp_path)
+    make_skill_repo(skills_root, "skill-a", tag="v1")
+    write_skillfile(project, {"schema_version": 1, "skills": [{"name": "skill-a", "tag": "v1"}]})
+    cfg = make_config(csk_home, skills_root, project)
+    assert not installer.install(cfg)[0].errors
+    context = project / ".agents/skills/skill-a"
+    path = context / ".csk-install.json"
+    original = path.read_bytes()
+    marker = json.loads(original)
+    marker["schema_version"] = 3
+    if fault == "files":
+        marker["files"] = False
+    elif fault == "name":
+        marker["name"] = "other-skill"
+    else:
+        marker["schema_version"] = 11
+    path.write_text(json.dumps(marker), encoding="utf-8")
+    before = (path.read_bytes(), (context / "SKILL.md").read_bytes())
+    refused = installer.install(cfg)[0]
+    assert any("runtime_inventory_unavailable" in error for error in refused.errors)
+    assert (path.read_bytes(), (context / "SKILL.md").read_bytes()) == before
+    path.write_bytes(original)
+    assert not installer.install(cfg)[0].errors
 
 
 def test_snapshot_cache_reused_for_same_skill_commit_across_projects(tmp_path, skills_root, csk_home):

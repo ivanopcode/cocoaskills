@@ -76,7 +76,8 @@ version_file = "src/csk/_version.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "tests/plugins"]
+addopts = ["-p", "csk_offline_go"]
 markers = [
   "csk_external_build_repeat: opt-in cold external build installs (manual Windows CI)",
   "csk_e2e_native: native compiled-command and app-launcher coverage on macOS, Windows and Linux",

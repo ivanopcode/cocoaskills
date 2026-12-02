@@ -18,7 +18,7 @@ from . import (
     locking,
     protocol_json,
     published_trees,
-    snapshot,
+    snapshot_retention as retention,
     transactions,
 )
 from .build_repository_pipeline import (
@@ -26,11 +26,14 @@ from .build_repository_pipeline import (
     EXTERNAL_SNAPSHOT_NAMESPACES,
     DiskProtectedStore,
     EffectiveState,
+    ExternalBuildError,
     snapshot_key,
 )
 from .builds import cache as build_cache
 from .config import GlobalConfig
 from .locking import _pid_alive
+from .sources import lock as source_lock
+from .sources.errors import SourceError
 
 
 # Interrupted installs leave exact PID-owned temporary generations behind.
@@ -61,12 +64,14 @@ class GcStats:
     external_snapshots_removed: int = 0
     consumers_pruned: int = 0
     warnings: list[str] = field(default_factory=list)
+    snapshot_sweep_complete: bool = False
 
 
 @dataclass
 class _References:
     runtime: set[tuple[str, str]] = field(default_factory=set)
     snapshots: set[tuple[str, str]] = field(default_factory=set)
+    commits: set[str] = field(default_factory=set)
     builds: set[str] = field(default_factory=set)
     external_builds: set[str] = field(default_factory=set)
     external_snapshots: set[str] = field(default_factory=set)
@@ -131,89 +136,19 @@ def _collect_locked(
         raise ValueError("build GC grace must be a finite non-negative duration")
 
     stats = GcStats()
-    references = _References()
-    uncertain = False
-    roots = [
-        csk_home / "global" / "skills",
-        csk_home / "hybrid" / "skills",
-        *(project.path / ".agents" / "skills" for project in config.projects.values()),
-    ]
-    for root in roots:
-        found, warnings = _collect_marker_root(root, references)
-        del found
-        if warnings:
-            uncertain = True
-            stats.warnings.extend(warnings)
+    references, warnings, known, alive, orphan_roots = _scan_references(config, csk_home, guard)
+    for root in orphan_roots:
         sweep_orphans(root)
-
-    registry_valid = True
-    try:
-        known = _load_consumers_strict(csk_home)
-    except ValueError as exc:
-        registry_valid = False
-        uncertain = True
-        known = []
-        stats.warnings.append(
-            f"consumer registry is uncertain; retaining referenced state: {exc}"
-        )
-
-    alive: list[Path] = []
-    for consumer in known:
-        try:
-            consumer_info = consumer.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            uncertain = True
-            alive.append(consumer)
-            stats.warnings.append(
-                f"consumer {consumer} is uncertain; retaining it: {exc}"
-            )
-            continue
-        if stat.S_ISLNK(consumer_info.st_mode) or not stat.S_ISDIR(
-            consumer_info.st_mode
-        ):
-            uncertain = True
-            alive.append(consumer)
-            stats.warnings.append(
-                f"consumer {consumer} is not a real directory; retaining it"
-            )
-            continue
-        root = consumer / ".agents" / "skills"
-        found, warnings = _collect_marker_root(root, references)
-        if warnings:
-            uncertain = True
-            alive.append(consumer)
-            stats.warnings.extend(warnings)
-        elif found:
-            alive.append(consumer)
-            sweep_orphans(root)
-
-    try:
-        journal_groups = transactions.TransactionEngine(
-            csk_home
-        ).referenced_install_marker_groups(guard)
-        for group in journal_groups:
-            warnings = _collect_journal_marker_group(group, references)
-            if warnings:
-                uncertain = True
-                stats.warnings.extend(warnings)
-    except (transactions.TransactionError, OSError) as exc:
-        uncertain = True
-        stats.warnings.append(
-            f"transaction journals are uncertain; retaining referenced state: {exc}"
-        )
-
-    if uncertain:
+    if warnings:
+        stats.warnings.extend(warnings)
         stats.warnings.append(
             "GC retained runtime, snapshot, and build entries because the mark phase was incomplete"
         )
         return stats
 
-    if registry_valid:
-        stats.consumers_pruned = len(known) - len(alive)
-        if alive != known:
-            consumers.replace_consumers(csk_home, alive)
+    stats.consumers_pruned = len(known) - len(alive)
+    if alive != known:
+        consumers.replace_consumers(csk_home, alive)
 
     runtime_removed, runtime_warnings = _collect_runtime_entries(
         csk_home,
@@ -223,11 +158,20 @@ def _collect_locked(
     stats.runtime_removed = runtime_removed
     stats.warnings.extend(runtime_warnings)
     if not runtime_warnings:
-        stats.snapshots_removed = _collect_snapshots(
-            csk_home,
-            references.snapshots,
-            warnings=stats.warnings,
-        )
+        # In-process GC can be called by a publisher holding a prepared journal.
+        # Its owner retains recovery authority; defer this sweep in that case.
+        try:
+            transactions.TransactionEngine(csk_home).require_recovered(guard)
+        except transactions.TransactionError as exc:
+            stats.warnings.append(f"snapshot sweep deferred: {exc}")
+        else:
+            report, stats.snapshot_sweep_complete = retention.collect(
+                csk_home, references.snapshots, references.commits, [],
+                guard=guard, policy=retention.Policy(), now_ns=int(timestamp * retention.SECOND),
+                dry_run=False,
+            )
+            stats.snapshots_removed = sum(row["removed"] is True for row in report.entries)
+            stats.warnings.extend(report.warnings)
 
     try:
         collected = build_cache.cache_for_manager_home(csk_home).collect(
@@ -246,49 +190,123 @@ def _collect_locked(
         (
             stats.external_builds_removed,
             stats.external_snapshots_removed,
-        ) = _collect_external_cache(csk_home, references)
-    except (OSError, ValueError) as exc:
+        ) = _collect_external_cache(csk_home, references, stats.warnings)
+    except (ExternalBuildError, OSError, ValueError) as exc:
         stats.warnings.append(
             f"external build cache retained because collection could not prove its boundary: {exc}"
         )
     return stats
 
 
-def _load_consumers_strict(csk_home: Path) -> list[Path]:
-    path = consumers.registry_path(csk_home)
+def _scan_references(
+    config: GlobalConfig, home: Path, guard: transactions.HomeLockWitness,
+) -> tuple[_References, list[str], list[Path], list[Path], list[Path]]:
+    references = _References()
+    warnings: list[str] = []
     try:
-        info = path.lstat()
+        retention.directory_chain(home)
+        known = _load_consumers_strict(home)
+    except (OSError, ValueError) as exc:
+        known = []
+        warnings.append(f"consumer registry is uncertain; retaining referenced state: {exc}")
+
+    scope_roots = {project.path: project.path / ".agents" / "skills"
+                   for project in config.projects.values()}
+    for consumer in known:
+        scope_roots[consumer] = consumer / ".agents" / "skills"
+    for name in ("global", "hybrid"):
+        scope_roots[home / name] = home / name / "skills"
+    active: set[Path] = set()
+    orphan_roots = []
+    for scope, store in scope_roots.items():
+        try:
+            if not retention.directory_chain(scope):
+                continue
+        except (OSError, ValueError) as exc:
+            active.add(scope)
+            warnings.append(f"consumer {scope} is uncertain; retaining it: {exc}")
+            continue
+        try:
+            if _collect_scope_lock(scope, references):
+                active.add(scope)
+        except (OSError, ValueError, SourceError) as exc:
+            active.add(scope)
+            warnings.append(f"uncertain source lock at {scope}: {exc}")
+        try:
+            if not retention.directory_chain(store):
+                continue
+            found, problems = _collect_marker_root(store, references)
+            warnings.extend(problems)
+            if found or problems:
+                active.add(scope)
+            if not problems:
+                orphan_roots.append(store)
+        except (OSError, ValueError) as exc:
+            active.add(scope)
+            warnings.append(f"consumer {scope} is uncertain; retaining it: {exc}")
+
+    try:
+        engine = transactions.TransactionEngine(home)
+        retention.directory_chain(engine.journal_root)
+        for group in engine.referenced_install_marker_groups(guard):
+            warnings.extend(_collect_journal_marker_group(group, references))
+    except (transactions.TransactionError, OSError, ValueError) as exc:
+        warnings.append(f"transaction journals are uncertain; retaining referenced state: {exc}")
+    return references, warnings, known, [p for p in known if p in active], orphan_roots
+
+
+def _collect_scope_lock(scope: Path, references: _References) -> bool:
+    path = scope / "Skillfile.lock.json"
+    try:
+        before = path.lstat()
     except FileNotFoundError:
-        return []
-    except OSError as exc:
-        raise ValueError(f"cannot inspect {path}: {exc}") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{path} is not a regular non-link file")
-    try:
-        value = protocol_json.loads(protocol_json.read_bytes(path))
-    except (OSError, protocol_json.ProtocolJSONError) as exc:
-        raise ValueError(f"cannot read {path}: {exc}") from exc
-    if not isinstance(value, dict) or set(value) != {
-        "schema_version",
-        "consumers",
-    }:
-        raise ValueError(f"{path} has an invalid object shape")
-    if value.get("schema_version") != consumers.SCHEMA_VERSION:
-        raise ValueError(f"{path} has an unsupported schema_version")
-    raw = value.get("consumers")
-    if (
-        not isinstance(raw, list)
-        or not all(isinstance(item, str) and item for item in raw)
-        or raw != sorted(set(raw))
-    ):
-        raise ValueError(f"{path} has an invalid consumers list")
-    result: list[Path] = []
-    for item in raw:
-        candidate = Path(item)
-        if not candidate.is_absolute() or Path(os.path.abspath(candidate)) != candidate:
-            raise ValueError(f"{path} contains a non-canonical consumer path")
-        result.append(candidate)
-    return result
+        return False
+    if not stat.S_ISREG(before.st_mode) or retention.is_link(before):
+        raise ValueError(f"source lock is not a regular non-link file: {path}")
+    lock = source_lock.read_lock(retention.read_reference(path, before))
+    if _path_state(before) != _path_state(path.lstat()) or not retention.directory_chain(scope):
+        raise ValueError(f"source lock changed while being read: {path}")
+    for member in lock.members:
+        if isinstance(member.package, (source_lock.ConfiguredGit, source_lock.NetworkGit)):
+            references.commits.add(member.package.commit.hex)
+    return True
+
+
+def recover_for_collection(home: Path, guard: transactions.HomeLockWitness, *, dry_run: bool) -> None:
+    from . import mcp_project
+    from .sources import publish
+
+    engine = transactions.TransactionEngine(home, pre_write_hook=publish.make_publication_hook(),
+                                            pre_commit_hook=mcp_project.recheck_commit)
+    retention.directory_chain(engine.journal_root)
+    if dry_run:
+        engine.require_recovered(guard)
+    else:
+        engine.recover(guard)
+
+
+def prune_snapshots(config: GlobalConfig, policy: retention.Policy, *,
+                    dry_run: bool) -> tuple[retention.Report, bool]:
+    home = config.path.parent
+    with locking.ManagerHomeLock(home) as guard:
+        try:
+            recover_for_collection(home, guard, dry_run=dry_run)
+        except (transactions.TransactionError, OSError, ValueError) as exc:
+            if dry_run:
+                raise transactions.TransactionError(
+                    f"run csk cache prune without --dry-run to complete recovery first: {exc}"
+                ) from exc
+            return retention.collect(
+                home, set(), set(), [f"transaction recovery incomplete: {exc}"],
+                guard=guard, policy=policy, now_ns=time.time_ns(), dry_run=False,
+            )
+        refs, warnings, _, _, _ = _scan_references(config, home, guard)
+        return retention.collect(home, refs.snapshots, refs.commits, warnings,
+                                 guard=guard, policy=policy, now_ns=time.time_ns(), dry_run=dry_run)
+
+
+def _load_consumers_strict(csk_home: Path) -> list[Path]:
+    return consumers.load_consumers(csk_home)
 
 
 def _collect_marker_root(
@@ -349,12 +367,14 @@ def _collect_marker_directory(
     expected_name: str | None = None,
 ) -> tuple[bool, str | None]:
     try:
+        if not retention.directory_chain(directory.parent):
+            return False, None
         directory_info = directory.lstat()
     except FileNotFoundError:
         return False, None
-    except OSError as exc:
+    except (ValueError, OSError) as exc:
         return False, str(exc)
-    if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(
+    if retention.is_link(directory_info) or not stat.S_ISDIR(
         directory_info.st_mode
     ):
         return False, "marker parent is not a real directory"
@@ -362,16 +382,26 @@ def _collect_marker_directory(
     try:
         before = marker_path.lstat()
     except FileNotFoundError:
-        return False, "marker is missing"
+        # A registered store can also hold unmanaged directories. Journal
+        # generations, by contrast, are known manager-owned targets.
+        if expected_name is None:
+            return False, "marker is missing"
+        try:
+            if (not retention.directory_chain(directory)
+                    or _path_state(directory.lstat()) != _path_state(directory_info)):
+                return False, "marker parent changed while checking for a marker"
+        except (OSError, ValueError) as exc:
+            return False, str(exc)
+        return False, None
     except OSError as exc:
         return False, str(exc)
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
+    if retention.is_link(before) or not stat.S_ISREG(before.st_mode):
         return False, "marker is not a regular non-link file"
     try:
-        raw = protocol_json.read_bytes(marker_path)
+        raw = retention.read_reference(marker_path, before)
         after = marker_path.lstat()
         marker = install_marker.read_install_marker(raw)
-    except (OSError, install_marker.InstallMarkerError) as exc:
+    except (OSError, ValueError, install_marker.InstallMarkerError) as exc:
         return False, str(exc)
     if _path_state(before) != _path_state(after):
         return False, "marker changed while it was read"
@@ -383,8 +413,11 @@ def _collect_marker_directory(
         # sweep destroys live entries by construction. Schema-2 runtime and
         # snapshot state lives under the source-v1 namespace, which no
         # collector walks, so a v5 marker contributes build references only.
+        if isinstance(marker.package, (source_lock.ConfiguredGit, source_lock.NetworkGit)):
+            references.commits.add(marker.package.commit.hex)
         _mark_receipted_builds(marker.builds.values(), references)
         return True, None
+    references.commits.add(marker.commit)
     references.runtime.add((marker.name, marker.commit))
     references.snapshots.add((marker.source, marker.commit))
     if isinstance(marker, install_marker.InstallMarkerV2):
@@ -464,6 +497,7 @@ def _collect_journal_marker_group(
             f"{group.target_identifier!r} is uncertain"
         )
         return [f"{prefix}: {warning}" for warning in warnings]
+    references.commits.update(candidate_references.commits)
     references.runtime.update(candidate_references.runtime)
     references.snapshots.update(candidate_references.snapshots)
     references.builds.update(candidate_references.builds)
@@ -472,7 +506,11 @@ def _collect_journal_marker_group(
     return []
 
 
-def _collect_external_cache(csk_home: Path, references: _References) -> tuple[int, int]:
+def _collect_external_cache(
+    csk_home: Path, references: _References, warnings: list[str] | None = None,
+) -> tuple[int, int]:
+    if warnings is None:
+        warnings = []
     root = csk_home / "external-builds"
     if not root.exists():
         return 0, 0
@@ -483,17 +521,17 @@ def _collect_external_cache(csk_home: Path, references: _References) -> tuple[in
     # external snapshot references.
     DiskProtectedStore(root)._prepare(mutate=False)
     removed_builds = sum(
-        _sweep_external_namespace(root, kind, references.external_builds)
+        _sweep_external_namespace(root, kind, references.external_builds, warnings)
         for kind in EXTERNAL_ARTIFACT_NAMESPACES
     )
     removed_snapshots = sum(
-        _sweep_external_namespace(root, kind, references.external_snapshots)
+        _sweep_external_namespace(root, kind, references.external_snapshots, warnings)
         for kind in EXTERNAL_SNAPSHOT_NAMESPACES
     )
     return removed_builds, removed_snapshots
 
 
-def _sweep_external_namespace(root: Path, kind: str, live: set[str]) -> int:
+def _sweep_external_namespace(root: Path, kind: str, live: set[str], warnings: list[str]) -> int:
     """Sweep one external-cache namespace, returning the entries removed."""
 
     parent = root / kind
@@ -505,7 +543,11 @@ def _sweep_external_namespace(root: Path, kind: str, live: set[str]) -> int:
         key = "sha256:" + entry.name
         if key in live:
             continue
-        DiskProtectedStore(root)._protected_dir(entry, create=False)
+        try:
+            DiskProtectedStore(root)._protected_dir(entry, create=False)
+        except (ExternalBuildError, OSError, ValueError) as exc:
+            warnings.append(f"external build cache retained entry {entry}: {exc}")
+            continue
         _remove_unreferenced_entry(entry)
         count += 1
     return count
@@ -553,62 +595,15 @@ def _collect_snapshots(
     *,
     warnings: list[str] | None = None,
 ) -> int:
-    cache_root = csk_home / snapshot.CACHE_DIRNAME
-    entries, walk_warnings = snapshot.iter_snapshot_entries(csk_home)
+    # Low-level callers with an already established mark set use the same plan.
+    with locking.ManagerHomeLock(csk_home) as guard:
+        report, _ok = retention.collect(
+            csk_home, referenced, {commit for _, commit in referenced}, [],
+            guard=guard, policy=retention.Policy(), now_ns=time.time_ns(), dry_run=False,
+        )
     if warnings is not None:
-        warnings.extend(walk_warnings)
-    referenced_snapshot_paths = tuple(
-        snapshot.snapshot_dir(csk_home, src, cmt) for src, cmt in referenced
-    )
-    removed = 0
-    for entry in entries:
-        if (entry.source, entry.commit) in referenced:
-            continue
-        if any(
-            ref_path.is_relative_to(entry.snapshot_dir)
-            for ref_path in referenced_snapshot_paths
-        ):
-            if warnings is not None:
-                warnings.append(
-                    "snapshot entry retained because a referenced snapshot lies under it: "
-                    f"{entry.snapshot_dir}"
-                )
-            continue
-        if entry.unexpected_siblings:
-            if warnings is not None:
-                warnings.append(
-                    "snapshot entry retained because commit directory contains unexpected entries: "
-                    f"{entry.commit_dir}"
-                )
-            continue
-        try:
-            shutil.rmtree(entry.commit_dir)
-        except OSError as exc:
-            if warnings is not None:
-                warnings.append(
-                    f"cannot remove unreferenced snapshot {entry.commit_dir}: {exc}"
-                )
-            continue
-        removed += 1
-        parent = entry.commit_dir.parent
-        while parent != cache_root:
-            try:
-                parent_info = parent.lstat()
-                if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(
-                    parent_info.st_mode
-                ):
-                    break
-                if any(parent.iterdir()):
-                    break
-                parent.rmdir()
-            except OSError as exc:
-                if warnings is not None:
-                    warnings.append(
-                        f"cannot prune empty snapshot cache directory {parent}: {exc}"
-                    )
-                break
-            parent = parent.parent
-    return removed
+        warnings.extend(report.warnings)
+    return sum(row["removed"] is True for row in report.entries)
 
 
 def _collect_runtime_entries(

@@ -589,6 +589,8 @@ def _create_relative_raw(
     directory: bool | None,
     nofollow: bool,
     case_sensitive: bool,
+    extra_access: int = 0,
+    share_delete: bool = True,
 ) -> int:
     validate_component(name)
     api = _api()
@@ -619,7 +621,7 @@ def _create_relative_raw(
         if directory is False
         else 0
     )
-    access = data_access | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE
+    access = data_access | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE | extra_access
     options = _FILE_SYNCHRONOUS_IO_NONALERT
     if nofollow:
         options |= _FILE_OPEN_REPARSE_POINT
@@ -635,7 +637,7 @@ def _create_relative_raw(
             ctypes.byref(io_status),
             None,
             _FILE_ATTRIBUTE_NORMAL,
-            _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE,
+            _FILE_SHARE_READ | _FILE_SHARE_WRITE | (_FILE_SHARE_DELETE if share_delete else 0),
             _FILE_OPEN,
             options,
             None,

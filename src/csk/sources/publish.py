@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from ..dev_substitutions import DevManifest
     from ..git_admission import OperatorSSHCredentials
     from ..installer import OperatorHTTPSToken
+from ..snapshot import is_link
 from ..transactions import (
     ABSENT_DIGEST,
     JournalTarget,
@@ -95,17 +96,20 @@ from ..transactions import (
     digest_path,
     digest_target,
     shared_block_digest,
+    is_preparing_cleanup,
     _target_digest,
     _target_digest_recognizing_thaw,
 )
 from . import boundaries, consumers, modes, skillfile_v2, snapshot, source_audit, store
 from . import transport as source_transport
+from . import ownership
 from .errors import (
     CODE_LOCK_STALE,
     CODE_MEMBER_INVALID,
     CODE_MEMBER_MISSING,
     CODE_NAME_CONFLICT,
     CODE_OUTPUT_OVERLAP,
+    CODE_OWNERSHIP_UNPROVEN,
     CODE_SELECTION_INVALID,
     CODE_SNAPSHOT_CHANGED,
     CODE_SNAPSHOT_UNAVAILABLE,
@@ -162,7 +166,6 @@ __all__ = [
     "evaluate_schema2_installation",
     "freeze_publication_record",
     "install_schema2",
-    "live_context_managed",
     "make_publication_hook",
     "materialize_frozen",
     "plan_schema2_targets",
@@ -1742,27 +1745,6 @@ def validate_live_managed_tree(path: Path, *, subject: str) -> None:
             )
 
 
-def live_context_managed(live: Path, name: str) -> bool:
-    """Return whether a live context directory is csk-managed.
-
-    Managed means a parseable install marker whose recorded name equals
-    the directory name, at any marker version: csk wrote it, so the
-    transaction may replace it. Anything else is unmanaged and the
-    publisher refuses rather than overwriting it.
-    """
-
-    marker_path = live / ".csk-install.json"
-    try:
-        raw = protocol_json.read_bytes(marker_path)
-    except _FS_ERRORS:
-        return False
-    try:
-        marker = install_marker.read_install_marker(raw)
-    except install_marker.InstallMarkerError:
-        return False
-    return marker.name == name
-
-
 def freeze_publication_record(project_path: Path, home: Path) -> boundaries.BoundaryRecord:
     """Freeze the publication boundary record for one project and home."""
 
@@ -1837,6 +1819,7 @@ def plan_schema2_targets(
     specs_map: dict[str, skillspec.SkillSpec],
     new_runtime_refs: set[tuple[str, str]],
     old_runtime_refs: set[tuple[str, str]],
+    existing_context: dict[str, ownership.OwnedContext] | None = None,
     git_aliases: frozenset[str] = frozenset(),
     runtime_labels: Mapping[str, str] | None = None,
     frozen_files: Mapping[str, Mapping[str, snapshot.FrozenFile]] | None = None,
@@ -1862,6 +1845,8 @@ def plan_schema2_targets(
     """
 
     messages: list[str] = []
+    if existing_context is None:
+        existing_context = ownership.canonical_nodes(project_path)
     skills_root = project_path / ".agents" / "skills"
     project_bin = project_path / ".agents" / "bin"
     member_names = {member.name for member in members}
@@ -1936,14 +1921,11 @@ def plan_schema2_targets(
                     CODE_OUTPUT_OVERLAP,
                     f"Skill {member.name!r} destination is not a directory",
                 )
-            published_trees.validate_context(live, home=home)
+            proof = existing_context.get(member.name)
+            if proof is None:
+                raise SourceError(CODE_OWNERSHIP_UNPROVEN, f"Unproven canonical ownership: .agents/skills/{member.name}")
+            proof.validate_contents(live, home=home)
             validate_live_managed_tree(live, subject=f"Skill {member.name!r} destination")
-            if not live_context_managed(live, member.name):
-                raise SourceError(
-                    CODE_OUTPUT_OVERLAP,
-                    f"Skill {member.name!r} destination is not managed by csk "
-                    "and is never overwritten",
-                )
         specs.append(
             TargetSpec(
                 target_class=CLASS_CONTEXT,
@@ -2004,21 +1986,11 @@ def plan_schema2_targets(
                 )
             )
 
-    for stale in _managed_children(skills_root, subject=f"Context {skills_root}"):
-        if stale in member_names or stale.startswith("."):
+    for stale in existing_context:
+        if stale in member_names:
             continue
         live = skills_root / stale
-        if not live_context_managed(live, stale):
-            # Foreign to this installation: referenced by no lock this
-            # project owns, addressed by no publication target, so it
-            # is neither removed nor a conflict. Refusing here would
-            # block every install on an unrelated sibling (on a
-            # case-sensitive host a case variant is exactly such a
-            # sibling); where the filesystem conflates the spelling
-            # with a member destination, that destination's own check
-            # above already refused.
-            continue
-        published_trees.validate_context(live, home=home)
+        existing_context[stale].validate_contents(live, home=home)
         validate_live_managed_tree(live, subject=f"Stale skill {stale!r}")
         specs.append(
             TargetSpec(
@@ -2784,12 +2756,38 @@ def make_publication_hook() -> PreWriteHook:
             elif kind in {_RECHECK_GIT_EXCLUDE, "git-common-exclude-block"}:
                 root = _payload_str(payload, "root", subject=subject)
                 project = _payload_str(payload, "project", subject=subject)
-                if gitignore_gate.ignore_path(Path(project), "exclude") != Path(root) / "info/exclude":
+                # A vanished consumer cannot identify its Git common directory.
+                # During private staging cleanup only, rediscover it from the
+                # recorded real Git directory and verify both frozen identities.
+                discovery = Path(project)
+                detached_cleanup = False
+                if is_preparing_cleanup(target):
+                    try:
+                        discovery.lstat()
+                    except FileNotFoundError:
+                        discovery = Path(root)
+                        detached_cleanup = True
+                expected_path = Path(root) / "info/exclude"
+                try:
+                    discovered_path = gitignore_gate.ignore_path(discovery, "exclude")
+                except gitignore_gate.GitignoreError as exc:
+                    if detached_cleanup:
+                        raise SourceError(
+                            CODE_OUTPUT_OVERLAP,
+                            "Cannot prove the Git exclude staging boundary after the project disappeared; "
+                            "restore the original Git common directory before retrying recovery",
+                        ) from exc
+                    raise
+                if Path(target.live_path) != expected_path or discovered_path != expected_path:
                     raise SourceError(CODE_OUTPUT_OVERLAP, "Git common directory changed during publication")
                 common_stat = _stat_identity(root, subject=subject)
                 if [(common_stat.st_dev, common_stat.st_ino)] != _payload_identities(payload, "root_identity", subject=subject):
                     raise SourceError(CODE_OUTPUT_OVERLAP, "Git common directory identity changed during publication")
                 _hook_verify_ancestors(root, ["info"], _payload_identities(payload, "ancestors", subject=subject), subject=subject)
+                if detached_cleanup:
+                    # The engine authenticates each recorded staging sidecar
+                    # before removal. No step writes or adopts the live block.
+                    return
                 gitignore_gate._exclude_bytes(Path(root) / "info/exclude")
                 if kind == "git-common-exclude-block":
                     if gitignore_gate.project_key(Path(project)) != payload["block_key"]:
@@ -2989,7 +2987,7 @@ def digest_live_targets(
     return digests
 
 
-def preflight_live_parents(paths: tuple[Path, ...]) -> None:
+def preflight_live_parents(paths: tuple[Path, ...], *, roots: tuple[Path, ...]) -> None:
     """Refuse detectable parent failures without creating directories.
 
     This is an early readiness check, not authority for a later write. The
@@ -3006,13 +3004,15 @@ def preflight_live_parents(paths: tuple[Path, ...]) -> None:
                 continue
             except _FS_ERRORS as exc:
                 raise SourceError(CODE_OUTPUT_OVERLAP, f"Publication parent {parent} cannot be inspected: {exc}") from exc
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            if is_link(info) or not stat.S_ISDIR(info.st_mode):
                 raise SourceError(CODE_OUTPUT_OVERLAP, f"Publication parent {parent} must be a directory without links")
             access = os.X_OK | (os.W_OK if needs_write else 0)
             if not os.access(parent, access) or (needs_write and not info.st_mode & 0o222):
                 raise SourceError(CODE_OUTPUT_OVERLAP, f"Publication parent {parent} is not writable/searchable")
             needs_write = False
-            if parent.parent == parent:
+            # Protected components must remain link-free. Ancestors outside
+            # an admitted project or home can be filesystem aliases (e.g. /tmp).
+            if parent in roots or parent.parent == parent:
                 break
             parent = parent.parent
 
@@ -4829,6 +4829,7 @@ def _plan_and_publish_schema2(
         hook = partial(
             source_audit.source_audit_plan_hook,
             csk_home=record_home,
+            trust_home=home,
             policy=audit_policy,
         )
         script_owners = {
@@ -4851,6 +4852,7 @@ def _plan_and_publish_schema2(
             ),
             cache_backend=cache_backend,
             occupied=script_owners,
+            allow_download=not dry_run,
             audit=hook,
         )
         provider_identities = {
@@ -4872,7 +4874,9 @@ def _plan_and_publish_schema2(
             package.snapshot if isinstance(package, LocalSnapshot) else package.commit.hex
             for package in packages
         }
+        prior_context = ownership.canonical_nodes(project_path)
         planned, adapter_targets, plan_messages = plan_schema2_targets(
+            existing_context=prior_context,
             mode=mode,
             home=home,
             project_path=project_path,
@@ -4907,7 +4911,7 @@ def _plan_and_publish_schema2(
                 readiness_paths.append(mcp_ownership.consent_path(home, mcp_plan.consumer))
             if mcp_plan.edits:
                 readiness_paths.append(mcp_ownership.ledger_path(home, mcp_plan.consumer))
-            preflight_live_parents(tuple(readiness_paths))
+            preflight_live_parents(tuple(readiness_paths), roots=(project_path, home))
 
         external_outputs, external_messages = publish_schema2_external_builds(
             config,
@@ -4985,6 +4989,7 @@ def _plan_and_publish_schema2(
             engine = TransactionEngine(home, pre_write_hook=make_publication_hook(),
                                        pre_commit_hook=mcp_project.recheck_commit)
             engine.recover(home_lock)
+            ownership.recheck(project_path, prior_context)
             ignore_stack.enter_context(gitignore_gate.exclude_lock(project_path, ignore_mode))
             if ignore_mode == "exclude":
                 # The earlier plan was read-only preflight. Re-plan against the
@@ -5198,6 +5203,7 @@ def _plan_and_publish_schema2(
                     for t in extra_targets
                 )
             try:
+                ownership.recheck(project_path, prior_context)
                 committed, _skipped = _commit_schema2(
                     engine,
                     home_lock,
@@ -5647,6 +5653,7 @@ def plan_schema2_local_builds(
     cache_backend: build_cache.BuildCacheBackend,
     occupied: Mapping[str, str],
     audit: Callable[[tuple[build_planner.BuildProvider, ...]], None],
+    allow_download: bool = False,
     read_only: bool = False,
 ) -> tuple[build_planner.BuildPlan, ...]:
     """Plan local builds with the source-audit hook first.
@@ -5678,6 +5685,7 @@ def plan_schema2_local_builds(
             forbidden_roots=forbidden_roots,
             cache_backend=cache_backend,
             audit=audit,
+            allow_toolchain_download=allow_download,
             read_only_preflight=read_only,
         )
     except build_planner.BuildPlanningError as exc:

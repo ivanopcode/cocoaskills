@@ -1,0 +1,716 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import stat
+import tarfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from csk.builds import go_provision as provision
+from csk.builds import toolchain
+
+
+def archive(extra=None):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz", compresslevel=1) as tar:
+        for name, mode, contents in (("go/bin/go", 0o755, b"offline launcher\n"),
+                                     ("go/VERSION", 0o644, b"offline version\n")):
+            entry = tarfile.TarInfo(name)
+            entry.mode = mode
+            entry.size = len(contents)
+            tar.addfile(entry, io.BytesIO(contents))
+        if extra is not None:
+            tar.addfile(extra)
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def offline(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("automatic provisioning is limited to the pinned POSIX platforms")
+    # Every download is a bounded local byte stream; accidental networking fails this test file.
+    for key in ("CSK_GO", "GOROOT", "CSK_NO_AUTO_TOOLCHAIN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(provision.urllib.request, "build_opener",
+                        lambda *args: pytest.fail("network requested by an offline provision test"))
+    monkeypatch.setattr(provision, "HOST_ROOTS", ())
+    payload = archive()
+    pin = provision.Pin("linux-amd64", hashlib.sha256(payload).hexdigest())
+    downloads = []
+
+    def deliver(selected, output):
+        assert selected == pin
+        downloads.append(selected)
+        output.write(payload)
+
+    monkeypatch.setattr(provision, "_native_pin", lambda: pin)
+    monkeypatch.setattr(provision, "_download", deliver)
+    home = tmp_path / "manager"
+    return home, pin, payload, downloads
+
+
+
+def entry_at(home, pin):
+    return home / "tools" / "store" / "go" / provision.VERSION / pin.platform
+
+
+def no_publication(home, pin):
+    entry = entry_at(home, pin)
+    assert not entry.exists()
+    assert not list(entry.parent.glob(".csk-go-*"))
+
+
+# A failed transfer or digest never reaches extraction. A retry publishes the complete verified entry.
+@pytest.mark.parametrize("failure", ["short", "digest", "interrupted"])
+def test_transfer_verified_before_extraction(offline, monkeypatch, failure):
+    home, pin, payload, downloads = offline
+    with monkeypatch.context() as patch:
+        def altered(selected, output):
+            output.write(payload[:8] if failure != "digest" else payload + b"wrong")
+            if failure == "interrupted":
+                raise OSError("fixture download interrupted")
+        patch.setattr(provision, "_download", altered)
+        patch.setattr(provision, "_extract", lambda *_: pytest.fail("extraction began on unverified bytes"))
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=True)
+    assert exc.value.code == ("toolchain_provisioning_failed" if failure == "interrupted"
+                              else "toolchain_provisioning_digest_mismatch")
+    no_publication(home, pin)
+    launcher, managed = provision.select(home, allow_download=True)
+    assert managed and launcher.read_bytes() == b"offline launcher\n"
+    assert downloads == [pin]
+
+
+# Unadmitted tar names/types refuse, preserve outside state and discard private extraction, even after valid entries.
+@pytest.mark.parametrize("shape", ["absolute", "parent", "backslash", "symlink", "hardlink", "device",
+                                  "fifo", "duplicate", "type-change", "file-parent"])
+def test_archive_containment_and_file_types(offline, monkeypatch, tmp_path, shape):
+    home, pin, _, _ = offline
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"unchanged")
+    paths = {"absolute": str(outside), "parent": "go/../outside.txt", "backslash": "go/dir\\name",
+             "duplicate": "go/VERSION", "type-change": "go/bin/go", "file-parent": "go/VERSION/file"}
+    entry = tarfile.TarInfo(paths.get(shape, "go/unit-marker"))
+    entry.type = {"symlink": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE,
+                  "device": tarfile.CHRTYPE, "fifo": tarfile.FIFOTYPE,
+                  "type-change": tarfile.DIRTYPE}.get(shape, tarfile.REGTYPE)
+    if entry.islnk() or entry.issym():
+        entry.linkname = str(outside)
+    payload = archive(entry)
+    alternate = provision.Pin(pin.platform, hashlib.sha256(payload).hexdigest())
+    with monkeypatch.context() as patch:
+        patch.setattr(provision, "_native_pin", lambda: alternate)
+        patch.setattr(provision, "_download", lambda selected, output: output.write(payload))
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=True)
+    assert exc.value.code == "toolchain_provisioning_failed"
+    assert outside.read_bytes() == b"unchanged"
+    no_publication(home, alternate)
+    assert provision.select(home, allow_download=True)[0].read_bytes() == b"offline launcher\n"
+
+
+# The operator's absolute selector wins over the store; conflicting or relative selectors never fall back.
+def test_explicit_selection_precedes_store(offline, monkeypatch, tmp_path):
+    home, pin, _, downloads = offline
+    sealed, _ = provision.select(home, allow_download=True)
+    root = tmp_path / "explicit"
+    launcher = root / "bin" / "go"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_bytes(b"operator fixture")
+    launcher.chmod(0o700)
+    monkeypatch.setenv("GOROOT", str(root))
+    assert provision.select(home, allow_download=False) == (launcher, False)
+    monkeypatch.setenv("CSK_GO", str(launcher))
+    assert provision.select(home, allow_download=False) == (launcher, False)
+    for candidate, code in ((str(sealed), "toolchain_executable_mismatch"), ("go", "untrusted_go_executable")):
+        monkeypatch.setenv("CSK_GO", candidate)
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=True)
+        assert exc.value.code == code and downloads == [pin]
+    monkeypatch.delenv("GOROOT")
+    monkeypatch.setenv("CSK_GO", str(launcher))
+    assert provision.select(home, allow_download=False) == (launcher, False)
+
+
+# Read-only selection and opt-out make no home or network activity, and caller PATH never supplies the launcher.
+def test_read_only_and_opt_out_never_download(offline, monkeypatch, tmp_path):
+    home, pin, _, downloads = offline
+    caller = tmp_path / "package"
+    caller.mkdir()
+    candidate = caller / "go"
+    candidate.write_bytes(b"not invoked")
+    candidate.chmod(0o700)
+    monkeypatch.setenv("PATH", str(caller))
+    for opt_out, allow in (("0", False), ("1", True)):
+        monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", opt_out)
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=allow)
+        assert exc.value.code == "go_toolchain_missing"
+        assert downloads == [] and not home.exists()
+    monkeypatch.delenv("CSK_NO_AUTO_TOOLCHAIN")
+    launcher, managed = provision.select(home, allow_download=True)
+    assert managed and launcher == entry_at(home, pin) / "go" / "bin" / "go"
+    assert candidate.read_bytes() == b"not invoked"
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
+    assert provision.select(home, allow_download=False) == (launcher, True)
+    assert downloads == [pin]
+
+
+# A changed receipt, changed launcher, or linked entry refuses before reuse or download; restoring it restores selection.
+@pytest.mark.parametrize("changed", ["receipt", "launcher", "linked-parent"])
+def test_sealed_store_revalidation(offline, monkeypatch, tmp_path, changed):
+    home, pin, _, downloads = offline
+    launcher, _ = provision.select(home, allow_download=True)
+    entry = entry_at(home, pin)
+    if changed == "linked-parent":
+        path = home / "tools"
+        moved = tmp_path / "moved"
+        path.rename(moved)
+        path.symlink_to(moved, target_is_directory=True)
+    else:
+        path = entry / provision.RECEIPT if changed == "receipt" else launcher
+        original = path.read_bytes()
+        mode = stat.S_IMODE(path.stat().st_mode)
+        path.chmod(0o700)
+        path.write_bytes(b"{}" if changed == "receipt" else b"changed launcher")
+        path.chmod(mode)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    assert exc.value.code == "toolchain_provisioning_failed" and downloads == [pin]
+    if changed == "linked-parent":
+        assert path.is_symlink()
+        path.unlink()
+        moved.rename(path)
+    else:
+        assert path.read_bytes() == (b"{}" if changed == "receipt" else b"changed launcher")
+        path.chmod(0o700)
+        path.write_bytes(original)
+        path.chmod(mode)
+    assert provision.select(home, allow_download=False) == (launcher, True)
+
+
+# The old forbidden roots persist and only the managed executable receives the manager-home exception.
+def test_configure_preserves_protected_build_inputs(offline, monkeypatch, tmp_path):
+    home, pin, _, _ = offline
+    package = tmp_path / "project"
+    base = toolchain.ToolchainConfig(tmp_path / "private", toolchain.OperatorSearchPath(()), (package,))
+    cfg = provision.configure(base, home, allow_download=True)
+    expected = entry_at(home, pin) / "go" / "bin" / "go"
+    assert cfg.go_executable == expected and cfg.goroot == expected.parent.parent
+    assert package in cfg.forbidden_roots
+    operator = home / "operator" / "go"
+    operator.parent.mkdir()
+    operator.write_bytes(b"operator fixture")
+    operator.chmod(0o700)
+    monkeypatch.setenv("CSK_GO", str(operator))
+    external = provision.configure(base, home, allow_download=False)
+    assert external.go_executable == home / "operator" / "go" and external.goroot is None
+    assert home in external.forbidden_roots and package in external.forbidden_roots
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.configure(base, home, allow_download=False, expected=expected)
+    assert exc.value.code == "toolchain_executable_mismatch"
+
+
+# Concurrent first users share one download and see a complete canonical tree, which stays absent during transfer.
+def test_concurrent_first_use_publishes_once(offline, monkeypatch):
+    home, pin, payload, _ = offline
+    entered, proceed = threading.Event(), threading.Event()
+    second_entered = threading.Event()
+    calls = []
+    worker = threading.local()
+    existing = provision._existing
+
+    def observe_existing(selected_home, selected_pin):
+        seen = existing(selected_home, selected_pin)
+        if seen is None and getattr(worker, "second", False):
+            second_entered.set()
+        return seen
+
+    def slow_transfer(selected, output):
+        calls.append(selected)
+        entered.set()
+        assert proceed.wait(10)
+        output.write(payload)
+
+    def second():
+        worker.second = True
+        return provision.select(home, allow_download=True)
+
+    monkeypatch.setattr(provision, "_existing", observe_existing)
+    monkeypatch.setattr(provision, "_download", slow_transfer)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(provision.select, home, allow_download=True)
+        try:
+            assert entered.wait(10)
+            other = pool.submit(second)
+            assert second_entered.wait(10)
+            assert not entry_at(home, pin).exists()
+        finally:
+            proceed.set()
+        assert first.result(timeout=15) == other.result(timeout=15)
+    assert calls == [pin]
+    launcher, managed = provision.select(home, allow_download=False)
+    assert managed and launcher.read_bytes() == b"offline launcher\n"
+    assert (entry_at(home, pin) / provision.RECEIPT).is_file()
+
+
+# Each published platform digest is pinned independently; unsupported hosts require explicit selection.
+@pytest.mark.parametrize(("system", "machine", "expected"), [
+    ("darwin", "x86_64", "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43"),
+    ("darwin", "arm64", "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4"),
+    ("linux", "x86_64", "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"),
+    ("linux", "aarch64", "3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92"),
+    ("win32", "AMD64", None),
+    ("linux", "s390x", None),
+])
+def test_platform_pin_and_unsupported_host(tmp_path, monkeypatch, system, machine, expected):
+    monkeypatch.setattr(provision.sys, "platform", system)
+    monkeypatch.setattr(provision.platform, "machine", lambda: machine)
+    pin = provision._native_pin()
+    if expected is not None:
+        arch = "amd64" if machine == "x86_64" else "arm64"
+        assert pin == provision.Pin(f"{system}-{arch}", expected)
+        assert pin.url == f"https://go.dev/dl/go1.27.4.{system}-{arch}.tar.gz"
+        return
+    home = tmp_path / "manager"
+    assert pin is None
+    monkeypatch.delenv("CSK_GO", raising=False)
+    monkeypatch.delenv("GOROOT", raising=False)
+    monkeypatch.setattr(provision, "_download", lambda *_: pytest.fail("unsupported platform requested a download"))
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    assert exc.value.code == "go_toolchain_missing" and not home.exists()
+    operator = tmp_path / ("go.exe" if os.name == "nt" else "go")
+    operator.write_bytes(b"explicit fixture")
+    operator.chmod(0o700)
+    monkeypatch.setenv("CSK_GO", str(operator))
+    assert provision.select(home, allow_download=True) == (operator, False) and not home.exists()
+
+
+# The read-only planner suppresses provisioning; an installing planner passes the admitted GOROOT/bin/go onward.
+def test_read_only_planner_does_not_provision(offline, monkeypatch, tmp_path):
+    from csk.builds import cache, planner, source
+    from test_build_planner import _command, _FakeCache, _FakeToolchainSession
+
+    home, pin, _, downloads = offline
+    pkg = tmp_path / "package"
+    pkg.mkdir()
+    (pkg / "source").write_bytes(b"local fixture")
+    expected = entry_at(home, pin) / "go" / "bin" / "go"
+    events = []
+
+    def establish(config, host):
+        assert config.go_executable == expected and config.goroot == expected.parent.parent
+        result = _FakeToolchainSession(events)
+        result.executable = config.go_executable
+        return result
+
+    monkeypatch.setattr(toolchain, "_establish_toolchain", establish)
+    preflight = toolchain.preflight_toolchain
+    def assert_read_only(config):
+        assert not config.allow_toolchain_download
+        return preflight(config)
+    monkeypatch.setattr(toolchain, "preflight_toolchain", assert_read_only)
+    with source.freeze_snapshot(pkg) as frozen:
+        provider = planner.BuildProvider("fixture", frozen, (_command("tool"),))
+        options = dict(manager_home=home, operator_search_path=toolchain.OperatorSearchPath(()),
+                       cache_backend=_FakeCache(home, {"tool": cache.CacheEntryStatus.MISS}, events),
+                       allow_toolchain_download=True)
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            planner.plan_builds([provider], read_only_preflight=True, **options)
+        assert exc.value.code == "go_toolchain_missing"
+        assert not home.exists() and downloads == [] and events == []
+        plan, = planner.plan_builds([provider], **options)
+    assert plan.go_executable == expected and downloads == [pin]
+    assert events == ["toolchain-enter", "cache:tool", "toolchain-exit"]
+
+
+# Late publication errors leave the complete entry absent and dispose private staging; the next invocation succeeds.
+def test_publication_failure_retries_cleanly(offline, monkeypatch):
+    home, pin, _, downloads = offline
+    target = entry_at(home, pin)
+    rename = Path.rename
+
+    def interrupted(source, destination):
+        if destination == target:
+            assert (source / "go/bin/go").is_file() and (source / provision.RECEIPT).is_file()
+            raise OSError("fixture publication interrupted")
+        return rename(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupted)
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=True)
+        assert exc.value.code == "toolchain_provisioning_failed"
+    no_publication(home, pin)
+    assert provision.select(home, allow_download=True) == (target / "go/bin/go", True)
+    assert downloads == [pin, pin]
+
+
+# Sealed entries admit only the original private modes and regular receipt, preserving each rejected entry.
+@pytest.mark.parametrize("change", ["bin-mode", "launcher-mode", "receipt-mode", "receipt-link"])
+def test_seal_permissions_and_linked_receipt(offline, change, tmp_path):
+    home, pin, _, downloads = offline
+    launcher, _ = provision.select(home, allow_download=True)
+    entry = entry_at(home, pin)
+    receipt = entry / provision.RECEIPT
+    paths = {"bin-mode": launcher.parent, "launcher-mode": launcher, "receipt-mode": receipt}
+    if change == "receipt-link":
+        path = receipt
+        original = tmp_path / "receipt"
+        path.rename(original)
+        original_bytes = original.read_bytes()
+        path.symlink_to(original)
+    else:
+        path = paths[change]
+        original_mode = stat.S_IMODE(path.stat().st_mode)
+        path.chmod(0o777)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    assert exc.value.code == "toolchain_provisioning_failed" and downloads == [pin]
+    if change == "receipt-link":
+        assert path.is_symlink() and original.read_bytes() == original_bytes
+        path.unlink()
+        original.rename(path)
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o777
+        path.chmod(original_mode)
+    assert provision.select(home, allow_download=False) == (launcher, True)
+
+
+# Read-only entry and private workspace checks persist when the actual builder selects a sealed launcher.
+def test_managed_driver_preserves_probe_boundaries(offline, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from test_builds_toolchain import RecordingRunner, _make_goroot
+
+    home, initial, _, _ = offline
+    goroot = _make_goroot(tmp_path / "local-fixture")
+    (goroot / "VERSION").write_text(f"go{provision.VERSION}\n", encoding="ascii")
+    memory = io.BytesIO()
+    with tarfile.open(fileobj=memory, mode="w:gz") as fixture:
+        fixture.add(goroot, arcname="go")
+    data = memory.getvalue()
+    pin = provision.Pin(initial.platform, hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(provision, "_native_pin", lambda: pin)
+    requests = []
+    def supply(selected, target):
+        requests.append(selected)
+        target.write(data)
+    monkeypatch.setattr(provision, "_download", supply)
+    selected = entry_at(home, pin) / "go"
+    target = toolchain._native_host()
+    runner = RecordingRunner(selected, version=f"go version go{provision.VERSION} {target.goos}/{target.goarch}\n")
+    package, scratch = tmp_path / "package", tmp_path / "private"
+    package.mkdir()
+    scratch.mkdir()
+    config = toolchain.ToolchainConfig(private_base=scratch, operator_search_path=toolchain.OperatorSearchPath(()),
+                                       forbidden_roots=(package,), provisioning_home=home,
+                                       allow_toolchain_download=True, runner=runner)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        toolchain.preflight_toolchain(config)
+    assert exc.value.code == "go_toolchain_missing" and requests == [] and not home.exists()
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        toolchain.establish_toolchain(replace(config, private_base=home))
+    assert exc.value.code == "private_probe_failed" and runner.calls == []
+    assert not list(home.glob(".csk-go-probe-*")) and requests == [pin]
+    with toolchain.establish_toolchain(config) as session:
+        assert session.executable == selected / "bin" / "go"
+        assert session.toolchain.go_version.startswith(f"go version go{provision.VERSION} ")
+    assert requests == [pin] and runner.calls and not list(scratch.glob(".csk-go-probe-*"))
+
+
+# A configured home alias reuses its sealed entry and retains an operator-caused alias change on refusal.
+def test_manager_home_alias_preserves_publication_boundary(offline, monkeypatch, tmp_path):
+    home, pin, payload, requests = offline
+    home.mkdir(mode=0o700)
+    alias = tmp_path / "alias"
+    alias.symlink_to(home, target_is_directory=True)
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    sentinel = other / "owned"
+    sentinel.write_bytes(b"untouched")
+    with monkeypatch.context() as patch:
+        def switch_during_transfer(selected, output):
+            assert selected == pin
+            output.write(payload)
+            alias.unlink()
+            alias.symlink_to(other, target_is_directory=True)
+        patch.setattr(provision, "_download", switch_during_transfer)
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(alias, allow_download=True)
+    assert exc.value.code == "toolchain_provisioning_failed"
+    assert "home changed" in exc.value.detail
+    no_publication(home, pin)
+    no_publication(other, pin)
+    assert alias.samefile(other) and sentinel.read_bytes() == b"untouched"
+    alias.unlink()
+    alias.symlink_to(home, target_is_directory=True)
+    first, managed = provision.select(alias, allow_download=True)
+    assert managed and first.samefile(entry_at(home, pin) / "go/bin/go")
+    assert provision.select(home, allow_download=False) == (first, True)
+    assert provision.select(alias, allow_download=False) == (first, True)
+    assert requests == [pin]
+
+
+# Cyclic explicit selectors return a typed refusal; fixing the launcher permits selection without a store or download.
+def test_cyclic_explicit_selection_refuses_without_download(offline, monkeypatch, tmp_path):
+    home, _, _, requests = offline
+    root = tmp_path / "operator"
+    launcher = root / "bin" / "go"
+    launcher.parent.mkdir(parents=True)
+    launcher.symlink_to(launcher.name)
+    monkeypatch.setenv("CSK_GO", str(launcher))
+    monkeypatch.setenv("GOROOT", str(root))
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    # pathlib before 3.13 raises a loop from resolve(); newer versions may report an unavailable leaf.
+    assert exc.value.code in {"untrusted_go_executable", "go_toolchain_missing"}
+    assert "explicit" in exc.value.detail
+    assert launcher.is_symlink() and not home.exists() and not requests
+    launcher.unlink()
+    launcher.write_bytes(b"offline launcher")
+    launcher.chmod(0o700)
+    assert provision.select(home, allow_download=False) == (launcher, False)
+    assert not home.exists() and not requests
+
+
+# Ordinary tests and their command children inherit opt-out; an unexpected transfer fails before opening a URL.
+def test_suite_blocks_implicit_go_downloads(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    assert os.environ["CSK_NO_AUTO_TOOLCHAIN"] == "1"
+    check = subprocess.run(
+        [sys.executable, "-c", 'import os; print(os.environ.get("CSK_NO_AUTO_TOOLCHAIN"))'],
+        cwd=tmp_path, capture_output=True, text=True, check=True,
+    )
+    assert check.stdout.strip() == "1"
+
+    def unopened(*_args):
+        raise AssertionError("offline test reached the network transport")
+    monkeypatch.setattr(provision.urllib.request, "build_opener", unopened)
+    with pytest.raises(pytest.fail.Exception, match="offline fixture"):
+        provision._download(provision.Pin("linux-amd64", "0" * 64), io.BytesIO())
+
+
+# The global install/upgrade help exposes both operator selectors and the download opt-out without any machine config.
+@pytest.mark.parametrize("verb", ["install", "upgrade"])
+def test_global_help_documents_go_selection(tmp_path, monkeypatch, capsys, verb):
+    from csk import cli
+
+    path = tmp_path / "machine" / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(path))
+    with pytest.raises(SystemExit) as outcome:
+        cli.build_parser().parse_args(["global", verb, "--help"])
+    assert outcome.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "CSK_GO or GOROOT" in help_text
+    assert "CSK_NO_AUTO_TOOLCHAIN=1" in help_text
+    assert not path.parent.exists()
+
+
+def host_tree(root, version="1.26.11"):
+    launcher = root / "bin" / "go"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_bytes(b"offline host launcher")
+    launcher.chmod(0o700)
+    (root / "VERSION").write_text(f"go{version}\ntime 2026-12-01T00:00:00Z\n", encoding="ascii")
+    return launcher
+
+
+def test_trusted_host_uses_fixed_physical_root_after_store(offline, monkeypatch, tmp_path):
+    # A fixed, qualified root works offline through its physical GOROOT. An existing seal and an explicit root win.
+    home, pin, _, downloads = offline
+    physical = tmp_path / "toolchain"
+    host = host_tree(physical)
+    fixed = tmp_path / "fixed"
+    fixed.symlink_to(physical, target_is_directory=True)
+    other = tmp_path / "later"
+    host_tree(other, "1.27.4")
+    monkeypatch.setattr(provision, "HOST_ROOTS", (fixed, other))
+    monkeypatch.setenv("PATH", str(other / "bin"))
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
+    assert provision.select(home, allow_download=False) == (host, False)
+    base = toolchain.ToolchainConfig(tmp_path / "scratch", toolchain.OperatorSearchPath(()), ())
+    config = provision.configure(base, home, allow_download=False)
+    assert config.goroot == physical and config.go_executable == host
+    assert home in config.forbidden_roots and not home.exists() and downloads == []
+    with monkeypatch.context() as patch:
+        patch.setattr(provision, "HOST_ROOTS", ())
+        patch.delenv("CSK_NO_AUTO_TOOLCHAIN")
+        sealed, managed = provision.select(home, allow_download=True)
+        assert managed
+    assert provision.select(home, allow_download=False) == (sealed, True)
+    monkeypatch.setenv("CSK_GO", str(host))
+    assert provision.select(home, allow_download=False) == (host, False)
+    assert downloads == [pin]
+
+
+@pytest.mark.parametrize("case", ["old-patch", "old-family", "future-family", "prerelease", "linked-bin",
+                                  "linked-version", "extra-line"])
+def test_trusted_host_skips_ineligible_roots_without_executing_them(offline, monkeypatch, tmp_path, case):
+    # Unqualified, redirected and malformed roots are skipped, even when PATH points at them.
+    home, pin, _, downloads = offline
+    root = tmp_path / "system-go"
+    release = {"old-patch": "1.26.10", "old-family": "1.25.9", "future-family": "1.28.1",
+               "prerelease": "1.27rc1"}.get(case, "1.27.3")
+    candidate = host_tree(root, release)
+    if case in ("linked-bin", "linked-version"):
+        path = candidate if case == "linked-bin" else root / "VERSION"
+        target = tmp_path / "outside"
+        path.rename(target)
+        path.symlink_to(target)
+    elif case == "extra-line":
+        (root / "VERSION").write_bytes(b"go1.27.3\nextra\n")
+    monkeypatch.setattr(provision, "HOST_ROOTS", (root,))
+    monkeypatch.setenv("PATH", str(candidate.parent))
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=False)
+    assert exc.value.code == "go_toolchain_missing" and not home.exists() and downloads == []
+    verified, managed = provision.select(home, allow_download=True)
+    assert managed and verified.read_bytes() == b"offline launcher\n" and downloads == [pin]
+
+
+@pytest.mark.parametrize("override", [None, "0", "7"])
+def test_default_lock_wait_covers_download_and_preserves_operator_timeout(offline, monkeypatch, override):
+    # Competing provisioning gets a transfer-sized default and still respects explicit manager lock policy.
+    home, pin, _, downloads = offline
+    if override is None:
+        monkeypatch.delenv("CSK_LOCK_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("CSK_LOCK_TIMEOUT", override)
+    acquired = []
+    original = provision.locking.ManagerHomeLock
+
+    def record(path, **kwargs):
+        guard = original(path, **kwargs)
+        acquired.append(guard.timeout)
+        return guard
+
+    monkeypatch.setattr(provision.locking, "ManagerHomeLock", record)
+    launcher, managed = provision.select(home, allow_download=True)
+    assert managed and launcher.is_file() and downloads == [pin] and len(acquired) == 1
+    if override is None:
+        assert acquired[0] > provision.DOWNLOAD_TIMEOUT
+    else:
+        assert acquired[0] == float(override)
+
+
+
+@pytest.mark.parametrize("shape", ["oversized", "directory", "fifo", "oversized-integer"])
+def test_unusable_host_metadata_yields_to_next_trusted_root(offline, monkeypatch, tmp_path, shape):
+    # An unreadable release witness only disqualifies that optional root; the next verified root stays usable.
+    import sys
+
+    home, _, _, downloads = offline
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    host_tree(first)
+    good = host_tree(second)
+    metadata = first / "VERSION"
+    if shape == "oversized":
+        metadata.write_bytes(b"x" * (toolchain.MAX_VERSION_OUTPUT + 1))
+    elif shape in ("directory", "fifo"):
+        metadata.unlink()
+        if shape == "directory":
+            metadata.mkdir()
+        else:
+            os.mkfifo(metadata)
+    else:
+        metadata.write_bytes(b"go1.26." + b"9" * 1000 + b"\n")
+    monkeypatch.setattr(provision, "HOST_ROOTS", (first, second))
+    original = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        assert provision.select(home, allow_download=False) == (good, False)
+    finally:
+        sys.set_int_max_str_digits(original)
+    assert downloads == [] and not home.exists()
+
+
+# With no home, preflight still protects packages and admits a physical host root without writing.
+def test_fixed_root_pointing_into_package_fails_before_probe(offline, monkeypatch, tmp_path):
+    from test_builds_toolchain import RecordingRunner, _make_goroot
+
+    home, _, _, downloads = offline
+    package = tmp_path / "package"
+    package.mkdir()
+    inside = _make_goroot(package / "go")
+    outside = _make_goroot(tmp_path / "installed")
+    for candidate in (inside, outside):
+        (candidate / "VERSION").write_text(f"go{provision.VERSION}\n")
+    fixed = tmp_path / "fixed"
+    fixed.symlink_to(inside, target_is_directory=True)
+    monkeypatch.setattr(provision, "HOST_ROOTS", (fixed,))
+    monkeypatch.setenv("PATH", str(inside / "bin"))
+    host = toolchain._native_host()
+    runner = RecordingRunner(outside, version=f"go version go{provision.VERSION} {host.goos}/{host.goarch}\n")
+    config = toolchain.ToolchainConfig(tmp_path / "private", toolchain.OperatorSearchPath(()), (package,),
+                                       runner=runner, provisioning_home=home, allow_toolchain_download=False)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        toolchain.preflight_toolchain(config)
+    assert exc.value.code == "untrusted_go_executable"
+    assert not runner.calls and not home.exists() and not downloads
+    fixed.unlink()
+    fixed.symlink_to(outside, target_is_directory=True)
+    toolchain.preflight_toolchain(config)
+    assert runner.calls and not home.exists() and not downloads
+
+@pytest.mark.parametrize("shape", ["home", "ancestor", "dangling", "missing-project", "present-home"])
+def test_preflight_retains_first_run_home_boundary(offline, monkeypatch, tmp_path, shape):
+    # A newly linked home or ancestor is checked again before execution; unrelated required roots remain strict.
+    from test_builds_toolchain import RecordingRunner, _make_goroot
+
+    _, _, _, downloads = offline
+    base = tmp_path / "home-base"
+    base.mkdir()
+    home = base / "machine"
+    outside = tmp_path / "host"
+    root = _make_goroot(outside / "machine" if shape == "ancestor" else outside)
+    (root / "VERSION").write_text(f"go{provision.VERSION}\n")
+    package = tmp_path / "package"
+    if shape != "missing-project":
+        package.mkdir()
+    if shape == "dangling":
+        base.rmdir()
+        base.symlink_to(tmp_path / "absent-target", target_is_directory=True)
+    elif shape == "present-home":
+        home.mkdir()
+    monkeypatch.setattr(provision, "HOST_ROOTS", (root,))
+    host = toolchain._native_host()
+    runner = RecordingRunner(root, version=f"go version go{provision.VERSION} {host.goos}/{host.goarch}\n")
+    config = toolchain.ToolchainConfig(tmp_path / "private", toolchain.OperatorSearchPath(()), (package,),
+                                       runner=runner, provisioning_home=home)
+    canonical = toolchain._canonical_forbidden_roots
+
+    def rebind(roots, **kwargs):
+        boundaries = canonical(roots, **kwargs)
+        if shape == "home":
+            home.symlink_to(root, target_is_directory=True)
+        elif shape == "ancestor":
+            base.rmdir()
+            base.symlink_to(outside, target_is_directory=True)
+        return boundaries
+
+    monkeypatch.setattr(toolchain, "_canonical_forbidden_roots", rebind)
+    if shape == "present-home":
+        toolchain.preflight_toolchain(config)
+        assert runner.calls and not list(home.iterdir())
+    else:
+        with pytest.raises(toolchain.ToolchainError) as error:
+            toolchain.preflight_toolchain(config)
+        assert error.value.code == "untrusted_go_executable" and not runner.calls
+        if shape == "home":
+            assert home.is_symlink() and home.resolve() == root
+        if shape == "ancestor":
+            assert base.is_symlink() and home.resolve() == root
+        if shape == "dangling":
+            assert base.is_symlink() and not (tmp_path / "absent-target").exists()
+        if shape == "missing-project":
+            assert not home.exists() and not package.exists()
+    assert not downloads and not (tmp_path / "private").exists()

@@ -11,18 +11,7 @@ the credential selection the operator provides.
 
 ## First setup
 
-1. Create the global configuration before `config build-ssh add` or `list`:
-
-   ```sh
-   csk bootstrap --if-missing --non-interactive --skills-root ~/skills --default-agents codex_cli
-   ```
-
-   Choose your skill-repository directory for `--skills-root`. On Windows,
-   use `"$HOME\skills"` for that path in PowerShell. `--if-missing` preserves
-   an existing config; on a new computer this creates
-   `~/.cocoaskills/config.json`. Without it, `add` and `list` exit with
-   `Global config not found`. Doctor can inspect SSH state without config;
-   `add` and `list` require bootstrap.
+1. To use a custom skills directory, optionally run `csk bootstrap --if-missing --skills-root ~/skills`. The default is `~/.cocoaskills/skills`. The first `config build-ssh add` creates the machine config. Listing scopes and running doctor leave an absent file untouched.
 2. Obtain the provider's SSH clone URL. Register your public key with an
    account or deploy key that can read the repository. Keep the private key
    on your computer.

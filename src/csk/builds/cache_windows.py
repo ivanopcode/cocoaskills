@@ -1686,15 +1686,17 @@ def _read_aces(dacl_pointer: int) -> tuple[_Ace, ...]:
     return tuple(aces)
 
 
-def _validate_manager_home_security(handle: _Handle) -> None:
+def _validate_manager_home_security(
+    handle: _Handle, *, required_access: int = _MANAGER_HOME_REQUIRED_ACCESS, label: str = "manager home"
+) -> None:
     snapshot = _security_snapshot(handle)
     current_sid = _current_user_sid()
     if snapshot.owner_sid != current_sid:
         raise _UntrustedState(
-            "manager home owner does not match the current manager principal"
+            f"{label} owner does not match the current manager principal"
         )
     if not snapshot.dacl_present:
-        raise _UntrustedState("manager home has an absent or null DACL")
+        raise _UntrustedState(f"{label} has an absent or null DACL")
     trusted = {current_sid, _SYSTEM_SID, _ADMINISTRATORS_SID}
     manager_grants = 0
     for ace in snapshot.aces:
@@ -1715,14 +1717,14 @@ def _validate_manager_home_security(handle: _Handle) -> None:
                 and (not inherit_only or inheritable)
             ):
                 raise _UntrustedState(
-                    "manager home grants mutation rights to an untrusted principal"
+                    f"{label} grants mutation rights to an untrusted principal"
                 )
     if (
-        manager_grants & _MANAGER_HOME_REQUIRED_ACCESS
-        != _MANAGER_HOME_REQUIRED_ACCESS
+        manager_grants & required_access
+        != required_access
     ):
         raise _UntrustedState(
-            "manager home does not grant the manager principal required control"
+            f"{label} does not grant the manager principal required control"
         )
 
 

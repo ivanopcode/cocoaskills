@@ -39,9 +39,12 @@ def release_source(tmp_path_factory):
     return extract_release_source(RELEASE, tmp_path_factory.mktemp("released-cli"), cwd=CURRENT.parent)
 
 
-def invoke(case, source, **fault):
+def invoke(case, source, *, dry_run=False, **fault):
+    argv = ["install", "app", "--fix-gitignore"]
+    if dry_run:
+        argv.append("--dry-run")
     result = subprocess.run(
-        [sys.executable, "-c", CHILD, json.dumps(dict(argv=["install", "app", "--fix-gitignore"], **fault))],
+        [sys.executable, "-c", CHILD, json.dumps(dict(argv=argv, **fault))],
         cwd=case.project, env=dict(case.env, PYTHONPATH=str(source)), capture_output=True, text=True, timeout=120,
     )
     assert str(source / "csk/cli.py") in result.stdout, result.stdout + result.stderr
@@ -108,6 +111,15 @@ def test_non_mcp_journals_recover(tmp_path, release_source, writer, schema):
                  ignore_mode=None if writer == "release" else "gitignore")
     killed = invoke(case, release_source if writer == "release" else CURRENT, kill=True, point="prepared")
     assert killed.returncode == -signal.SIGKILL
+    # U8-p18: dry-run reports the authentic journal before ownership inspection and preserves every sidecar.
+    from test_mcp_install_acceptance import _snapshot
+    from csk.locking import ManagerHomeLock
+    state = _snapshot(case.project, case.home)
+    with ManagerHomeLock(case.home) as active_writer:
+        preview = invoke(case, CURRENT, dry_run=True)
+        active_writer.assert_held()
+    assert preview.returncode == 1 and "transaction_recovery_required" in preview.stdout + preview.stderr
+    assert _snapshot(case.project, case.home) == state
     resumed = invoke(case, CURRENT)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert not journals(case)
@@ -150,3 +162,24 @@ def test_unclassifiable_native_journal_has_supported_rollback(tmp_path):
     assert recovered.returncode == 0, recovered.stdout + recovered.stderr
     assert live.read_bytes() == original and not journals(case)
     assert invoke(case, CURRENT).returncode == 0
+
+
+# Recovery consumes only its own journal staging. A colocated sidecar lookalike still blocks fresh planning.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-death control")
+def test_recovery_preserves_unjournaled_lookalike(tmp_path):
+    case = _case(tmp_path / "case", schema=2, ignore_mode="gitignore")
+    assert invoke(case, CURRENT, kill=True, point="prepared").returncode == -signal.SIGKILL
+    assert journals(case)
+    root = case.project / ".agents/skills"
+    foreign = root / (".csk-txn-" + "a" * 32 + "-000.desired")
+    foreign.mkdir()
+    note = foreign / "owner"
+    note.write_bytes(b"independent")
+    resumed = invoke(case, CURRENT)
+    text = resumed.stdout + resumed.stderr
+    assert resumed.returncode == 1 and "source_ownership_unproven" in text and foreign.name in text
+    assert note.read_bytes() == b"independent" and not journals(case)
+    note.unlink()
+    foreign.rmdir()
+    assert invoke(case, CURRENT).returncode == 0
+    _assert_seed_installed(case)
