@@ -118,8 +118,9 @@ def iter_snapshot_entries(
     retained with warnings instead of raising. ``include_reserved`` is for
     read-only lookups only (e.g. legacy runtime validation of a skill literally
     named ``registry``); garbage collection leaves it ``False`` so
-    ``cache/registry`` is never pruned. Only read-only lookup may follow an
-    operator's cache-root link; links below that root remain opaque.
+    ``cache/registry`` is never pruned. Read-only lookup and snapshot publication
+    accept an operator's cache-root link. Prune and GC require a real root.
+    Links below the root remain opaque to this walk.
     """
     cache_root = csk_home / CACHE_DIRNAME
     try:

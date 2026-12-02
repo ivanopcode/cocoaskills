@@ -365,7 +365,8 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     )
     cache = sub.add_parser("cache", help="Manage cached snapshots.")
     prune = cache.add_subparsers(dest="cache_action", required=True).add_parser(
-        "prune", help="Remove unreachable snapshots outside retention windows."
+        "prune", help="Remove unreachable snapshots outside retention windows.",
+        epilog="An uncertain reference set or an incomplete removal exits 1. csk gc also reports an incomplete snapshot sweep.",
     )
     prune.add_argument("--keep-last", metavar="N",
                        help="retain the newest N snapshots of each source")
@@ -1225,7 +1226,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         )
         for warning in stats.warnings:
             print(f"gc: warning: {terminal_text(warning)}", file=sys.stderr)
-        return EXIT_OK
+        return EXIT_OK if stats.snapshot_sweep_complete else EXIT_PARTIAL_FAIL
 
     if args.command in {"install", "update", "upgrade"}:
         dry_run_operation = (

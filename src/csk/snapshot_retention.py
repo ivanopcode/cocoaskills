@@ -288,6 +288,7 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
     report.warnings.extend(warnings)
     paths = [snapshot.snapshot_dir(home, src, commit) for src, commit in refs]
     inventory: list[Entry] = []
+    protected_paths: set[Path] = set()
     locations: dict[Entry, tuple[snapshot.SnapshotEntry, tuple[int, int, int, int, int]]] = {}
     for item in entries:
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", item.commit):
@@ -296,10 +297,10 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
         try:
             if item.unexpected_siblings:
                 report.warnings.append(f"snapshot retained because commit directory contains unexpected entries: {item.commit_dir}")
-                continue
+                protected_paths.add(item.snapshot_dir)
             if any(p != item.snapshot_dir and p.is_relative_to(item.snapshot_dir) for p in paths):
                 report.warnings.append(f"snapshot retained because a referenced snapshot lies under it: {item.snapshot_dir}")
-                continue
+                protected_paths.add(item.snapshot_dir)
             if not directory_chain(item.snapshot_dir):
                 raise ValueError(f"snapshot disappeared: {item.snapshot_dir}")
             info = item.snapshot_dir.lstat()
@@ -331,8 +332,12 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
             report.totals[prefix + "entries"] += 1
             report.totals[prefix + "allocated_bytes"] += entry.allocated
             report.totals[prefix + "logical_bytes"] += entry.logical
-        if remove and not dry_run:
-            item, expected = locations[entry]
+        item, expected = locations[entry]
+        # Policy ranks the whole inventory. A separate store-boundary refusal
+        # can still prevent execution of a removal counted by the plan.
+        if remove and not dry_run and item.snapshot_dir in protected_paths:
+            ok = False
+        elif remove and not dry_run:
             try:
                 guard.assert_held()
                 tomb = _detach(root, item, expected)

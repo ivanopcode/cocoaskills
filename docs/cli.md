@@ -953,6 +953,14 @@ succeeds. Destructive removal uses held directory descriptors on POSIX and nativ
 directory handles on Windows. Without a supported mutation API, entries remain
 intact and the command reports failure. JSON includes each entry’s reason and both allocated and logical sizes.
 Hard links count once per entry. Filesystem clones may share their storage.
+A real skill directory whose install marker is proven absent supplies no snapshot
+reference. An unreadable marker or directory still prevents collection. If an
+otherwise valid snapshot has unexpected siblings or encloses another referenced
+snapshot, it counts towards the per-source window and byte totals. Its policy action can be `remove`, but a real run refuses
+the unsafe removal, leaves `removed` false, warns and exits 1. A warning for a
+foreign cache entry outside the managed layout does not itself fail the run.
+Temporary snapshot publication directories have no recorded owner or lease. A
+collector preserves them because another install may still be extracting there.
 
 ### csk gc
 
@@ -974,7 +982,10 @@ usage: csk gc [-h]
 csk gc
 ```
 
-Команда удаляет неиспользуемые файлы под блокировкой менеджера.
+Команда удаляет неиспользуемые файлы под блокировкой менеджера. Если проверка
+ссылок или границ хранилища не позволяет завершить очистку snapshot, `gc`
+возвращает код 1. Предупреждение о посторонней записи за пределами управляемого
+кэша само по себе не меняет код возврата.
 
 ## Группа: Сервисные
 

@@ -489,7 +489,7 @@ csk hybrid status                   # Показывает статус гибр
 ```bash
 csk audit [target]                  # Запускает статический аудит безопасности скиллов
 csk cache prune --keep-last 3 --older-than 14d --dry-run --json
-csk gc                              # Очищает неиспользуемые runtime-записи и кэш сборок
+csk gc                              # Очищает кэш и runtime; код 1 при незавершённой очистке snapshot
 ```
 
 Installed runtime trees are read-only on POSIX; Windows permissions are unchanged.

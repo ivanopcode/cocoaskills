@@ -467,3 +467,144 @@ def test_prune_argument_redaction_and_positive_dry_run(cfg, monkeypatch, capsys,
     row, = json.loads(capsys.readouterr().out)["entries"]
     assert row["commit"] == SHA and row["removed"] is False and path.is_dir()
     assert not cfg.path.exists()
+
+
+# Bare days and keep-last both affect the public plan; a real run removes only the eligible entry.
+def test_cli_retention_windows(cfg, monkeypatch, capsys):
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    home = cfg.path.parent
+    day = 86400
+    now = 20 * day
+    monkeypatch.setattr(gc.time, "time_ns", lambda: now * retention.SECOND)
+    first = _snap(home, SHA)
+    second = _snap(home, OTHER)
+    third = _snap(home, "c" * 40, source="other")
+    os.utime(first, (now - 4 * day, now - 4 * day))
+    os.utime(second, (now - 5 * day, now - 5 * day))
+    os.utime(third, (now - 2 * day, now - 2 * day))
+
+    def run(keep, *extra):
+        assert cli.main(["cache", "prune", "--json", "--keep-last", keep,
+                         "--older-than", "2", *extra]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["policy"]["older_than_seconds"] == 2 * day
+        assert report["policy"]["keep_last"] == int(keep)
+        return {row["commit"]: (row["reason"], row["removed"]) for row in report["entries"]}
+
+    assert run("0", "--dry-run") == {
+        SHA: ("unreachable", False), OTHER: ("unreachable", False), "c" * 40: ("newer_than", False),
+    }
+    assert all(t.is_dir() for t in (first, second, third))
+    assert run("1") == {SHA: ("keep_last", False), OTHER: ("unreachable", True),
+                        "c" * 40: ("keep_last", False)}
+    assert first.is_dir() and not second.exists() and third.is_dir()
+
+
+# A proven unmarked directory survives both sweeps; a corrupt marker or uncertain absence prevents both.
+@pytest.mark.parametrize("fault", ["corrupt", "unreadable", "parent-replaced", "parent-mutated"])
+def test_cli_snapshot_reference_status(cfg, monkeypatch, capsys, fault):
+    home = cfg.path.parent
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    directory = home / "global" / "skills" / "manual"
+    directory.mkdir(parents=True)
+    payload = directory / "instructions.txt"
+    payload.write_bytes(b"operator")
+    marker = directory / ".csk-install.json"
+    tree = _snap(home)
+    if fault == "corrupt":
+        marker.write_bytes(b"{")
+    lstat = Path.lstat
+    def observe(path):
+        if path == marker and fault == "unreadable":
+            raise PermissionError("unreadable marker in test")
+        if path == marker and fault == "parent-mutated":
+            (directory / "concurrent-edit").write_bytes(b"independent")
+            os.utime(directory, (1, 1))
+            raise FileNotFoundError("marker absent during concurrent edit")
+        if path == marker and fault == "parent-replaced":
+            directory.rename(directory.with_name("detached"))
+            directory.mkdir()
+            raise FileNotFoundError("marker absent in replacement")
+        return lstat(path)
+
+    for command in (["cache", "prune", "--json", "--dry-run"], ["cache", "prune", "--json"], ["gc"]):
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "lstat", observe)
+            assert cli.main(command) == 1
+        output = capsys.readouterr()
+        if command[0] == "cache":
+            report = json.loads(output.out)
+            row, = report["entries"]
+            assert (row["action"], row["reason"], row["removed"]) == ("retain", "reference_uncertain", False)
+            assert report["warnings"]
+        else:
+            assert "mark phase was incomplete" in output.err
+        if fault == "parent-mutated":
+            (directory / "concurrent-edit").unlink()
+        if fault == "parent-replaced":
+            directory.rmdir()
+            directory.with_name("detached").rename(directory)
+        assert tree.is_dir() and payload.read_bytes() == b"operator"
+
+    if fault == "corrupt":
+        marker.unlink()
+    assert cli.main(["cache", "prune", "--json", "--dry-run"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert (row["reason"], row["removed"]) == ("unreachable", False) and tree.is_dir()
+    assert cli.main(["gc"]) == 0 and not tree.exists()
+    assert payload.read_bytes() == b"operator" and not marker.exists()
+
+
+# An admitted snapshot counts towards keep-last even when an adjacent foreign file bars its removal.
+def test_refused_snapshot_still_ranks_and_reports(cfg, monkeypatch, capsys):
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    latest = _snap(cfg.path.parent)
+    earlier = _snap(cfg.path.parent, OTHER)
+    os.utime(latest, (2, 2))
+    sibling = latest.parent / "operator.txt"
+    sibling.write_bytes(b"keep")
+
+    assert cli.main(["cache", "prune", "--json", "--keep-last", "1"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [(r["reason"], r["removed"]) for r in report["entries"]] == [("keep_last", False), ("unreachable", True)]
+    assert report["totals"]["entries"] == 2 and report["totals"]["logical_bytes"] == 6
+    assert not earlier.exists() and latest.is_dir()
+
+    for cmd in (["cache", "prune", "--json"], ["gc"]):
+        assert cli.main(cmd) == 1
+        output = capsys.readouterr()
+        if cmd[0] == "cache":
+            result = json.loads(output.out)
+            row, = result["entries"]
+            assert (row["action"], row["reason"], row["removed"]) == ("remove", "unreachable", False)
+            assert "unexpected entries" in result["warnings"][0]
+        else:
+            assert "unexpected entries" in output.err
+        assert latest.is_dir() and sibling.read_bytes() == b"keep"
+    sibling.unlink()
+    assert cli.main(["gc"]) == 0 and not latest.exists()
+
+
+# A reference nested inside an inventoried tree bars its deletion without hiding the outer entry.
+def test_report_outer_snapshot_containing_reference(cfg):
+    home = cfg.path.parent
+    latest = _snap(home)
+    earlier = _snap(home, "c" * 40)
+    nested_source = f"tools/{SHA}/snapshot/vendor"
+    nested = _snap(home, OTHER, source=nested_source)
+    os.utime(latest, (2, 2))
+    with locking.ManagerHomeLock(home) as guard:
+        def plan(refs, policy):
+            return retention.collect(home, refs, {commit for _, commit in refs}, [], guard=guard,
+                                     policy=policy, now_ns=10**18, dry_run=False)
+
+        kept, ok = plan({(nested_source, OTHER)}, retention.Policy(keep_last=1))
+        assert ok and [r["reason"] for r in kept.entries] == ["keep_last", "unreachable"]
+        assert not earlier.exists() and nested.is_dir()
+        refused, ok = plan({(nested_source, OTHER)}, retention.Policy())
+        row, = refused.entries
+        assert not ok and (row["reason"], row["removed"]) == ("unreachable", False)
+        assert any("referenced snapshot lies under" in w for w in refused.warnings)
+        assert nested.is_dir() and latest.is_dir()
+        clean, ok = plan(set(), retention.Policy())
+        assert ok and clean.entries[0]["removed"] and not latest.exists()

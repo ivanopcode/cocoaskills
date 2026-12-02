@@ -64,6 +64,7 @@ class GcStats:
     external_snapshots_removed: int = 0
     consumers_pruned: int = 0
     warnings: list[str] = field(default_factory=list)
+    snapshot_sweep_complete: bool = False
 
 
 @dataclass
@@ -164,7 +165,7 @@ def _collect_locked(
         except transactions.TransactionError as exc:
             stats.warnings.append(f"snapshot sweep deferred: {exc}")
         else:
-            report, _ok = retention.collect(
+            report, stats.snapshot_sweep_complete = retention.collect(
                 csk_home, references.snapshots, references.commits, [],
                 guard=guard, policy=retention.Policy(), now_ns=int(timestamp * retention.SECOND),
                 dry_run=False,
@@ -381,7 +382,17 @@ def _collect_marker_directory(
     try:
         before = marker_path.lstat()
     except FileNotFoundError:
-        return False, "marker is missing"
+        # A registered store can also hold unmanaged directories. Journal
+        # generations, by contrast, are known manager-owned targets.
+        if expected_name is None:
+            return False, "marker is missing"
+        try:
+            if (not retention.directory_chain(directory)
+                    or _path_state(directory.lstat()) != _path_state(directory_info)):
+                return False, "marker parent changed while checking for a marker"
+        except (OSError, ValueError) as exc:
+            return False, str(exc)
+        return False, None
     except OSError as exc:
         return False, str(exc)
     if retention.is_link(before) or not stat.S_ISREG(before.st_mode):
