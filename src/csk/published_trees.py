@@ -376,11 +376,12 @@ def _read_context_marker(path: Path) -> install_marker.InstallMarker | None:
     try:
         if not stat.S_ISDIR(path.lstat().st_mode):
             return None
-        if not stat.S_ISREG(marker_path.lstat().st_mode):
-            return None
-        return install_marker.read_install_marker(protocol_json.read_bytes(marker_path))
-    except (OSError, install_marker.InstallMarkerError):
+        marker_info = marker_path.lstat()
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(marker_info.st_mode) or _reparse_point(marker_info):
+        raise ValueError(f"{marker_path} is not a regular non-link marker")
+    return install_marker.read_install_marker(protocol_json.read_bytes(marker_path))
 
 
 def context_inventory_from_files(files: Iterable[str]) -> dict[str, str]:
@@ -394,7 +395,10 @@ def context_inventory_from_files(files: Iterable[str]) -> dict[str, str]:
 
 def context_inventory(path: Path) -> dict[str, str] | None:
     """Read a published context's marker inventory; None without a readable marker."""
-    marker = _read_context_marker(path)
+    try:
+        marker = _read_context_marker(path)
+    except (OSError, ValueError, install_marker.InstallMarkerError):
+        return None
     return None if marker is None else context_inventory_from_files(marker.files)
 
 
@@ -425,7 +429,13 @@ def discard_private_context_caches(context: Path) -> tuple[Path, ...]:
 
 def validate_context(path: Path, *, home: Path) -> None:
     """Use a published context's marker as its file inventory, when available."""
-    marker = _read_context_marker(path)
+    try:
+        marker = _read_context_marker(path)
+    except (OSError, ValueError, install_marker.InstallMarkerError) as exc:
+        raise RuntimeInventoryUnavailable(
+            f"runtime_inventory_unavailable: cannot verify the install marker in {path}; "
+            "restore the marker before retrying. The context has been preserved"
+        ) from exc
     if marker is None:
         return
     inventory = context_inventory_from_files(marker.files)

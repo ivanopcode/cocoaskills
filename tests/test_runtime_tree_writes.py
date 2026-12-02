@@ -511,3 +511,21 @@ def test_read_only_runtime_upgrade_and_uninstall_under_darwin_eacces_simulator(
     assert not new_runtime.exists()
     assert not (project / '.agents/bin/write-tool').exists()
     assert not list((home / 'state/transactions/v1').glob('*.json*'))
+
+
+# A present corrupt marker protects context bytes until the valid marker is restored.
+def test_corrupt_context_marker_preserves_tree(installed_runtime, capsys):
+    project, _home, _, commit, _ = installed_runtime
+    if commit is None:
+        pytest.skip("legacy install path")
+    context = project / ".agents/skills/writer"
+    marker = context / ".csk-install.json"
+    original = marker.read_bytes()
+    marker.write_bytes(b"broken marker")
+    before = tree_state(context)
+    assert cli.main(["install", "app"]) == 1
+    output = capsys.readouterr()
+    assert "runtime_inventory_unavailable" in output.out + output.err
+    assert tree_state(context) == before
+    marker.write_bytes(original)
+    assert cli.main(["install", "app"]) == 0
