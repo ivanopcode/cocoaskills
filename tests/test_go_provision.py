@@ -631,3 +631,86 @@ def test_unusable_host_metadata_yields_to_next_trusted_root(offline, monkeypatch
     finally:
         sys.set_int_max_str_digits(original)
     assert downloads == [] and not home.exists()
+
+
+# With no home, preflight still protects packages and admits a physical host root without writing.
+def test_fixed_root_pointing_into_package_fails_before_probe(offline, monkeypatch, tmp_path):
+    from test_builds_toolchain import RecordingRunner, _make_goroot
+
+    home, _, _, downloads = offline
+    package = tmp_path / "package"
+    package.mkdir()
+    inside = _make_goroot(package / "go")
+    outside = _make_goroot(tmp_path / "installed")
+    for candidate in (inside, outside):
+        (candidate / "VERSION").write_text(f"go{provision.VERSION}\n")
+    fixed = tmp_path / "fixed"
+    fixed.symlink_to(inside, target_is_directory=True)
+    monkeypatch.setattr(provision, "HOST_ROOTS", (fixed,))
+    monkeypatch.setenv("PATH", str(inside / "bin"))
+    host = toolchain._native_host()
+    runner = RecordingRunner(outside, version=f"go version go{provision.VERSION} {host.goos}/{host.goarch}\n")
+    config = toolchain.ToolchainConfig(tmp_path / "private", toolchain.OperatorSearchPath(()), (package,),
+                                       runner=runner, provisioning_home=home, allow_toolchain_download=False)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        toolchain.preflight_toolchain(config)
+    assert exc.value.code == "untrusted_go_executable"
+    assert not runner.calls and not home.exists() and not downloads
+    fixed.unlink()
+    fixed.symlink_to(outside, target_is_directory=True)
+    toolchain.preflight_toolchain(config)
+    assert runner.calls and not home.exists() and not downloads
+
+@pytest.mark.parametrize("shape", ["home", "ancestor", "dangling", "missing-project", "present-home"])
+def test_preflight_retains_first_run_home_boundary(offline, monkeypatch, tmp_path, shape):
+    # A newly linked home or ancestor is checked again before execution; unrelated required roots remain strict.
+    from test_builds_toolchain import RecordingRunner, _make_goroot
+
+    _, _, _, downloads = offline
+    base = tmp_path / "home-base"
+    base.mkdir()
+    home = base / "machine"
+    outside = tmp_path / "host"
+    root = _make_goroot(outside / "machine" if shape == "ancestor" else outside)
+    (root / "VERSION").write_text(f"go{provision.VERSION}\n")
+    package = tmp_path / "package"
+    if shape != "missing-project":
+        package.mkdir()
+    if shape == "dangling":
+        base.rmdir()
+        base.symlink_to(tmp_path / "absent-target", target_is_directory=True)
+    elif shape == "present-home":
+        home.mkdir()
+    monkeypatch.setattr(provision, "HOST_ROOTS", (root,))
+    host = toolchain._native_host()
+    runner = RecordingRunner(root, version=f"go version go{provision.VERSION} {host.goos}/{host.goarch}\n")
+    config = toolchain.ToolchainConfig(tmp_path / "private", toolchain.OperatorSearchPath(()), (package,),
+                                       runner=runner, provisioning_home=home)
+    canonical = toolchain._canonical_forbidden_roots
+
+    def rebind(roots, **kwargs):
+        boundaries = canonical(roots, **kwargs)
+        if shape == "home":
+            home.symlink_to(root, target_is_directory=True)
+        elif shape == "ancestor":
+            base.rmdir()
+            base.symlink_to(outside, target_is_directory=True)
+        return boundaries
+
+    monkeypatch.setattr(toolchain, "_canonical_forbidden_roots", rebind)
+    if shape == "present-home":
+        toolchain.preflight_toolchain(config)
+        assert runner.calls and not list(home.iterdir())
+    else:
+        with pytest.raises(toolchain.ToolchainError) as error:
+            toolchain.preflight_toolchain(config)
+        assert error.value.code == "untrusted_go_executable" and not runner.calls
+        if shape == "home":
+            assert home.is_symlink() and home.resolve() == root
+        if shape == "ancestor":
+            assert base.is_symlink() and home.resolve() == root
+        if shape == "dangling":
+            assert base.is_symlink() and not (tmp_path / "absent-target").exists()
+        if shape == "missing-project":
+            assert not home.exists() and not package.exists()
+    assert not downloads and not (tmp_path / "private").exists()

@@ -640,7 +640,7 @@ def preflight_toolchain(config: ToolchainConfig) -> None:
     output_limit = config.output_limit
     if output_limit <= 0 or output_limit > DEFAULT_OUTPUT_LIMIT:
         output_limit = DEFAULT_OUTPUT_LIMIT
-    forbidden = _canonical_forbidden_roots(config.forbidden_roots)
+    forbidden = _canonical_forbidden_roots(config.forbidden_roots, optional_home=config.provisioning_home)
     selection = _select_toolchain(config, host, forbidden, defer_shims=True)
     if selection is None:
         # A shim needs the operation-private environment created by the full
@@ -799,7 +799,7 @@ def _establish_toolchain(config: ToolchainConfig, host: _Host) -> ToolchainSessi
     output_limit = config.output_limit
     if output_limit <= 0 or output_limit > DEFAULT_OUTPUT_LIMIT:
         output_limit = DEFAULT_OUTPUT_LIMIT
-    forbidden = _canonical_forbidden_roots(config.forbidden_roots)
+    forbidden = _canonical_forbidden_roots(config.forbidden_roots, optional_home=config.provisioning_home)
     runner = SubprocessProbeRunner() if config.runner is None else config.runner
     private_base: Path | None = None
     operation_root: Path | None = None
@@ -2253,7 +2253,24 @@ def _path_name_matches(actual: str, expected: str, host: _Host) -> bool:
     return actual == expected
 
 
-def _canonical_forbidden_roots(roots: tuple[Path, ...]) -> tuple[Path, ...]:
+def _first_run_home_boundary(home: Path) -> Path:
+    """Resolve an observed directory and append only a provably missing suffix."""
+    for parent in (home, *home.parents):
+        try:
+            parent.lstat()
+        except FileNotFoundError:
+            continue
+        physical = parent.resolve(strict=True)
+        suffix = home.relative_to(parent)
+        if not stat.S_ISDIR(physical.stat().st_mode) or ".." in suffix.parts:
+            raise OSError(f"invalid manager home parent: {parent}")
+        return physical / suffix
+    raise OSError(f"cannot establish manager home boundary: {home}")
+
+
+def _canonical_forbidden_roots(
+    roots: tuple[Path, ...], *, optional_home: Path | None = None,
+) -> tuple[Path, ...]:
     if not roots:
         raise ToolchainError(
             "untrusted_go_executable",
@@ -2267,13 +2284,19 @@ def _canonical_forbidden_roots(roots: tuple[Path, ...]) -> tuple[Path, ...]:
                 "repository/project forbidden roots must be absolute",
             )
         try:
-            result.append(root.resolve(strict=True))
+            if root == optional_home:
+                # Keep both spellings. Executable admission resolves them again
+                # immediately before each probe, including a newly created home alias.
+                result.extend((root, _first_run_home_boundary(root)))
+                optional_home = None
+            else:
+                result.append(root.resolve(strict=True))
         except (OSError, RuntimeError) as exc:
             raise ToolchainError(
                 "untrusted_go_executable",
                 f"forbidden root {root} is unavailable",
             ) from exc
-    return tuple(result)
+    return tuple(dict.fromkeys(result))
 
 
 def _reject_forbidden_launcher(path: Path, forbidden: tuple[Path, ...]) -> None:
