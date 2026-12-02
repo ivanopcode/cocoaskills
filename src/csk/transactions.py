@@ -456,14 +456,19 @@ class TransactionEngine:
         with self._mutex, self._witness_scope(lock):
             self.check_recovery_for_plan()
 
+    def first_pending_transaction(self) -> str | None:
+        """Inspect journal names without taking a lock or authorizing recovery."""
+        pending = self._journal_ids()
+        return pending[0] if pending else None
+
     def check_recovery_for_plan(self) -> None:
         """Inspect journal names without creating locks or authorizing any mutation."""
-        pending = self._journal_ids()
+        pending = self.first_pending_transaction()
         if pending:
             raise TransactionError(
                 "transaction_recovery_required: unfinished publication; "
                 "finish recovery with csk install or, to abandon an uncommitted "
-                f"publication, run csk recover --rollback {pending[0]}; then retry"
+                f"publication, run csk recover --rollback {pending}; then retry"
             )
 
     def recover(self, lock: HomeLockWitness) -> None:

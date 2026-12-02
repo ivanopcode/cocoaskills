@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 from conftest import commit_all, make_config, make_project, write_files, write_skillfile
 
-from csk import cli, config, install_marker, installer, manifest, status
+from csk import cli, config, dispatch, install_marker, installer, locking, manifest, status
 from csk.builds import toolchain
 from csk.sources import _selection_fs
 from csk.sources import lock as lock_module
@@ -39,8 +39,10 @@ from csk.sources.package_identity import LocalSnapshot, package_identity_sha256
 from csk.transactions import (
     ABSENT_DIGEST,
     JournalTarget,
+    MutableTarget,
     TransactionEngine,
     TransactionError,
+    TransactionPlan,
     digest_path,
     digest_target,
 )
@@ -3000,7 +3002,7 @@ def test_pending_journal_precedes_project_ignore_gate(tmp_path, csk_home, dry_ru
     assert ignore.read_bytes().startswith(original_ignore) and (project / "Skillfile.lock.json").is_file()
 
 
-def test_source_install_replans_when_recovery_changes_the_ignore_policy(tmp_path, csk_home, monkeypatch):
+def test_source_install_replans_when_recovery_changes_the_ignore_policy(tmp_path, csk_home):
     # Recovery may restore a different Skillfile. Replan before skip or repair, preserving the user's ignore file.
     project, cfg, _ = _basic_fixture(tmp_path, csk_home)
     declaration = project / "Skillfile.json"
@@ -3010,21 +3012,109 @@ def test_source_install_replans_when_recovery_changes_the_ignore_policy(tmp_path
     ignore = project / ".gitignore"
     user_bytes = b"# user rules\n"
     ignore.write_bytes(user_bytes)
-    recover = TransactionEngine.recover
-    replayed = False
+    desired = tmp_path / "restored-policy.json"
+    desired.write_bytes(recovered)
+    engine = TransactionEngine(csk_home)
+    plan = TransactionPlan(
+        transaction_id="restore-ignore-policy",
+        project_identity=str(project.resolve()),
+        targets=(MutableTarget("policy", "manifest", declaration, desired, digest_path(declaration)),),
+    )
+    with locking.ManagerHomeLock(csk_home) as guard:
+        engine.prepare(guard, plan)
+    assert engine.first_pending_transaction() == plan.transaction_id
 
-    def replay(engine, guard):
-        nonlocal replayed
-        recover(engine, guard)
-        if not replayed:
-            # Model an ignore-policy transaction restoring its Skillfile preimage under the actual home lock.
-            guard.assert_held()
-            declaration.write_bytes(recovered)
-            replayed = True
-
-    monkeypatch.setattr(TransactionEngine, "recover", replay)
     _install_ok(cfg)
-    assert replayed and declaration.read_bytes() == recovered
+    assert engine.first_pending_transaction() is None
+    assert declaration.read_bytes() == recovered
     assert ignore.read_bytes() == user_bytes
     assert (project / "Skillfile.lock.json").is_file()
     assert (project / ".agents" / "skills").is_dir()
+
+
+@pytest.mark.parametrize("repair", [True, False])
+def test_late_journal_precedes_ignore_repair_or_skip_publication(tmp_path, csk_home, monkeypatch, repair):
+    # A journal arriving after a clean scan is checked under lock before the next real write.
+    if not repair and not dispatch.publish_supported():
+        pytest.skip("skipped projects do not publish dispatch scopes on this platform")
+    project, cfg, _ = _basic_fixture(tmp_path, csk_home)
+    declaration = project / "Skillfile.json"
+    document = json.loads(declaration.read_bytes())
+    declaration.write_text(json.dumps({**document, "ignore_mode": "gitignore"}), encoding="utf-8")
+    original = declaration.read_bytes()
+    ignore = project / ".gitignore"
+    user_rules = b"# manage these rules by hand\n"
+    ignore.write_bytes(user_rules)
+    journal = csk_home / "state/transactions/v1/other-work.json"
+    scan = TransactionEngine.first_pending_transaction
+    replay = TransactionEngine.recover
+    scans = 0
+    recoveries = 0
+
+    def appear_after_scan(engine):
+        nonlocal scans
+        pending = scan(engine)
+        scans += 1
+        if scans == 1:
+            assert pending is None
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_bytes(b"invalid journal")
+        return pending
+
+    def locked_recovery(engine, guard):
+        nonlocal recoveries
+        guard.assert_held()
+        recoveries += 1
+        return replay(engine, guard)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TransactionEngine, "first_pending_transaction", appear_after_scan)
+        patch.setattr(TransactionEngine, "recover", locked_recovery)
+        patch.setattr(dispatch, "publish_empty_scope", lambda *a, **kw: pytest.fail("published before recovery"))
+        result = _install(cfg, fix_gitignore=repair)
+        assert result.status == "failed" and result.errors == ["invalid journal other-work"]
+    assert scans >= 2 and recoveries == 1
+    assert ignore.read_bytes() == user_rules and declaration.read_bytes() == original
+    assert journal.read_bytes() == b"invalid journal"
+    assert not (project / "Skillfile.lock.json").exists()
+    journal.unlink()
+    _install_ok(cfg, fix_gitignore=True)
+    assert ignore.read_bytes().startswith(user_rules) and (project / "Skillfile.lock.json").is_file()
+
+
+
+def test_late_recovered_ignore_policy_restarts_a_skipped_source_plan(tmp_path, csk_home, monkeypatch):
+    # A recovered ignore file can make a previously skipped project installable.
+    if not dispatch.publish_supported():
+        pytest.skip("skipped projects do not publish dispatch scopes on this platform")
+    project, cfg, _ = _basic_fixture(tmp_path, csk_home)
+    declaration = project / "Skillfile.json"
+    document = json.loads(declaration.read_bytes())
+    declaration.write_text(json.dumps({**document, "ignore_mode": "gitignore"}), encoding="utf-8")
+    ignore = project / ".gitignore"
+    desired = tmp_path / "restored-ignore"
+    desired.write_bytes(ignore.read_bytes())
+    ignore.write_bytes(b"# local rules\n")
+    plan = TransactionPlan(
+        transaction_id="restore-ignore-file",
+        project_identity=str(project.resolve()),
+        targets=(MutableTarget("policy", "ignore", ignore, desired, digest_path(ignore)),),
+    )
+    scan = TransactionEngine.first_pending_transaction
+    prepared = False
+
+    def prepare_after_clean_scan(engine):
+        nonlocal prepared
+        pending = scan(engine)
+        if not prepared:
+            assert pending is None
+            with locking.ManagerHomeLock(csk_home) as guard:
+                engine.prepare(guard, plan)
+            prepared = True
+        return pending
+
+    monkeypatch.setattr(TransactionEngine, "first_pending_transaction", prepare_after_clean_scan)
+    _install_ok(cfg)
+    assert prepared and ignore.read_bytes() == desired.read_bytes()
+    assert scan(TransactionEngine(csk_home)) is None
+    assert (project / "Skillfile.lock.json").is_file()

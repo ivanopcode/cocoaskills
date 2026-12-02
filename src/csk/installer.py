@@ -920,11 +920,29 @@ def _generation_after_gate_writes(
     return current
 
 
+def _recover_source_plan(
+    home: Path,
+    project_root: Path,
+    declaration: manifest.ProjectManifest,
+    guard: locking.ManagerHomeLock,
+) -> None:
+    """Revalidate a project declaration under its home lock before a source write."""
+    guard.assert_held()
+    if transactions.TransactionEngine(home).first_pending_transaction() is not None:
+        _transaction_engine(home).recover(guard)
+        # Replay may restore either the declaration or the ignore policy itself.
+        raise _concurrent_state_change("project state changed during transaction recovery")
+    if manifest.load_manifest(project_root) != declaration:
+        raise _concurrent_state_change("project declaration changed during recovery")
+
+
 def _publish_empty_dispatch_scope(
     config: GlobalConfig,
     project: ProjectConfig,
     options: InstallOptions,
     result: ProjectResult,
+    *,
+    source_declaration: manifest.ProjectManifest | None = None,
 ) -> None:
     """Publish an empty dispatch scope for a registered-but-skipped project.
 
@@ -954,7 +972,9 @@ def _publish_empty_dispatch_scope(
         )
         return
     try:
-        with locking.ManagerHomeLock(config.path.parent):
+        with locking.ManagerHomeLock(config.path.parent) as guard:
+            if source_declaration is not None:
+                _recover_source_plan(config.path.parent, project.path, source_declaration, guard)
             # A skipped project cannot install, so the migration remedy
             # could never run: always a plain boundary, never a tombstone.
             _generation, warnings = dispatch.publish_empty_scope(
@@ -1008,15 +1028,13 @@ def _install_project_once(
         if project_manifest.schema_version in (2, 3):
             # Resolve journals before any ignore repair, skip or ownership scan.
             # Only recovery may consume prepared sidecars.
-            recovery = _transaction_engine(config.path.parent)
+            recovery = transactions.TransactionEngine(config.path.parent)
             try:
                 if options.dry_run:
                     recovery.check_recovery_for_plan()
-                else:
+                elif recovery.first_pending_transaction() is not None:
                     with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
-                        recovery.recover(recovery_lock)
-                        if manifest.load_manifest(project.path) != project_manifest:
-                            raise _concurrent_state_change("project declaration changed during recovery")
+                        _recover_source_plan(config.path.parent, project.path, project_manifest, recovery_lock)
             except transactions.TransactionError as exc:
                 result.status = "failed"
                 message = _schema2_failure_text(exc, verbose=options.verbose)
@@ -1039,6 +1057,11 @@ def _install_project_once(
                     proposed = gitignore_gate.plan_ignored(project.path, expected_ignore, fix=True, mode=ignore_mode)
                     with tempfile.TemporaryDirectory(prefix=".csk-ignore-") as temporary:
                         gitignore_gate.verify_planned_ignored(project.path, expected_ignore, proposed, Path(temporary), mode=ignore_mode)
+                elif project_manifest.schema_version == 2 and options.fix_gitignore and not options.dry_run:
+                    # A different project can leave a journal after the initial clean scan.
+                    with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
+                        _recover_source_plan(config.path.parent, project.path, project_manifest, recovery_lock)
+                        gitignore_gate.ensure_ignored(project.path, expected_ignore, fix=True, mode=ignore_mode)
                 else:
                     gitignore_gate.ensure_ignored(
                         project.path, expected_ignore,
@@ -1051,7 +1074,10 @@ def _install_project_once(
                 return result
             result.status = "skipped"
             result.messages.append(f"{terminal_text(project.alias)}: {terminal_text(exc.code)}: {exc}; skipped")
-            _publish_empty_dispatch_scope(config, project, options, result)
+            _publish_empty_dispatch_scope(
+                config, project, options, result,
+                source_declaration=project_manifest if project_manifest.schema_version == 2 else None,
+            )
             return result
 
         if project_manifest.schema_version in (2, 3):
