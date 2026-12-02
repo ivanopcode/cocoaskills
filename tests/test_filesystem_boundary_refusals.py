@@ -378,7 +378,7 @@ CLI_HANDLER_MAP: dict[tuple[str, ...], tuple[str, ...]] = {
     ("config", "build-ssh", "doctor"): ("_cmd_config_build_ssh",),
     ("config", "build-ssh", "list"): ("_cmd_config_build_ssh",),
     ("config", "build-ssh", "remove"): ("_cmd_config_build_ssh",),
-    ("cache", "prune"): (),
+    ("cache", "prune"): ("_cmd_cache_prune",),
     ("gc",): (),
     ("global", "add"): ("_dispatch_global",),
     ("global", "init"): ("_dispatch_global",),
