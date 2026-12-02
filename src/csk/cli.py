@@ -367,9 +367,9 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     prune = cache.add_subparsers(dest="cache_action", required=True).add_parser(
         "prune", help="Remove unreachable snapshots outside retention windows."
     )
-    prune.add_argument("--keep-last", metavar="N", type=snapshot_retention.keep_count,
+    prune.add_argument("--keep-last", metavar="N",
                        help="retain the newest N snapshots of each source")
-    prune.add_argument("--older-than", metavar="D", type=snapshot_retention.duration_ns,
+    prune.add_argument("--older-than", metavar="D",
                        help="remove snapshots older than a duration or whole days")
     prune.add_argument("--dry-run", action="store_true", help="show the plan without deleting state")
     prune.add_argument("--json", action="store_true", help="print a machine-readable retention report")
@@ -1024,6 +1024,34 @@ def _add_audit(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     )
 
 
+def _cmd_cache_prune(args: argparse.Namespace) -> int:
+    try:
+        keep_last = None if args.keep_last is None else snapshot_retention.keep_count(args.keep_last)
+    except ValueError:
+        print("cache prune: --keep-last requires a non-negative whole number", file=sys.stderr)
+        return EXIT_CONFIG
+    try:
+        older_than = None if args.older_than is None else snapshot_retention.duration_ns(args.older_than)
+    except ValueError:
+        print("cache prune: --older-than requires a non-negative duration or whole days within range", file=sys.stderr)
+        return EXIT_CONFIG
+    policy = snapshot_retention.Policy(keep_last, older_than)
+    cfg = config.load_config()
+    try:
+        report, ok = gc.prune_snapshots(cfg, policy, dry_run=args.dry_run)
+    except (OSError, ValueError, transactions.TransactionError, LockError) as exc:
+        print(f"cache prune: {terminal_text(exc)}", file=sys.stderr)
+        return EXIT_PARTIAL_FAIL
+    if args.json:
+        print(json.dumps(asdict(report), ensure_ascii=False))
+    else:
+        for row in report.entries:
+            print(terminal_text(f"{row['action']} {row['source']}@{row['commit']} ({row['reason']})"))
+        for warning in report.warnings:
+            print(f"cache prune: {terminal_text(warning)}", file=sys.stderr)
+    return EXIT_OK if ok else EXIT_PARTIAL_FAIL
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     from . import skillfile_deprecations
     if args.command == "recover":
@@ -1062,6 +1090,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             if result["deprecated_ignore_mode"] is not None:
                 print("Deprecated ignore_mode: " + result["deprecated_ignore_mode"])
         return EXIT_OK
+    if args.command == "cache":
+        return _cmd_cache_prune(args)
     if args.command == "bootstrap":
         return _cmd_bootstrap(args)
     if args.command == "init":
@@ -1169,22 +1199,6 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "hybrid":
         return _cmd_hybrid(cfg, args)
-
-    if args.command == "cache":
-        policy = snapshot_retention.Policy(args.keep_last, args.older_than)
-        try:
-            report, ok = gc.prune_snapshots(cfg, policy, dry_run=args.dry_run)
-        except (OSError, ValueError, transactions.TransactionError, LockError) as exc:
-            print(f"cache prune: {terminal_text(exc)}", file=sys.stderr)
-            return EXIT_PARTIAL_FAIL
-        if args.json:
-            print(json.dumps(asdict(report), ensure_ascii=False))
-        else:
-            for row in report.entries:
-                print(terminal_text(f"{row['action']} {row['source']}@{row['commit']} ({row['reason']})"))
-            for warning in report.warnings:
-                print(f"cache prune: {terminal_text(warning)}", file=sys.stderr)
-        return EXIT_OK if ok else EXIT_PARTIAL_FAIL
 
     if args.command == "gc":
         with GlobalLock(cfg.path.parent) as home_lock:

@@ -446,3 +446,24 @@ def test_windows_tomb_traversal_keeps_link_target(monkeypatch):
     monkeypatch.setattr(windows, "_remove_handle", remove)
     windows._remove_children(1)
     assert removed == [4, 2, 3] and live == {1}
+
+
+# Malformed option values identify the option without echoing argv, inspecting configuration or mutating the cache.
+@pytest.mark.parametrize(("option", "message", "valid"), [
+    ("--keep-last", "requires a non-negative whole number", "1"),
+    ("--older-than", "requires a non-negative duration or whole days within range", "1s"),
+])
+def test_prune_argument_redaction_and_positive_dry_run(cfg, monkeypatch, capsys, option, message, valid):
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    path = _snap(cfg.path.parent)
+    incoming = "private-value\nforged-diagnostic"
+    with monkeypatch.context() as patch:
+        patch.setattr(cli.config, "load_config", lambda: pytest.fail("invalid options reached config"))
+        assert cli.main(["cache", "prune", f"{option}={incoming}", "--dry-run"]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == f"cache prune: {option} {message}\n" and not captured.out
+    assert path.is_dir() and (path / "payload").read_bytes() == b"abc"
+    assert cli.main(["cache", "prune", option, valid, "--dry-run", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["commit"] == SHA and row["removed"] is False and path.is_dir()
+    assert not cfg.path.exists()
