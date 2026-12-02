@@ -349,7 +349,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     status_parser.add_argument(
         "--attest",
         action="store_true",
-        help="re-check installed skills against trusted audit registries",
+        help="re-check installed skills against trusted audit registries (incompatible with --json and --check)",
     )
     status_parser.add_argument(
         "--json",
@@ -1109,6 +1109,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(_render_list(cfg, show_paths=args.paths))
         return EXIT_OK
     if args.command == "status":
+        if args.attest and (args.json or args.check):
+            raise ValueError("--attest cannot be combined with --json or --check")
         cfg, alias = _cfg_and_alias_for_target(cfg, args)
         if getattr(args, "attest", False):
             results = attest.attest_projects(cfg, alias=alias)
@@ -1449,7 +1451,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     if ignore_mode == "gitignore":
         gitignore_gate.append_entries(root / ".gitignore", entries)
     else:
-        gitignore_gate.ensure_ignored(root, entries, mode=ignore_mode)
+        gitignore_gate.ensure_ignored(root, entries, fix=True, mode=ignore_mode)
     manifest.ensure_project_manifest(root, alias=alias, agents=agents)
     print(f"Initialized CocoaSkill project at {terminal_text(root)}")
     return EXIT_OK
@@ -1685,7 +1687,7 @@ def _cmd_project_add(alias: str, path: Path) -> int:
 
     cfg = config.load_config()
     home = cfg.path.parent
-    project_root = path.expanduser()
+    project_root = path.expanduser().resolve()
     if dispatch.manager_home_inside_root(home, project_root):
         print(
             f"error: cannot register project {terminal_text(alias)}: the manager home "
@@ -1701,7 +1703,7 @@ def _cmd_project_add(alias: str, path: Path) -> int:
             file=sys.stderr,
         )
         return EXIT_CONFIG
-    updated = config.add_project(cfg, alias, path)
+    updated = config.add_project(cfg, alias, project_root)
     config.validate_config(updated)
     skillfile_deprecations.check_path(project_root / "Skillfile.json")
     manifest.ensure_project_manifest(project_root, alias=alias, agents=cfg.default_agents)

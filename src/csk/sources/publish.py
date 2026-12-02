@@ -101,12 +101,14 @@ from ..transactions import (
 )
 from . import boundaries, consumers, modes, skillfile_v2, snapshot, source_audit, store
 from . import transport as source_transport
+from . import ownership
 from .errors import (
     CODE_LOCK_STALE,
     CODE_MEMBER_INVALID,
     CODE_MEMBER_MISSING,
     CODE_NAME_CONFLICT,
     CODE_OUTPUT_OVERLAP,
+    CODE_OWNERSHIP_UNPROVEN,
     CODE_SELECTION_INVALID,
     CODE_SNAPSHOT_CHANGED,
     CODE_SNAPSHOT_UNAVAILABLE,
@@ -163,7 +165,6 @@ __all__ = [
     "evaluate_schema2_installation",
     "freeze_publication_record",
     "install_schema2",
-    "live_context_managed",
     "make_publication_hook",
     "materialize_frozen",
     "plan_schema2_targets",
@@ -1743,27 +1744,6 @@ def validate_live_managed_tree(path: Path, *, subject: str) -> None:
             )
 
 
-def live_context_managed(live: Path, name: str) -> bool:
-    """Return whether a live context directory is csk-managed.
-
-    Managed means a parseable install marker whose recorded name equals
-    the directory name, at any marker version: csk wrote it, so the
-    transaction may replace it. Anything else is unmanaged and the
-    publisher refuses rather than overwriting it.
-    """
-
-    marker_path = live / ".csk-install.json"
-    try:
-        raw = protocol_json.read_bytes(marker_path)
-    except _FS_ERRORS:
-        return False
-    try:
-        marker = install_marker.read_install_marker(raw)
-    except install_marker.InstallMarkerError:
-        return False
-    return marker.name == name
-
-
 def freeze_publication_record(project_path: Path, home: Path) -> boundaries.BoundaryRecord:
     """Freeze the publication boundary record for one project and home."""
 
@@ -1838,6 +1818,7 @@ def plan_schema2_targets(
     specs_map: dict[str, skillspec.SkillSpec],
     new_runtime_refs: set[tuple[str, str]],
     old_runtime_refs: set[tuple[str, str]],
+    existing_context: dict[str, ownership.OwnedContext] | None = None,
     git_aliases: frozenset[str] = frozenset(),
     runtime_labels: Mapping[str, str] | None = None,
     frozen_files: Mapping[str, Mapping[str, snapshot.FrozenFile]] | None = None,
@@ -1863,6 +1844,8 @@ def plan_schema2_targets(
     """
 
     messages: list[str] = []
+    if existing_context is None:
+        existing_context = ownership.canonical_nodes(project_path)
     skills_root = project_path / ".agents" / "skills"
     project_bin = project_path / ".agents" / "bin"
     member_names = {member.name for member in members}
@@ -1937,14 +1920,11 @@ def plan_schema2_targets(
                     CODE_OUTPUT_OVERLAP,
                     f"Skill {member.name!r} destination is not a directory",
                 )
-            published_trees.validate_context(live, home=home)
+            proof = existing_context.get(member.name)
+            if proof is None:
+                raise SourceError(CODE_OWNERSHIP_UNPROVEN, f"Unproven canonical ownership: .agents/skills/{member.name}")
+            proof.validate_contents(live, home=home)
             validate_live_managed_tree(live, subject=f"Skill {member.name!r} destination")
-            if not live_context_managed(live, member.name):
-                raise SourceError(
-                    CODE_OUTPUT_OVERLAP,
-                    f"Skill {member.name!r} destination is not managed by csk "
-                    "and is never overwritten",
-                )
         specs.append(
             TargetSpec(
                 target_class=CLASS_CONTEXT,
@@ -2005,21 +1985,11 @@ def plan_schema2_targets(
                 )
             )
 
-    for stale in _managed_children(skills_root, subject=f"Context {skills_root}"):
-        if stale in member_names or stale.startswith("."):
+    for stale in existing_context:
+        if stale in member_names:
             continue
         live = skills_root / stale
-        if not live_context_managed(live, stale):
-            # Foreign to this installation: referenced by no lock this
-            # project owns, addressed by no publication target, so it
-            # is neither removed nor a conflict. Refusing here would
-            # block every install on an unrelated sibling (on a
-            # case-sensitive host a case variant is exactly such a
-            # sibling); where the filesystem conflates the spelling
-            # with a member destination, that destination's own check
-            # above already refused.
-            continue
-        published_trees.validate_context(live, home=home)
+        existing_context[stale].validate_contents(live, home=home)
         validate_live_managed_tree(live, subject=f"Stale skill {stale!r}")
         specs.append(
             TargetSpec(
@@ -4858,6 +4828,7 @@ def _plan_and_publish_schema2(
         hook = partial(
             source_audit.source_audit_plan_hook,
             csk_home=record_home,
+            trust_home=home,
             policy=audit_policy,
         )
         script_owners = {
@@ -4901,7 +4872,9 @@ def _plan_and_publish_schema2(
             package.snapshot if isinstance(package, LocalSnapshot) else package.commit.hex
             for package in packages
         }
+        prior_context = ownership.canonical_nodes(project_path)
         planned, adapter_targets, plan_messages = plan_schema2_targets(
+            existing_context=prior_context,
             mode=mode,
             home=home,
             project_path=project_path,
@@ -5014,6 +4987,7 @@ def _plan_and_publish_schema2(
             engine = TransactionEngine(home, pre_write_hook=make_publication_hook(),
                                        pre_commit_hook=mcp_project.recheck_commit)
             engine.recover(home_lock)
+            ownership.recheck(project_path, prior_context)
             ignore_stack.enter_context(gitignore_gate.exclude_lock(project_path, ignore_mode))
             if ignore_mode == "exclude":
                 # The earlier plan was read-only preflight. Re-plan against the
@@ -5227,6 +5201,7 @@ def _plan_and_publish_schema2(
                     for t in extra_targets
                 )
             try:
+                ownership.recheck(project_path, prior_context)
                 committed, _skipped = _commit_schema2(
                     engine,
                     home_lock,

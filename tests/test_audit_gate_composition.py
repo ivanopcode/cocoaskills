@@ -225,3 +225,23 @@ def test_serialized_request_over_limit_is_incomplete(batch, monkeypatch, mode, e
     control = pipeline.audit_plans([plans["benign"]], cfg, scope="test", record=False)[0]
     assert not control.cache_hit
     assert control.decision.value == "allow"
+
+
+@pytest.mark.parametrize("revoked", [True, False])
+def test_advisory_checked_digest_decides_before_backend_failure(batch, monkeypatch, revoked):
+    # A confirmed revocation blocks without a backend, and an unrelated digest allows an advisory warning.
+    from csk import hashing
+    from csk.audit.backends.null_backend import NullBackend
+
+    plans, config = batch
+    plan = plans["benign"]
+    digest = hashing.content_sha256(plan.snapshot)
+    cfg = replace(config, audit=replace(config.audit, mode="advisory", revocations=[digest if revoked else "f" * 64]))
+    calls = []
+    monkeypatch.setattr(NullBackend, "is_available", lambda self: calls.append(True) or False)
+    result = pipeline.gate_plans([plan], cfg, scope="test", record=False)
+    if revoked:
+        assert result.blocked and "is revoked" in result.errors[0] and calls == []
+    else:
+        assert not result.blocked and "backend is unavailable" in result.warnings[0]
+        assert calls == [True]

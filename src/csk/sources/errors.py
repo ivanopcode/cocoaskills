@@ -1,9 +1,7 @@
 """Stable error codes for Skillfile schema 2 source handling.
 
-Skillfile schema 2 sources report the nine stable error classes required by
-protocol skillfile-sources section 5, plus the four repository classes from
-repository-transport. Each class is a module constant so that later leaves
-(expansion, snapshots, lock, transport) raise identical codes.
+The constants here cover source selection, local inventory, canonical
+ownership and installation. Repository transport has its own error module.
 
 The local-snapshot inventory also has a typed path-conflict error. It is kept
 separate from the selector/name conflict because it names the two package
@@ -28,6 +26,7 @@ CODE_MEMBER_MISSING: Final = "source_member_missing"
 CODE_MEMBER_INVALID: Final = "source_member_invalid"
 CODE_NAME_CONFLICT: Final = "source_name_conflict"
 CODE_OUTPUT_OVERLAP: Final = "source_output_overlap"
+CODE_OWNERSHIP_UNPROVEN: Final = "source_ownership_unproven"
 CODE_SNAPSHOT_CHANGED: Final = "source_snapshot_changed"
 CODE_SNAPSHOT_UNAVAILABLE: Final = "source_snapshot_unavailable"
 CODE_LOCK_STALE: Final = "source_lock_stale"
@@ -43,6 +42,7 @@ SOURCE_DIAGNOSTICS: Final[frozenset[str]] = frozenset(
         CODE_MEMBER_INVALID,
         CODE_NAME_CONFLICT,
         CODE_OUTPUT_OVERLAP,
+        CODE_OWNERSHIP_UNPROVEN,
         CODE_SNAPSHOT_CHANGED,
         CODE_SNAPSHOT_UNAVAILABLE,
         CODE_LOCK_STALE,

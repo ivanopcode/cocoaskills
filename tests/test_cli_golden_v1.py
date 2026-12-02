@@ -142,6 +142,17 @@ def test_cli_v1_golden_byte_identical(
             terminal_width=released.terminal_width,
         )
 
+    if slug == "status-help":
+        # Only the attestation flag's compatibility note changes; the complete surrounding help stays exact.
+        old = b"  --attest    re-check installed skills against trusted audit registries\n"
+        new = old + b"              (incompatible with --json and --check)\n"
+        assert released.stdout.count(old) == 1
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=released.stdout.replace(old, new),
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+
     if slug == "skill-check-help":
         # Only the --network option, its Notes paragraph and its example differ;
         # every surrounding released help byte stays under exact comparison.

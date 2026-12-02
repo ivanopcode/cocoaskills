@@ -1,8 +1,6 @@
 """User-visible rendering for the stable draft-sources diagnostics.
 
-The thirteen protocol classes (nine source classes from
-skillfile-sources section 5, four repository classes from
-repository-transport) render through one declared table and one
+The protocol source and repository classes render through one declared table and one
 renderer. The table lives here rather than in
 :mod:`csk.sources.errors` because it references constants from both
 error modules, and ``errors`` must keep zero intra-package imports:
@@ -35,6 +33,7 @@ STABLE_DIAGNOSTIC_CODES: Final[tuple[str, ...]] = (
     source_errors.CODE_MEMBER_INVALID,
     source_errors.CODE_NAME_CONFLICT,
     source_errors.CODE_OUTPUT_OVERLAP,
+    source_errors.CODE_OWNERSHIP_UNPROVEN,
     source_errors.CODE_SNAPSHOT_CHANGED,
     source_errors.CODE_SNAPSHOT_UNAVAILABLE,
     source_errors.CODE_LOCK_STALE,
@@ -71,6 +70,7 @@ REMEDIATION_BY_CODE: Final[dict[str, str]] = {
     ),
     source_errors.CODE_MEMBER_INVALID: "fix the member package contents and rerun",
     source_errors.CODE_NAME_CONFLICT: "rename one skill so installed names are unique",
+    source_errors.CODE_OWNERSHIP_UNPROVEN: "move the named unowned entries or restore their preceding source markers",
     source_errors.CODE_OUTPUT_OVERLAP: (
         "move the source outside managed outputs or choose a non-overlapping destination"
     ),

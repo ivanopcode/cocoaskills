@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report incompatible attestation flags, missing audit scopes and unproven source
+  ownership. Preserve dry-run state, honor existing audit pins, and classify
+  local packages and mixed Go build commands correctly. Resolve registered
+  paths at registration, preserve native PowerShell PATH entries, and retain
+  external cache entries with unreadable boundaries.
+
 - Preserve installed state when a context marker or consumer registry cannot be
   validated. Check moved tags in the owning project or hybrid store.
 - Honor spaced source revocation patterns, block truncated finding inventories

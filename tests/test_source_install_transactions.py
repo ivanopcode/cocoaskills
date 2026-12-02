@@ -1458,20 +1458,12 @@ def test_unmanaged_destination_vectors_never_overwritten(
     monkeypatch: pytest.MonkeyPatch,
     vector: str,
 ) -> None:
-    """Every section-2 vector refuses source_output_overlap, obstacle intact.
-
-    Links, adapter occupants and casing aliases are planted before the
-    install; the changed parent swaps the ancestor between two writes.
-    On a case-sensitive host the casing spelling is a distinct
-    directory (declared bound): the install succeeds and still leaves
-    it byte-identical.
-    """
+    """Ownership and boundary refusals preserve every obstacle and prior output."""
 
     project, cfg, members = _basic_fixture(tmp_path, csk_home)
     names = [name for name, _ in members]
     obstacle_checks: list[Any] = []
     restore: Any = None
-    expect_refusal = True
 
     if vector == "destination-link":
         outside = tmp_path / "outside-context"
@@ -1565,10 +1557,6 @@ def test_unmanaged_destination_vectors_never_overwritten(
             assert digest_path(alias) == stamp
 
         obstacle_checks.append(check_alias)
-        if not _host_conflates_case(tmp_path):
-            # Declared bound: on a case-sensitive filesystem REVIEW is a
-            # distinct authored directory, not an alias of review.
-            expect_refusal = False
     elif vector == "changed-parent":
         swapped: list[str] = []
 
@@ -1598,15 +1586,13 @@ def test_unmanaged_destination_vectors_never_overwritten(
     sources_before = _source_snapshots(project, members, csk_home)
     result = _install(cfg)
 
-    if not expect_refusal:
-        assert result.status == "ok", result.errors
-        for check in obstacle_checks:
-            check()
-        assert _collect(cfg).clean
-        return
-
     assert result.status == "failed", result.messages
-    expected_code = "transaction_rollback_deferred" if restore is not None else "source_output_overlap"
+    if restore is not None:
+        expected_code = "transaction_rollback_deferred"
+    elif vector in {"destination-link", "context-file", "empty-unmanaged-dir", "case-variant-marker", "casing-alias"}:
+        expected_code = "source_ownership_unproven"
+    else:
+        expected_code = "source_output_overlap"
     assert result.errors and result.errors[0].startswith(expected_code + ":"), result.errors
     if restore is not None:
         # A moved parent prevents rollback; report its retained journal and
@@ -1647,18 +1633,7 @@ def test_unmanaged_nonmember_sibling_survives_install(
     monkeypatch: pytest.MonkeyPatch,
     shape: str,
 ) -> None:
-    """A distinct-path unmanaged sibling is ignored on every host.
-
-    The casing-alias Linux lesson as a platform-independent class: on
-    a case-sensitive host ``REVIEW`` and ``review`` are distinct
-    directories, so the install must neither remove the sibling (AC
-    (c)) nor refuse for it (it is referenced by no lock this project
-    owns, so per the F-A decision it is not this install's problem).
-    Where the filesystem conflates the spelling, the
-    member-destination check still refuses (casing-alias vector).
-    Status stays clean here on every host, and no removal targets the
-    sibling in the committed plan.
-    """
+    """Every unowned canonical sibling is named, and all original bytes survive refusal."""
 
     project, cfg, _members = _basic_fixture(tmp_path / "main", csk_home)
     sibling = project / ".agents" / "skills" / "unrelated"
@@ -1684,17 +1659,24 @@ def test_unmanaged_nonmember_sibling_survives_install(
         )
     elif shape == "garbage-marker":
         (sibling / ".csk-install.json").write_bytes(b"not-a-marker{{{")
-    stamp = digest_path(sibling)
-
+    other = sibling.parent / "second"
+    other.mkdir()
+    (other / "note").write_bytes(b"keep")
+    before = {node: digest_path(node) for node in (sibling, other)}
     fault = _EngineFault(monkeypatch)
-    _install_ok(cfg)
-
-    assert digest_path(sibling) == stamp
+    result = _install(cfg)
+    assert result.status == "failed" and result.errors[0].startswith("source_ownership_unproven:")
+    assert all(node.relative_to(project).as_posix() in result.errors[0] for node in before)
+    assert all(digest_path(node) == digest for node, digest in before.items())
     assert (sibling / "nested" / "keep.txt").read_text(encoding="utf-8") == "keep\n"
-    assert not any(
-        identifier == "context/project/unrelated" for _, _, identifier in fault.calls
-    ), "sibling drew a removal target"
+    assert not any(identifier.startswith("context/project/") for _, _, identifier in fault.calls)
+    assert not (project / publish.SKILLFILE_LOCK_NAME).exists()
+    _assert_no_journal(csk_home)
+    sibling.rename(project / "saved-unrelated")
+    other.rename(project / "saved-second")
+    _install_ok(cfg)
     assert _collect(cfg).clean
+
 
 
 # ---------------------------------------------------------------------------
@@ -1930,7 +1912,7 @@ def test_refresh_reruns_gates_and_keeps_old_lock_on_refusal(
     (project / ".agents" / "skills" / "beta" / ".csk-install.json").unlink()
     before = _published_digests(project, csk_home, names)
 
-    _install_failed(cfg, "source_output_overlap", fetch=True)
+    _install_failed(cfg, "source_ownership_unproven", fetch=True)
 
     assert lock_path.read_bytes() == lock_bytes
     live = _published_digests(project, csk_home, names)
@@ -1972,12 +1954,18 @@ def test_removed_skills_clean_up_from_the_lock(
 
     _drop_beta_from_skillfile(project)
     shutil.rmtree(project / "agents" / "skills" / "team" / "beta")
-    # Dot-shapes are never removal candidates: user keeps survive refresh.
+    # A user file in canonical storage blocks cleanup; the adapter ledger independently preserves its own sibling.
     context_keep = project / ".agents" / "skills" / ".keep"
     adapter_keep = project / ".codex" / "skills" / ".keep"
     context_keep.write_text("context-keep\n", encoding="utf-8")
     adapter_keep.write_text("adapter-keep\n", encoding="utf-8")
 
+    refused = _install_failed(cfg, "source_ownership_unproven", fetch=True)
+    assert ".agents/skills/.keep" in refused.errors[0]
+    assert context_keep.read_text(encoding="utf-8") == "context-keep\n"
+    assert (project / ".agents/skills/beta/.csk-install.json").is_file()
+    assert _read_lock(project) == old_lock
+    context_keep.unlink()
     fault = _EngineFault(monkeypatch)
     result = _install_ok(cfg, fetch=True)
     assert any("lock replaced" in message for message in result.messages)
@@ -1992,7 +1980,7 @@ def test_removed_skills_clean_up_from_the_lock(
     assert not (project / ".agents" / "skills" / "beta").exists()
     assert not (project / ".codex" / "skills" / "beta").exists()
     assert not publish.runtime_entry_path(csk_home, "beta", beta_key).exists()
-    assert context_keep.read_text(encoding="utf-8") == "context-keep\n"
+    assert not context_keep.exists()
     assert adapter_keep.read_text(encoding="utf-8") == "adapter-keep\n"
     assert _collect(cfg).clean
     _assert_no_journal(csk_home)
@@ -2180,12 +2168,13 @@ def test_unreadable_destination_refuses_structured(
         (target / "keep.txt").write_text("keep\n", encoding="utf-8")
         before = _published_digests(project, csk_home, names)
         sources_before = _source_snapshots(project, members, csk_home)
+        original_mode = target.stat().st_mode & 0o7777
         target.chmod(0o000)
         try:
             _install_failed(cfg, "generation_unreadable")
             _assert_no_journal(csk_home)
         finally:
-            target.chmod(0o755)
+            target.chmod(original_mode)
         assert (target / "keep.txt").read_text(encoding="utf-8") == "keep\n"
         live = _published_digests(project, csk_home, names)
         assert _published_without_store(live) == _published_without_store(before)
@@ -2582,7 +2571,10 @@ def test_managed_file_parent_with_missing_child_stat(
     monkeypatch.setattr(Path, "lstat", windows_missing(real_lstat))
     monkeypatch.setattr(Path, "stat", windows_missing(real_stat))
     test_managed_root_as_file_refuses_structured(tmp_path, csk_home, root, "source_output_overlap")
-    assert masked, "missing-child stat control was not exercised"
+    if root == "codex-skills":
+        assert masked, "adapter missing-child stat control was not exercised"
+    else:
+        assert not masked, "canonical ownership must inspect its parent before probing a member"
 
 
 # A stable directory alias above the project (such as a system temp alias)
@@ -2872,3 +2864,71 @@ def test_boundary_move_between_writes_reports_overlap(
     assert _source_snapshots(project, members, csk_home) == sources_before
     assert _engine_temporaries(project) == []
     assert _engine_temporaries(csk_home / "source-v1") == []
+
+
+# Ownership is independent of build evidence. Reinstall derives the canonical marker from the locked source.
+def test_owned_source_marker_with_invalid_build_evidence_is_repaired(tmp_path, csk_home):
+    project, cfg, _ = _basic_fixture(tmp_path, csk_home)
+    _install_ok(cfg)
+    context = project / ".agents/skills/review"
+    marker = context / ".csk-install.json"
+    original = marker.read_bytes()
+    lock = project / "Skillfile.lock.json"
+    original_lock = lock.read_bytes()
+    damaged = json.loads(original)
+    assert damaged["schema_version"] == 5
+    damaged["builds"] = "invalid evidence"
+    marker.write_text(json.dumps(damaged), encoding="utf-8")
+    assert not _collect(cfg).clean
+    _install_ok(cfg)
+    repaired = json.loads(marker.read_bytes())
+    expected = json.loads(original)
+    assert {k: v for k, v in repaired.items() if k != "installed_at"} == {
+        k: v for k, v in expected.items() if k != "installed_at"
+    }
+    assert lock.read_bytes() == original_lock
+    assert _collect(cfg).clean
+
+
+# A newly introduced canonical sibling invalidates the plan, including if its marker claims ownership.
+@pytest.mark.parametrize("claimed", [False, True])
+def test_canonical_namespace_rechecked_after_recovery(tmp_path, csk_home, monkeypatch, claimed):
+    from csk.sources import ownership
+
+    project, cfg, members = _basic_fixture(tmp_path, csk_home)
+    _install_ok(cfg)
+    root = project / ".agents/skills"
+    context = root / "review"
+    original = digest_path(context)
+    lock = project / "Skillfile.lock.json"
+    previous_lock = lock.read_bytes()
+    sibling = root / "late"
+    walk = ownership.canonical_nodes
+    calls = 0
+
+    def appear_in_commit_window(path):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            sibling.mkdir()
+            (sibling / "note").write_bytes(b"keep")
+            if claimed:
+                raw = json.loads((context / ".csk-install.json").read_bytes())
+                raw["name"] = sibling.name
+                (sibling / ".csk-install.json").write_text(json.dumps(raw), encoding="utf-8")
+        return walk(path)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ownership, "canonical_nodes", appear_in_commit_window)
+        refused = _install(cfg)
+    assert calls == 2
+    assert refused.status == "failed"
+    if claimed:
+        assert "Canonical ownership changed since planning" in refused.errors[0]
+    else:
+        assert "source_ownership_unproven:" in refused.errors[0]
+        assert sibling.relative_to(project).as_posix() in refused.errors[0]
+    assert (sibling / "note").read_bytes() == b"keep"
+    assert digest_path(context) == original
+    assert lock.read_bytes() == previous_lock
+    _assert_no_journal(csk_home)

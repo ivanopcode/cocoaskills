@@ -1024,7 +1024,7 @@ def _install_project_once(
                 else:
                     gitignore_gate.ensure_ignored(
                         project.path, expected_ignore,
-                        fix=options.fix_gitignore and not options.dry_run, mode=ignore_mode,
+                        fix=ignore_mode == "exclude" or (options.fix_gitignore and not options.dry_run), mode=ignore_mode,
                     )
         except gitignore_gate.GitignoreError as exc:
             if ignore_mode == "exclude":
@@ -1058,12 +1058,12 @@ def _install_project_once(
                     "strict audit refuses substituted installs"
                 )
             try:
-                gitignore_gate.ensure_ignored(
-                    project.path,
-                    [dev_substitutions.DEV_MANIFEST_NAME],
-                    fix=options.fix_gitignore and not options.dry_run,
-                    mode=ignore_mode,
-                )
+                # The full exclude plan already includes the dev manifest.
+                if ignore_mode != "exclude":
+                    gitignore_gate.ensure_ignored(
+                        project.path, [dev_substitutions.DEV_MANIFEST_NAME],
+                        fix=options.fix_gitignore and not options.dry_run, mode=ignore_mode,
+                    )
             except gitignore_gate.GitignoreError as exc:
                 result.status = "skipped"
                 result.messages.append(f"{terminal_text(project.alias)}: {exc}; skipped")

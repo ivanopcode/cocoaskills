@@ -172,6 +172,8 @@ def add_skill_decl(
     path = manifest_path(project_root)
     original, data = _read_payload(path)
     skillfile_deprecations.require_writable(data)
+    if data.get("schema_version") in (2, 3):
+        raise ManifestError("csk add requires Skillfile schema 1; edit the source selectors and run csk upgrade")
     skills = data.setdefault("skills", [])
     if not isinstance(skills, list):
         raise ManifestError("Skillfile field 'skills' must be a list")

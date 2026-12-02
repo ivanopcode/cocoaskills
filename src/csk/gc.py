@@ -26,6 +26,7 @@ from .build_repository_pipeline import (
     EXTERNAL_SNAPSHOT_NAMESPACES,
     DiskProtectedStore,
     EffectiveState,
+    ExternalBuildError,
     snapshot_key,
 )
 from .builds import cache as build_cache
@@ -188,8 +189,8 @@ def _collect_locked(
         (
             stats.external_builds_removed,
             stats.external_snapshots_removed,
-        ) = _collect_external_cache(csk_home, references)
-    except (OSError, ValueError) as exc:
+        ) = _collect_external_cache(csk_home, references, stats.warnings)
+    except (ExternalBuildError, OSError, ValueError) as exc:
         stats.warnings.append(
             f"external build cache retained because collection could not prove its boundary: {exc}"
         )
@@ -494,7 +495,11 @@ def _collect_journal_marker_group(
     return []
 
 
-def _collect_external_cache(csk_home: Path, references: _References) -> tuple[int, int]:
+def _collect_external_cache(
+    csk_home: Path, references: _References, warnings: list[str] | None = None,
+) -> tuple[int, int]:
+    if warnings is None:
+        warnings = []
     root = csk_home / "external-builds"
     if not root.exists():
         return 0, 0
@@ -505,17 +510,17 @@ def _collect_external_cache(csk_home: Path, references: _References) -> tuple[in
     # external snapshot references.
     DiskProtectedStore(root)._prepare(mutate=False)
     removed_builds = sum(
-        _sweep_external_namespace(root, kind, references.external_builds)
+        _sweep_external_namespace(root, kind, references.external_builds, warnings)
         for kind in EXTERNAL_ARTIFACT_NAMESPACES
     )
     removed_snapshots = sum(
-        _sweep_external_namespace(root, kind, references.external_snapshots)
+        _sweep_external_namespace(root, kind, references.external_snapshots, warnings)
         for kind in EXTERNAL_SNAPSHOT_NAMESPACES
     )
     return removed_builds, removed_snapshots
 
 
-def _sweep_external_namespace(root: Path, kind: str, live: set[str]) -> int:
+def _sweep_external_namespace(root: Path, kind: str, live: set[str], warnings: list[str]) -> int:
     """Sweep one external-cache namespace, returning the entries removed."""
 
     parent = root / kind
@@ -527,7 +532,11 @@ def _sweep_external_namespace(root: Path, kind: str, live: set[str]) -> int:
         key = "sha256:" + entry.name
         if key in live:
             continue
-        DiskProtectedStore(root)._protected_dir(entry, create=False)
+        try:
+            DiskProtectedStore(root)._protected_dir(entry, create=False)
+        except (ExternalBuildError, OSError, ValueError) as exc:
+            warnings.append(f"external build cache retained entry {entry}: {exc}")
+            continue
         _remove_unreferenced_entry(entry)
         count += 1
     return count

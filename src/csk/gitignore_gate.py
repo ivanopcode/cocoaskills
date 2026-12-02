@@ -287,8 +287,15 @@ def missing_entries(project_root: Path, entries: list[str]) -> list[str]:
     return missing
 
 
-def ensure_ignored(project_root: Path, entries: list[str], *, fix: bool = False, mode: str = "gitignore") -> None:
+def ensure_ignored(project_root: Path, entries: list[str], *, fix: bool | None = None, mode: str = "gitignore") -> None:
     if mode == "exclude":
+        # An omitted choice retains automatic exclude management; explicit False means observation only.
+        if fix is False:
+            _exclude_bytes(ignore_path(project_root, mode), writable=False)
+            missing = missing_entries(project_root, entries)
+            if missing:
+                raise ExcludeError("Generated paths are not ignored by Git: " + ", ".join(missing))
+            return
         with exclude_lock(project_root, mode):
             path = ignore_path(project_root, mode)
             original = _exclude_bytes(path)

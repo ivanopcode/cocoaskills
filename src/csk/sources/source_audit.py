@@ -648,6 +648,7 @@ def validate_stored_report(
     content_sha256: str,
     csk_home: Path,
     policy: SourceAuditPolicy,
+    trust_home: Path | None = None,
 ) -> ValidatedSourceAudit:
     """Validate the machine-stored audit report for one package install.
 
@@ -724,7 +725,7 @@ def validate_stored_report(
             CODE_DECISION_REFUSED,
             f"source audit refused: {revocation} is revoked",
         )
-    trust = _load_trust_record(csk_home, content_sha256)
+    trust = _load_trust_record(trust_home if trust_home is not None else csk_home, content_sha256)
     if policy.mode == "strict" and summary["schema_version"] < 3 and not trust.pinned:
         raise SourceAuditError(
             CODE_DECISION_REFUSED,
@@ -1030,6 +1031,7 @@ def source_audit_plan_hook(
     *,
     csk_home: Path,
     policy: SourceAuditPolicy,
+    trust_home: Path | None = None,
 ) -> None:
     """Audit every local provider before cache reads and compiler execution.
 
@@ -1058,5 +1060,6 @@ def source_audit_plan_hook(
             package=package,
             content_sha256=_provider_content_sha256(provider),
             csk_home=csk_home,
+            trust_home=trust_home,
             policy=policy,
         )

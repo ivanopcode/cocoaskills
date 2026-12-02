@@ -414,7 +414,7 @@ def _collect_resolved_scope(
     provider_identities: dict[str, build_source.BuildSourceIdentity] = {}
     provider_errors: dict[str, tuple[str, str]] = {}
     for node in nodes:
-        active = installer._active_build_command_names(node)
+        active = installer._active_local_build_command_names(node)
         if not active:
             continue
         persistent_snapshot = snapshot.snapshot_dir(

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+from ..source_identity import SourceIdentityError, canonical_source_identity
+
 
 class SourcePolicyError(Exception):
     pass
@@ -22,9 +24,13 @@ class SourcePolicy:
     rules: tuple[SourcePolicyRule, ...] = ()
 
     def classify(self, source: str | None, git: str | None = None) -> str:
-        normalized = normalize_source(git or source or "")
-        if not normalized or _is_local_source(git or source or ""):
+        try:
+            remote = canonical_source_identity(git) if git else None
+        except SourceIdentityError:
+            remote = None
+        if remote is None:
             return "internal"
+        normalized = remote.split("/", 1)[0]
         for rule in self.rules:
             if fnmatch.fnmatchcase(normalized, rule.pattern):
                 return rule.source_class
@@ -68,17 +74,6 @@ def normalize_source(source: str) -> str:
         host_part = source.split("@", 1)[1].split(":", 1)[0]
         return host_part
     return source
-
-
-def _is_local_source(source: str) -> bool:
-    if not source:
-        return True
-    parsed = urlparse(source)
-    if parsed.scheme == "file":
-        return True
-    if source.startswith(("/", "./", "../", "~/")):
-        return True
-    return False
 
 
 def _validate_source_class(value: Any, field: str) -> str:

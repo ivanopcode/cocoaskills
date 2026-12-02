@@ -3023,3 +3023,19 @@ def test_spaced_source_revocation_matches_and_has_one_policy_digest():
                                      source="sample-one", git=None) == "source sample-*"
         assert revocation_reason_for(revocations=[item], content_sha256=None,
                                      source="other", git=None) is None
+
+
+def test_dry_run_uses_real_pin_and_staged_report(tmp_path: Path) -> None:
+    # Strict legacy checks read the operator's current pin and leave that evidence unchanged.
+    strict = _policy(mode="strict")
+    _, staging, package, content, _ = _recorded(tmp_path, decision=Decision.REQUIRE_PIN, schema_version=2, policy=strict)
+    real = tmp_path / "real-home"
+    lookup = dict(csk_home=staging, trust_home=real, policy=strict, package=package, content_sha256=content)
+    with pytest.raises(SourceAuditError) as refused:
+        source_audit.validate_stored_report(**lookup)
+    assert refused.value.code == source_audit.CODE_DECISION_REFUSED and not real.exists()
+    audit_trust.pin_content_hash(real, content, reason="test", pinned_by="test")
+    path = audit_trust.trust_path(real, content)
+    before = path.read_bytes()
+    assert source_audit.validate_stored_report(**lookup).decision == Decision.ALLOW
+    assert path.read_bytes() == before and not audit_trust.trust_path(staging, content).exists()

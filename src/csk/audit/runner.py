@@ -19,14 +19,19 @@ class AuditError(Exception):
 def audit_projects(config: GlobalConfig, *, alias: str | None = None, errors: list[str] | None = None) -> tuple[AuditReport, ...]:
     reports: list[AuditReport] = []
     for project in _selected_projects(config, alias):
-        reports.extend(audit_project(config, project, errors=errors))
+        try:
+            reports.extend(audit_project(config, project, errors=errors))
+        except (AuditError, manifest.ManifestError, installer.InstallError) as exc:
+            if errors is None:
+                raise
+            errors.append(f"{project.alias}: {exc}")
     return tuple(reports)
 
 
 def audit_project(config: GlobalConfig, project: ProjectConfig, *, errors: list[str] | None = None) -> tuple[AuditReport, ...]:
     project_manifest = manifest.load_manifest(project.path)
     if project_manifest is None:
-        raise AuditError(f"{project.alias}: Skillfile.json not found")
+        raise AuditError(f"Skillfile.json not found at {project.path}")
     with ExitStack() as stack:
         if project_manifest.schema_version in (2, 3):
             plans = _source_plans(config, project, project_manifest, stack)
@@ -95,7 +100,13 @@ def _source_tools(config: GlobalConfig) -> transport.ToolProvider:
 
 
 def audit_global(config: GlobalConfig, *, errors: list[str] | None = None) -> tuple[AuditReport, ...]:
-    global_manifest = global_install.load_manifest(config.path.parent)
+    try:
+        global_manifest = global_install.load_manifest(config.path.parent)
+    except (global_install.GlobalInstallError, manifest.ManifestError) as exc:
+        if errors is None:
+            raise
+        errors.append(f"global: {exc}")
+        return ()
     with ExitStack() as stack:
         plans = installer._build_plans(config, global_manifest, use_cache=False, stack=stack)
         return _audit_each(plans, config, scope="global", errors=errors)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fnmatch
+import glob
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,8 +71,18 @@ def applies_to_project(hybrid_decl: HybridDecl, *, aliases: tuple[str, ...], pro
         candidate = target.replace("\\", "/")
         if candidate == resolved:
             return True
-        if fnmatch.fnmatchcase(resolved, candidate):
-            return True
+        if glob.has_magic(candidate):
+            if fnmatch.fnmatchcase(resolved, candidate):
+                return True
+        elif Path(candidate).expanduser().is_absolute():
+            target_path = Path(candidate).expanduser()
+            if target_path.resolve() == project_path.resolve():
+                return True
+            try:
+                if target_path.samefile(project_path):
+                    return True
+            except (FileNotFoundError, NotADirectoryError):
+                pass
     return False
 
 
@@ -89,7 +100,13 @@ def add_hybrid_decl(
     skills = data.setdefault("skills", [])
     if not isinstance(skills, list):
         raise HybridError("Hybrid Skillfile field 'skills' must be a list")
-    entry: dict[str, Any] = {"name": name, ref_kind: ref, "targets": targets}
+    normalized = [
+        str(Path(target).expanduser().resolve())
+        if not glob.has_magic(target) and (Path(target).expanduser().is_absolute() or target.startswith(("./", "../")))
+        else target
+        for target in targets
+    ]
+    entry: dict[str, Any] = {"name": name, ref_kind: ref, "targets": normalized}
     if git:
         entry["git"] = git
     replaced = False

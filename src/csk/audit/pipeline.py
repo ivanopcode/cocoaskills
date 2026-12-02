@@ -60,6 +60,10 @@ class AuditInputTooLarge(AuditBackendError):
     pass
 
 
+class _CheckedBackendFailure(AuditBackendError):
+    """A backend failed after the bounded input's digest was checked for revocation."""
+
+
 def audit_plans(
     plans: list[installer.SkillPlan], config: GlobalConfig, *, scope: str, record: bool = True,
 ) -> tuple[AuditReport, ...]:
@@ -134,6 +138,17 @@ def _audit_plans(
             )
             continue
 
+        if revocation is not None:
+            reports.append(AuditReport(
+                scope=scope, skill=plan.decl.name, source=plan.decl.source,
+                ref_kind=plan.resolved.kind, ref=plan.resolved.ref, commit=plan.resolved.commit,
+                schema_version=plan.spec.schema_version, source_file=plan.spec.source_file,
+                runtime_roots=plan.spec.runtime_roots, content_sha256=content_sha256,
+                findings=(), decision=Decision.BLOCK, ran_at=ran_at, trust=trust_record,
+                revoked=True, revocation=revocation,
+            ))
+            continue
+
         if static_canary_passed is None:
             static_canary_passed = canary.run_static_canary()
         if not static_canary_passed:
@@ -149,16 +164,21 @@ def _audit_plans(
                 _too_large_finding(request_size, config.audit.max_request_bytes),
             )
         else:
-            if not backend.is_available():
-                raise AuditBackendError(f"Audit backend is unavailable: {backend.name}")
-            if backend_canary_passed is None:
-                backend_canary_passed = backend.run_canary()
-            if not backend_canary_passed:
-                raise AuditCanaryError(f"Audit backend failed canary check: {backend.name}")
-            backend_findings = backend.extract(
-                request,
-                timeout=resolved_backend.timeout_seconds,
-            )
+            try:
+                if not backend.is_available():
+                    raise AuditBackendError(f"Audit backend is unavailable: {backend.name}")
+                if backend_canary_passed is None:
+                    backend_canary_passed = backend.run_canary()
+                if not backend_canary_passed:
+                    raise AuditCanaryError(f"Audit backend failed canary check: {backend.name}")
+                backend_findings = backend.extract(
+                    request,
+                    timeout=resolved_backend.timeout_seconds,
+                )
+            except (AuditCanaryError, AuditEgressError):
+                raise
+            except AuditBackendError as exc:
+                raise _CheckedBackendFailure(str(exc)) from exc
             findings = request.static_findings + tuple(backend_findings)
         decision = _decide(plan, config, findings, trust_record, content_sha256, revocation)
         verdict = Verdict(
@@ -260,8 +280,9 @@ def _gate_plan(
         return GateResult(reports=(), errors=(f"audit blocked: {exc}",))
     except AuditBackendError as exc:
         message = f"audit backend failed: {exc}"
-        if config.audit.mode == "strict" or any(
-            not item.startswith("source:") for item in config.audit.revocations
+        if config.audit.mode == "strict" or (
+            not isinstance(exc, _CheckedBackendFailure)
+            and any(not item.startswith("source:") for item in config.audit.revocations)
         ):
             return GateResult(reports=(), errors=(f"audit blocked: {message}",))
         return GateResult(reports=(), warnings=(f"audit warning: {message}; proceeding without audit",))
