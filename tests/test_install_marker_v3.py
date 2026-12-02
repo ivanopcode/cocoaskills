@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from dataclasses import fields, replace
 
 import pytest
 
@@ -12,6 +13,7 @@ from csk.build_repository_pipeline import receipt_input
 from csk.build_repository_pipeline import CompilerIdentity, DeclaredState, EffectiveState, PipelineRequest, Operation
 from csk.build_repository import BuildTarget
 from csk.skillspec import CommandSpec
+from csk.sources.package_identity import LocalSnapshot
 
 
 SHA1 = "0123456789abcdef0123456789abcdef01234567"
@@ -154,7 +156,7 @@ def test_external_receipt_v2_rc5_vector_cache_key_and_hash() -> None:
     assert "sha256:" + hashlib.sha256(receipt).hexdigest() == "sha256:0f8f910a2b6ba9b35531bb232cb2890e11eb55a64ba01bcdd2d93d5ea421d0e0"
 
 
-def test_external_activation_checks_hash_link_count_and_manager_path(tmp_path) -> None:
+def test_external_activation_requires_a_singly_linked_artifact(tmp_path) -> None:
     home = tmp_path / "home"
     artifact = home / "external-builds" / "artifacts" / ("4" * 64) / "artifact"
     artifact.parent.mkdir(parents=True)
@@ -209,6 +211,64 @@ def test_external_activation_checks_hash_link_count_and_manager_path(tmp_path) -
             receipt_bytes=receipt,
             artifact_path=artifact,
         )
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("change, message", [
+    ("receipt", "receipt hash differs from marker"),
+    ("artifact", "artifact hash differs from marker"),
+    ("key", "identity differs from marker or descriptor"),
+    ("package", "package differs from the installing member"),
+])
+def test_receipted_activation_integrity(tmp_path, version, change, message):
+    # A matching artifact activates; changing one bound value refuses without changing the cache.
+    if change == "package" and version == 2:
+        pytest.skip("receipt 2 has no installing-package field")
+    marker = _external_build()
+    package = LocalSnapshot("sha256:" + "1" * 64)
+    command = CommandSpec("golden-tool", "build", driver=marker.driver,
+                          repository=marker.repository, target=marker.descriptor_target)
+    body = b"offline fixture"
+    digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    build = {"schema_version": 2, "driver": marker.driver, "command": command.name,
+             "target": {"goos": "darwin"}}
+    wrapped = {"schema_version": 3, "package": package.to_json(), "build": build}
+    receipt = protocol_json.canonical_bytes({
+        "schema_version": version, "cache_key": marker.cache_key,
+        "input": build if version == 2 else wrapped,
+        "artifact": {"path": marker.artifact_path, "sha256": digest, "size": len(body)},
+    })
+    marker = replace(marker, artifact_sha256=digest,
+                     receipt_sha256="sha256:" + hashlib.sha256(receipt).hexdigest())
+    store = "artifacts" if version == 2 else "artifacts-v3"
+    path = tmp_path / "external-builds" / store / marker.cache_key[7:] / "artifact"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(body)
+    path.chmod(0o500)
+    args = dict(csk_home=tmp_path, command=command, receipt_bytes=receipt, artifact_path=path,
+                marker_build=marker, platform_name="unix")
+    select = shims.select_external_build_activation
+    if version == 3:
+        values = {field.name: getattr(marker, field.name) for field in fields(marker)}
+        values["receipt_schema_version"] = 3
+        args.update(marker_build=install_marker.InstallMarkerBuildV5(**values), expected_package=package)
+        select = shims.select_external_build_activation_v3
+    assert select(**args).artifact_path == path
+    if change == "receipt":
+        args["receipt_bytes"] = receipt.replace(b"darwin", b"linux")
+    elif change == "artifact":
+        path.chmod(0o700)
+        body = b"Offline fixture"
+        path.write_bytes(body)
+        path.chmod(0o500)
+    elif change == "key":
+        args["marker_build"] = replace(args["marker_build"], cache_key="sha256:" + "f" * 64)
+    else:
+        args["expected_package"] = LocalSnapshot("sha256:" + "2" * 64)
+    with pytest.raises(shims.ShimError, match=message):
+        select(**args)
+    assert path.read_bytes() == body
+    assert list(path.parent.iterdir()) == [path]
 
 
 def test_windows_external_activation_resolves_the_suffixed_cache_artifact(tmp_path) -> None:
