@@ -252,37 +252,33 @@ def system_config_path() -> Path:
 def config_file_missing(path: Path) -> bool:
     """Distinguish an absent file from a broken link, wrong type or I/O failure."""
     try:
-        return _config_file_missing(path)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # ENOENT can also be a dangling link in an ancestor. Inspect the
+            # nearest named component before treating the missing path as optional.
+            for parent in path.absolute().parents:
+                try:
+                    parent.lstat()
+                except FileNotFoundError:
+                    continue
+                try:
+                    if not stat.S_ISDIR(parent.stat().st_mode):
+                        raise ConfigError(f"Config parent must be a directory: {parent}")
+                except FileNotFoundError as exc:
+                    raise ConfigError(f"Config path has a dangling ancestor: {parent}") from exc
+                return True
+            raise ConfigError(f"Cannot determine config path: {path}")
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0)):
+            try:
+                info = path.stat()
+            except FileNotFoundError as exc:
+                raise ConfigError(f"Config path is a dangling link: {path}") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"Config path must be a regular file: {path}")
+        return False
     except OSError as exc:
         raise ConfigError(f"Cannot inspect config path {path}: {exc}") from exc
-
-
-def _config_file_missing(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        # ENOENT can also be a dangling link in an ancestor. Inspect the
-        # nearest named component before treating the missing path as optional.
-        for parent in path.absolute().parents:
-            try:
-                parent.lstat()
-            except FileNotFoundError:
-                continue
-            try:
-                if not stat.S_ISDIR(parent.stat().st_mode):
-                    raise ConfigError(f"Config parent must be a directory: {parent}")
-            except FileNotFoundError as exc:
-                raise ConfigError(f"Config path has a dangling ancestor: {parent}") from exc
-            return True
-        raise ConfigError(f"Cannot determine config path: {path}")
-    if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0)):
-        try:
-            info = path.stat()
-        except FileNotFoundError as exc:
-            raise ConfigError(f"Config path is a dangling link: {path}") from exc
-    if not stat.S_ISREG(info.st_mode):
-        raise ConfigError(f"Config path must be a regular file: {path}")
-    return False
 
 
 def _read_config_object(path: Path, label: str) -> dict[str, Any] | None:

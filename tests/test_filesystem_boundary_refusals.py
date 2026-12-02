@@ -1543,7 +1543,7 @@ def test_sweep_bootstrap_create_each_ordinal_refuses(monkeypatch, tmp_path, caps
         ],
         expect={
             1: ("refuse", "cannot inspect config"),
-            2: ("reported-oserror", ""),
+            2: ("refuse", "Cannot inspect config path"),
             3: ("reported-oserror", ""),
         },
         dry=(cli.EXIT_OK, "Wrote", ""),
