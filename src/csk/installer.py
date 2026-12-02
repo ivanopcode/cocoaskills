@@ -1180,10 +1180,18 @@ def _install_project_once(
                     generation_probe,
                     expected_generation,
                 )
-            if options.strict_tags:
-                _check_moved_tags_strict(project.path / ".agents" / "skills", plans)
-            else:
-                result.messages.extend(_moved_tag_warnings(project.path / ".agents" / "skills", plans))
+            marker_roots = {project.path / ".agents" / "skills": [
+                plan for plan in plans if plan.decl.name not in hybrid_store_names
+            ]}
+            if hybrid_store_names:
+                marker_roots[hybrid.hybrid_skills_root(config.path.parent)] = [
+                    plan for plan in plans if plan.decl.name in hybrid_store_names
+                ]
+            for marker_root, scope_plans in marker_roots.items():
+                if options.strict_tags:
+                    _check_moved_tags_strict(marker_root, scope_plans)
+                else:
+                    result.messages.extend(_moved_tag_warnings(marker_root, scope_plans))
 
             if operator_search_path is None:
                 raise AssertionError("build planning requires an operator search path")
