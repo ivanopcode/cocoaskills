@@ -293,39 +293,21 @@ def test_cli_project_install_refuses_future_go_family_under_operator_policy(
     capsys,
     policy_source: str,
 ):
+    # Explicit Go 1.28 must reach the operator family gate even when PATH does not select it.
+    from test_builds_toolchain import RecordingRunner, _make_goroot
+
     host = toolchain._native_host()
-    go_root = tmp_path / "go1.28"
-    go_bin = go_root / "bin"
-    go_bin.mkdir(parents=True)
-    go_name = "go.exe" if host.windows else "go"
-    if host.windows:
-        header = b"MZ\x90\x00\x03\x00\x00\x00"
-    elif host.goos == "darwin":
-        header = b"\xcf\xfa\xed\xfe\x07\x00\x00\x01"
-    else:
-        header = b"\x7fELF\x02\x01\x01\x00"
-    (go_bin / go_name).write_bytes(header + b"fake-go-1.28")
-    (go_bin / go_name).chmod(0o755)
+    go_root = _make_goroot(tmp_path / "go1.28")
+    executable = go_root / "bin" / ("go.exe" if host.windows else "go")
     (go_root / "VERSION").write_text("go1.28.0\n", encoding="utf-8")
-    (go_root / "src" / "runtime").mkdir(parents=True)
-    (go_root / "pkg" / "tool").mkdir(parents=True)
-
-    probe_calls: list[tuple[str, ...]] = []
-    version = f"go version go1.28.0 {host.goos}/{host.goarch}\n".encode()
-
-    class FakeGoProbe:
-        def run(self, argv, **_kwargs):
-            arguments = argv[1:]
-            probe_calls.append(arguments)
-            if arguments == ("version",):
-                return toolchain.ProbeResult(stdout=version)
-            return toolchain.ProbeResult()
-
-    monkeypatch.setattr(toolchain, "SubprocessProbeRunner", FakeGoProbe)
-    monkeypatch.setenv(
-        "PATH",
-        os.pathsep.join((str(go_bin), os.environ.get("PATH", ""))),
-    )
+    runner = RecordingRunner(go_root, version=f"go version go1.28.0 {host.goos}/{host.goarch}\n")
+    monkeypatch.setattr(toolchain, "SubprocessProbeRunner", lambda: runner)
+    monkeypatch.delenv("CSK_GO", raising=False)
+    monkeypatch.delenv("GOROOT", raising=False)
+    if policy_source == "config":
+        monkeypatch.setenv("CSK_GO", str(executable))
+    else:
+        monkeypatch.setenv("GOROOT", str(go_root))
 
     make_skill_repo(
         skills_root,
@@ -385,10 +367,22 @@ def test_cli_project_install_refuses_future_go_family_under_operator_policy(
     assert code == cli.EXIT_PARTIAL_FAIL
     assert "unsupported_go_family" in output
     assert "go1.28.0" in output
-    assert str((go_bin / go_name).resolve()) in output
+    assert str(executable.resolve()) in output
     assert "untested_go_family" not in output
+    probe_calls = [argv[1:] for argv, _, _ in runner.calls]
     assert ("version",) in probe_calls
     assert not any(call and call[0] == "env" for call in probe_calls)
+    assert all(Path(argv[0]) == executable.resolve() for argv, _, _ in runner.calls)
+    assert not (project / ".agents").exists()
+
+    # The same launcher and checkout can be planned under the warn policy, still without installing anything.
+    runner.calls.clear()
+    monkeypatch.setenv("CSK_GO_FUTURE_FAMILIES", "warn")
+    assert cli.main(["install", ".", "--dry-run"]) == cli.EXIT_OK
+    accepted = capsys.readouterr()
+    assert "untested_go_family" in accepted.err and "unsupported_go_family" not in accepted.err
+    assert any(argv[1:3] == ("env", "-json") for argv, _, _ in runner.calls)
+    assert all(Path(argv[0]) == executable.resolve() for argv, _, _ in runner.calls)
     assert not (project / ".agents").exists()
 
 
