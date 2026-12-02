@@ -1635,6 +1635,13 @@ def manager_home_inside_root(home: Path, root: Path) -> bool:
         return False
 
 
+def check_project_home_separation(home: Path, project: Path) -> None:
+    """Validate the current checkout before staging manager-owned project approvals."""
+    _refuse_manager_inside_checkout(
+        home, new_root=canonical_root_for_project(project), registry=_dispatch_runtime.empty_registry(),
+    )
+
+
 def _refuse_manager_inside_checkout(
     home: Path,
     *,

@@ -2848,6 +2848,8 @@ def _materialization_targets(
     adapters.warn_unknown_agents(agents)
     home = Path(os.path.abspath(config.path.parent))
     project_root = Path(os.path.abspath(project.path))
+    if dispatch.publish_supported():
+        dispatch.check_project_home_separation(home, project_root)
     project_skills = project_root / ".agents" / "skills"
     hybrid_skills = hybrid.hybrid_skills_root(home)
     runtime_root = home / "runtime"

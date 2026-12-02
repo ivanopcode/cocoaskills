@@ -315,3 +315,27 @@ def test_fragment_spelling_obeys_native_file_identity(tmp_path):
         with pytest.raises(ValueError, match="expected a project"):
             hook_trust.mutate(home, alias, revoke=True)
         assert hook_trust.inspect_file(home, canonical).record == original
+
+
+
+# A project-controlled approvals file cannot mask the established checkout-boundary refusal.
+def test_install_refuses_checkout_before_reading_project_approvals(tmp_path, monkeypatch, capsys):
+    from csk import dispatch
+    if not dispatch.publish_supported():
+        pytest.skip("requires the native dispatch publisher")
+    _, project = machine(tmp_path, monkeypatch, {})
+    home = project / "manager"
+    home.mkdir(mode=0o700)
+    config_path = home / "config.json"
+    config_path.write_text(json.dumps({"schema_version": 1, "skills_root": str(tmp_path / "skills"),
+                                      "projects": {"demo": {"path": str(project)}}}))
+    state = home / hook_trust.STATE_FILE
+    state.write_bytes(b"invalid project-controlled approval bytes")
+    monkeypatch.setenv("CSK_CONFIG", str(config_path))
+    assert cli.main(["install", "demo"]) == 1
+    err = capsys.readouterr().err
+    assert "inside the registered checkout" in err
+    assert "outside every checkout" in err
+    assert state.read_bytes() == b"invalid project-controlled approval bytes"
+    assert not (project / ".agents" / "env.sh").exists()
+    assert not (dispatch.dispatch_dir(home) / "current").exists()
