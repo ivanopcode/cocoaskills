@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   machine file is absent and reports configuration read failures separately.
 
 - Report incompatible attestation flags, missing audit scopes and unproven source
-  ownership. Preserve dry-run state, honor existing audit pins, and classify
+  ownership. Recover interrupted source installs before classifying canonical
+  entries and report pending recovery during dry runs. Preserve dry-run state, honor existing audit pins, and classify
   local packages and mixed Go build commands correctly. Resolve registered
   paths at registration, preserve native PowerShell PATH entries, and retain
   external cache entries with unreadable boundaries.

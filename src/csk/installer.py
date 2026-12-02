@@ -638,10 +638,15 @@ def _install_schema2_once(
     result = ProjectResult(alias=project.alias, path=project.path, status="ok")
     mcp_plan = None
     try:
+        # Recovery owns prepared sidecars. Inspect canonical children only after
+        # replay, so an authentic journal never exempts unrelated lookalikes.
+        recovery = _transaction_engine(config.path.parent)
+        if options.dry_run:
+            recovery.check_recovery_for_plan()
+        else:
+            with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
+                recovery.recover(recovery_lock)
         if project_manifest.schema_version == 3:
-            if not options.dry_run:
-                with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
-                    _transaction_engine(config.path.parent).recover(recovery_lock)
             mcp_plan = mcp_project.plan_project(
                 project.path,
                 project_manifest.agents or project.agents or config.default_agents,

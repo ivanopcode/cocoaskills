@@ -134,7 +134,7 @@ def test_crash_recovery_rolls_back_all(policy, count):
     assert gitignore_gate.effective_mode(root, None) == 'gitignore'
 
 
-# Both legacy forms are input-only; normal add refuses unchanged, migrated input permits it.
+# Deprecated inputs refuse before schema validation. Only schema 1 can store a legacy declaration.
 @pytest.mark.parametrize('form', ['ignore', 'cursor', 'both'])
 def test_add_refuses_deprecated_before_any_write(policy, form, capsys):
     root, _ = policy
@@ -153,6 +153,12 @@ def test_add_refuses_deprecated_before_any_write(policy, form, capsys):
     data.pop('ignore_mode', None)
     data.pop('mcp_servers', None)
     write_skillfile(root, data)
+    migrated = files(root)
+    with pytest.raises(manifest.ManifestError, match='edit the source selectors'):
+        manifest.add_skill_decl(root, name='demo', ref_kind='tag', ref='v1')
+    assert files(root) == migrated
+
+    write_skillfile(root, {'schema_version': 1, 'skills': []})
     manifest.add_skill_decl(root, name='demo', ref_kind='tag', ref='v1')
     assert manifest.load_manifest(root).skills[0].name == 'demo'
 
@@ -254,7 +260,7 @@ def test_both_warning_forms_are_once_per_command(policy, capsys):
     assert output.err.count('run `csk ignore-mode set') == 1
 
 
-# CLI add refuses before changes, then works on the same project after explicit migration.
+# Migration clears the deprecated-form diagnostic. The legacy writer succeeds on schema 1.
 def test_cli_add_writer_gate(policy, skills_root, monkeypatch, capsys):
     from conftest import make_config
     root, home = policy
@@ -265,7 +271,14 @@ def test_cli_add_writer_gate(policy, skills_root, monkeypatch, capsys):
     assert 'skillfile_deprecated_form' in capsys.readouterr().err
     assert files(root) == before
     switch(root, home, 'exclude')
+    migrated = files(root)
+    assert cli.main(['add', 'demo', '--tag', 'v1', '--project', str(root)]) == 2
+    assert 'edit the source selectors' in capsys.readouterr().err
+    assert files(root) == migrated
+
+    write_skillfile(root, {'schema_version': 1, 'skills': []})
     assert cli.main(['add', 'demo', '--tag', 'v1', '--project', str(root)]) == 0
+    assert manifest.load_manifest(root).skills[0].name == 'demo'
 
 
 # Status --check keeps a clean installed project clean; the warning is stderr-only, JSON remains valid.

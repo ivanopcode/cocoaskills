@@ -454,7 +454,11 @@ class TransactionEngine:
         """Refuse read-before-recovery callers without changing journal state."""
         lock.assert_held()
         with self._mutex, self._witness_scope(lock):
-            pending = self._journal_ids()
+            self.check_recovery_for_plan()
+
+    def check_recovery_for_plan(self) -> None:
+        """Inspect journal names without creating locks or authorizing any mutation."""
+        pending = self._journal_ids()
         if pending:
             raise TransactionError(
                 "transaction_recovery_required: unfinished publication; "

@@ -2940,3 +2940,30 @@ def test_canonical_namespace_rechecked_after_recovery(tmp_path, csk_home, monkey
     assert digest_path(context) == original
     assert lock.read_bytes() == previous_lock
     _assert_no_journal(csk_home)
+
+
+# Transaction-shaped names without a matching journal remain unowned in both read-only and applying calls.
+@pytest.mark.parametrize("stem", [".csk-txn-" + "a" * 32 + "-002", "ordinary"])
+@pytest.mark.parametrize("suffix", ["desired", "rollback"])
+def test_unjournaled_sidecar_names_refuse_without_changes(tmp_path, csk_home, suffix, stem):
+    project, cfg, _ = _basic_fixture(tmp_path, csk_home)
+    _install_ok(cfg)
+    root = project / ".agents/skills"
+    foreign = root / f"{stem}.{suffix}"
+    foreign.mkdir()
+    (foreign / "owner").write_bytes(b"unrelated")
+    context = digest_path(root / "review")
+    marker = root / "review" / ".csk-install.json"
+    marker_bytes = marker.read_bytes()
+    lock = (project / "Skillfile.lock.json").read_bytes()
+    for dry_run in (True, False):
+        refused = _install_failed(cfg, "source_ownership_unproven", dry_run=dry_run)
+        assert foreign.name in refused.errors[0]
+        assert (foreign / "owner").read_bytes() == b"unrelated"
+        assert digest_path(root / "review") == context and marker.read_bytes() == marker_bytes
+        assert (project / "Skillfile.lock.json").read_bytes() == lock
+        _assert_no_journal(csk_home)
+    (foreign / "owner").unlink()
+    foreign.rmdir()
+    _install_ok(cfg, dry_run=True)
+    _install_ok(cfg)

@@ -33,7 +33,8 @@ def _collect_scope_error(scope: str, errors: list[str]) -> Iterator[None]:
         detail = diagnostics.format_exception(exc) or diagnostics.format_transport_exception(exc)
         if detail is None:
             detail = terminal_text(sanitize_credentials(installer.failure_text(exc)))
-        errors.append(f"{terminal_text(scope)}: {detail}")
+        prefix = f"{terminal_text(scope)}: "
+        errors.append(prefix + detail.removeprefix(prefix))
 
 
 def audit_all(config: GlobalConfig, *, errors: list[str]) -> tuple[AuditReport, ...]:
@@ -50,12 +51,7 @@ def audit_all(config: GlobalConfig, *, errors: list[str]) -> tuple[AuditReport, 
 def audit_projects(config: GlobalConfig, *, alias: str | None = None, errors: list[str] | None = None) -> tuple[AuditReport, ...]:
     reports: list[AuditReport] = []
     for project in _selected_projects(config, alias):
-        try:
-            reports.extend(audit_project(config, project, errors=errors))
-        except (AuditError, manifest.ManifestError, installer.InstallError) as exc:
-            if errors is None:
-                raise
-            errors.append(f"{project.alias}: {exc}")
+        reports.extend(audit_project(config, project, errors=errors))
     return tuple(reports)
 
 
@@ -131,13 +127,7 @@ def _source_tools(config: GlobalConfig) -> transport.ToolProvider:
 
 
 def audit_global(config: GlobalConfig, *, errors: list[str] | None = None) -> tuple[AuditReport, ...]:
-    try:
-        global_manifest = global_install.load_manifest(config.path.parent)
-    except (global_install.GlobalInstallError, manifest.ManifestError) as exc:
-        if errors is None:
-            raise
-        errors.append(f"global: {exc}")
-        return ()
+    global_manifest = global_install.load_manifest(config.path.parent)
     with ExitStack() as stack:
         plans = installer._build_plans(config, global_manifest, use_cache=False, stack=stack)
         return _audit_each(plans, config, scope="global", errors=errors)
