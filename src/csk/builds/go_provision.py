@@ -316,10 +316,18 @@ def _trusted_host_go() -> Path | None:
             rb"go(1\.[0-9]+)\.(0|[1-9][0-9]*)(?:\r?\ntime [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?(?:\r?\n)?",
             evidence,
         )
-        if version is not None:
-            floor = toolchain.MINIMUM_GO_RELEASES.get(version[1].decode("ascii"))
-            if floor is not None and int(version[2]) >= int(floor.rsplit(".", 1)[1]):
-                return launcher
+        if version is None:
+            continue
+        floor = toolchain.MINIMUM_GO_RELEASES.get(version[1].decode("ascii"))
+        if floor is None:
+            continue
+        try:
+            patch = int(version[2])
+        except ValueError:
+            # The interpreter can impose a lower digit limit than the metadata byte budget.
+            continue
+        if patch >= int(floor.rsplit(".", 1)[1]):
+            return launcher
     return None
 
 

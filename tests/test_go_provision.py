@@ -599,3 +599,35 @@ def test_default_lock_wait_covers_download_and_preserves_operator_timeout(offlin
         assert acquired[0] > provision.DOWNLOAD_TIMEOUT
     else:
         assert acquired[0] == float(override)
+
+
+
+@pytest.mark.parametrize("shape", ["oversized", "directory", "fifo", "oversized-integer"])
+def test_unusable_host_metadata_yields_to_next_trusted_root(offline, monkeypatch, tmp_path, shape):
+    # An unreadable release witness only disqualifies that optional root; the next verified root stays usable.
+    import sys
+
+    home, _, _, downloads = offline
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    host_tree(first)
+    good = host_tree(second)
+    metadata = first / "VERSION"
+    if shape == "oversized":
+        metadata.write_bytes(b"x" * (toolchain.MAX_VERSION_OUTPUT + 1))
+    elif shape in ("directory", "fifo"):
+        metadata.unlink()
+        if shape == "directory":
+            metadata.mkdir()
+        else:
+            os.mkfifo(metadata)
+    else:
+        metadata.write_bytes(b"go1.26." + b"9" * 1000 + b"\n")
+    monkeypatch.setattr(provision, "HOST_ROOTS", (first, second))
+    original = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        assert provision.select(home, allow_download=False) == (good, False)
+    finally:
+        sys.set_int_max_str_digits(original)
+    assert downloads == [] and not home.exists()
