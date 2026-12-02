@@ -217,6 +217,46 @@ def test_openssh_preserves_operator_path_values(tmp_path: Path, directory: str) 
     assert f"globalknownhostsfile {policy.empty_known_hosts}" in lines
 
 
+@pytest.mark.parametrize("token", ["%h", "${HOME}"])
+@pytest.mark.parametrize("field", ["agent_socket", "known_hosts", "empty_known_hosts"])
+def test_ssh_command_refuses_expandable_paths(tmp_path: Path, token: str, field: str) -> None:
+    # Pinned -o values refuse token expansion before SSH runs or any files change.
+    from dataclasses import replace
+
+    root = tmp_path.resolve()
+    policy = git_admission.SSHPolicy(
+        wrapper=root / "wrapper", ssh=root / "ssh", expected_host=EXPECTED_HOST,
+        repository_path=EXPECTED_PATH, empty_config=root / "config",
+        known_hosts=root / "known hosts", empty_known_hosts=root / "empty",
+        agent_socket=root / "agent socket",
+    )
+    argv = [str(policy.wrapper), EXPECTED_HOST, f"git-upload-pack '{EXPECTED_PATH}'"]
+    assert git_admission.exact_ssh_command(policy, argv)[0] == str(policy.ssh)
+    bad = replace(policy, **{field: root / f"first {token}"})
+    with pytest.raises(git_admission.GitAdmissionError, match="SSH would expand the pinned path") as error:
+        git_admission.exact_ssh_command(bad, argv)
+    assert error.value.code == git_admission.IDENTITY_INVALID
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX operator symlinks")
+def test_operator_ssh_refuses_expandable_symlink_target(tmp_path: Path) -> None:
+    # A literal operator alias must not hide a token in its resolved target.
+    valid = _known_hosts(tmp_path / "first last")
+    alias = tmp_path / "alias"
+    alias.symlink_to(valid)
+    selected = git_admission.OperatorSSHCredentials(known_hosts=alias)
+    assert git_admission.validate_operator_ssh_credentials(selected).known_hosts == valid.resolve()
+    bad = valid.with_name("known%h")
+    valid.rename(bad)
+    alias.unlink()
+    alias.symlink_to(bad)
+    with pytest.raises(git_admission.GitAdmissionError, match="SSH would expand the pinned path") as error:
+        git_admission.validate_operator_ssh_credentials(selected)
+    assert error.value.code == git_admission.IDENTITY_INVALID
+    assert alias.readlink() == bad and bad.read_bytes() == b"fixture.test ssh-ed25519 AAAA\n"
+
+
 def test_operator_agent_pins_the_selected_identity(
     tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:

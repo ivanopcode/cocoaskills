@@ -52,7 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Concurrent installs now publish complete snapshots from private staging directories.
   Legacy runtime validation can read snapshots through a linked cache root. Garbage
   collection continues to preserve it. External repository SSH accepts POSIX agent
-  socket and known-hosts paths containing spaces.
+  socket and known-hosts paths containing spaces and refuses paths that OpenSSH
+  could expand to a different location.
 
 - Publish Skillfile and project ignore edits atomically and refuse linked files.
   Selective global installation stops when an unselected marker cannot be read.

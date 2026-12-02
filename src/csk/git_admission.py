@@ -435,11 +435,10 @@ def validate_operator_ssh_credentials(
         ("known_hosts", "SSH known hosts", "file"),
     ):
         path: Path | None = getattr(credentials, field)
-        if sys.platform == "win32" and path is not None:
-            _validate_windows_ssh_literal_path(path)
         if path is None:
             admitted[field] = None
             continue
+        _validate_ssh_literal_path(path)
         if kind == "socket" and os.name == "nt":
             if path != Path(_WINDOWS_SSH_AGENT_PIPE):
                 raise GitAdmissionError(
@@ -458,8 +457,7 @@ def validate_operator_ssh_credentials(
             raise GitAdmissionError(
                 IDENTITY_INVALID, f"{label} is unavailable"
             ) from exc
-        if sys.platform == "win32":
-            _validate_windows_ssh_literal_path(target)
+        _validate_ssh_literal_path(target)
         valid = (
             stat.S_ISSOCK(info.st_mode)
             if kind == "socket"
@@ -520,18 +518,18 @@ def ssh_endpoint(source: RepositorySource) -> tuple[str, str]:
     return host, path
 
 
-def _validate_windows_ssh_literal_path(path: Path) -> None:
+def _validate_ssh_literal_path(path: Path) -> None:
     if "%" in os.fspath(path) or "${" in os.fspath(path):
         raise GitAdmissionError(
             IDENTITY_INVALID,
-            "Windows SSH paths cannot contain '%' or '${': SSH would expand the pinned path",
+            "SSH paths cannot contain '%' or '${': SSH would expand the pinned path",
         )
 
 
 def _ssh_config_path(path: Path) -> str:
     value = os.fspath(path)
+    _validate_ssh_literal_path(path)
     if sys.platform == "win32":
-        _validate_windows_ssh_literal_path(path)
         value = value.replace("\\", "/")
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
