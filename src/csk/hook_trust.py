@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 from . import config, protocol_json, transactions
-from .locking import ManagerHomeLock
+from .locking import ManagerHomeLock, canonical_project_identity
 
 STATE_FILE = "hook-approvals.json"
 REVISION = "A-warning"
@@ -39,7 +39,7 @@ class Inspection:
 def canonical_file(path: Path) -> Path:
     if path.name not in FILES or path.parent.name != ".agents":
         raise ValueError("expected a project .agents/env.sh or .agents/env.ps1")
-    return path.parent.parent.resolve() / ".agents" / path.name
+    return Path(canonical_project_identity(path.parent.parent)) / ".agents" / path.name
 
 
 def _linked(info: os.stat_result) -> bool:
@@ -111,6 +111,19 @@ def _read_posix(path: Path, *, protected: bool) -> bytes:
     return data
 
 
+def _stored_root(root: Path) -> Path:
+    # Older records preserved the caller's casing. Only a provably link-free
+    # path may gain a different spelling: a newly planted symlink must never
+    # transfer an existing grant to the directory it now points at.
+    try:
+        for ancestor in (root, *root.parents):
+            if _linked(ancestor.lstat()):
+                return root
+    except (FileNotFoundError, NotADirectoryError):
+        return root
+    return Path(canonical_project_identity(root))
+
+
 def records(home: Path) -> dict[str, Record]:
     path = _state_path(home)
     try:
@@ -130,19 +143,28 @@ def records(home: Path) -> dict[str, Record]:
     if not isinstance(raw, dict) or set(raw) != {"approvals"} or not isinstance(raw["approvals"], list):
         raise ValueError(f"invalid shell-hook approval state: {path}")
     result: dict[str, Record] = {}
+    physical_roots: dict[str, Path] = {}
     for item in raw["approvals"]:
         if not isinstance(item, dict) or set(item) != {"path", "sha256", "approved_by", "approved_at"}:
             raise ValueError(f"invalid shell-hook approval record: {path}")
         name, digest, by, at = item["path"], item["sha256"], item["approved_by"], item["approved_at"]
         if (not isinstance(name, str) or not Path(name).is_absolute()
                 or Path(name).name not in FILES or Path(name).parent.name != ".agents"
-                or os.path.normpath(name) != name or name in result
+                or os.path.normpath(name) != name
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or by not in ("manager", "operator") or not isinstance(at, str)
                 or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", at)):
             raise ValueError(f"invalid shell-hook approval record: {path}")
         datetime.fromisoformat(at.replace("Z", "+00:00"))
-        result[name] = Record(name, digest, by, at)
+        recorded = Path(name)
+        root = recorded.parent.parent
+        key = str(root)
+        if key not in physical_roots:
+            physical_roots[key] = _stored_root(root)
+        canonical = str(physical_roots[key] / ".agents" / recorded.name)
+        if canonical in result:
+            raise ValueError(f"ambiguous shell-hook approvals for {canonical}")
+        result[canonical] = Record(canonical, digest, by, at)
     return result
 
 
@@ -232,6 +254,15 @@ def stage_manager_records(home: Path, project: Path, staged_project: Path, desti
 
 
 def status_files(home: Path, project: Path, approvals: dict[str, Record]) -> tuple[dict[str, str], ...]:
+    # A registered project can disappear or acquire a nondirectory ancestor.
+    # Its project status already reports that condition. An obstruction inside
+    # a live project or an access failure is a different diagnostic.
+    try:
+        directory = project.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return ()
+    if not stat.S_ISDIR(directory.st_mode):
+        return ()
     rows = []
     for name in FILES:
         path = canonical_file(project / ".agents" / name)

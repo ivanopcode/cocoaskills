@@ -105,13 +105,13 @@ def test_approval_lifecycle_and_status(tmp_path, monkeypatch, capsys):
     assert approved.record.sha256 in capsys.readouterr().out
     assert cli.main(["status", "demo", "--check", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"] == [
-        {"path": str(path), "approved_by": "operator", "state": "approved"}]
+        {"path": str(hook_trust.canonical_file(path)), "approved_by": "operator", "state": "approved"}]
     path.write_bytes(b"changed")
     assert cli.main(["status", "demo", "--check", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "shell_hook_env_changed"
     path.unlink()
     assert cli.main(["hook", "approve", str(path)]) == 2
-    assert hook_trust.records(home)[str(path)] == approved.record
+    assert hook_trust.records(home)[str(hook_trust.canonical_file(path))] == approved.record
     assert cli.main(["status", "demo", "--check"]) == 1
     assert cli.main(["hook", "revoke", str(path)]) == 0
     assert cli.main(["hook", "revoke", str(path)]) == 0
@@ -191,3 +191,108 @@ def test_unsafe_fragments_or_approval_state(tmp_path, monkeypatch, capsys, kind)
     assert cli.main(["hook", "approve", str(path)]) == 2
     assert "error:" in capsys.readouterr().err
     assert state.read_bytes() == previous
+
+
+# Failed staging cannot grant authority to unpublished project bytes or materialize an approval file.
+def test_failed_install_keeps_staged_approvals_private(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    original = hook_trust.stage_manager_records
+
+    def fail_after_staging(home, project, staged, destination):
+        original(home, project, staged, destination)
+        assert destination.is_file()
+        raise OSError("approval staging interrupted")
+
+    monkeypatch.setattr(hook_trust, "stage_manager_records", fail_after_staging)
+    assert cli.main(["install", "demo"]) != 0
+    assert "approval staging interrupted" in capsys.readouterr().err
+    assert not (home / hook_trust.STATE_FILE).exists()
+    assert all(not (project / ".agents" / name).exists() for name in hook_trust.FILES)
+
+
+# Windows approval reads may admit ordinary read grants, but never another principal's write rights.
+@pytest.mark.parametrize("other_access", ["read", "write"])
+def test_windows_approval_dacl(monkeypatch, other_access):
+    from csk.builds import cache_windows as native
+
+    manager = "S-1-5-21-100"
+    mask = native._GENERIC_READ if other_access == "read" else native._GENERIC_WRITE
+    snapshot = native._SecuritySnapshot(manager, True, False, (
+        native._Ace(native._ACCESS_ALLOWED_ACE_TYPE, 0, native._GENERIC_ALL, manager),
+        native._Ace(native._ACCESS_ALLOWED_ACE_TYPE, 0, mask, "S-1-5-21-200"),
+    ))
+    monkeypatch.setattr(native, "_current_user_sid", lambda: manager)
+    monkeypatch.setattr(native, "_security_snapshot", lambda handle: snapshot)
+    if other_access == "write":
+        with pytest.raises(native._UntrustedState, match="hook-approvals.json grants mutation"):
+            native._validate_manager_home_security(None, required_access=native._READ_CONTROL, label=hook_trust.STATE_FILE)
+    else:
+        native._validate_manager_home_security(None, required_access=native._READ_CONTROL, label=hook_trust.STATE_FILE)
+
+
+# The file system decides whether two project spellings name one grant or two distinct grants.
+@pytest.mark.parametrize("historical", [False, True])
+def test_physical_project_spelling(tmp_path, historical):
+    home = tmp_path / "home"
+    project = tmp_path / "Project"
+    project.mkdir()
+    script = fragments(project)
+    alias = tmp_path / "project" / ".agents" / "env.sh"
+    original = hook_trust.mutate(home, script, revoke=False)
+    if alias.exists() and alias.samefile(script):
+        if historical:
+            state = home / hook_trust.STATE_FILE
+            raw = json.loads(state.read_bytes())
+            raw["approvals"][0]["path"] = str(alias)
+            state.write_text(json.dumps(raw))
+        assert hook_trust.inspect_file(home, alias).record == original
+        assert hook_trust.mutate(home, alias, revoke=False) == original
+        assert len(hook_trust.records(home)) == 1
+        assert hook_trust.mutate(home, alias, revoke=True) == original
+        assert hook_trust.inspect_file(home, script).diagnostic == "shell_hook_env_unapproved"
+    else:
+        alias.parent.mkdir(parents=True)
+        alias.write_bytes(script.read_bytes())
+        assert hook_trust.inspect_file(home, alias).diagnostic == "shell_hook_env_unapproved"
+        assert hook_trust.mutate(home, alias, revoke=False) != original
+        assert len(hook_trust.records(home)) == 2
+        assert hook_trust.mutate(home, alias, revoke=True)
+        assert hook_trust.inspect_file(home, script).record == original
+
+
+# Contradictory historical grants must fail without silently choosing or rewriting either grant.
+def test_duplicate_physical_grants_refused(tmp_path):
+    home = tmp_path / "home"
+    project = tmp_path / "Project"
+    project.mkdir()
+    path = fragments(project)
+    alias = tmp_path / "project" / ".agents" / path.name
+    hook_trust.mutate(home, path, revoke=False)
+    state = home / hook_trust.STATE_FILE
+    raw = json.loads(state.read_bytes())
+    alternative = str(alias) if alias.exists() and alias.samefile(path) else str(hook_trust.canonical_file(path))
+    raw["approvals"].append(dict(raw["approvals"][0], path=alternative, sha256="a"*64))
+    state.write_text(json.dumps(raw))
+    before = state.read_bytes()
+    with pytest.raises(ValueError, match="ambiguous shell-hook approvals"):
+        hook_trust.mutate(home, path, revoke=True)
+    assert state.read_bytes() == before
+
+
+# Replacing an originally real project root with a symlink cannot transfer its old approval.
+def test_old_project_symlink_never_retargets_grant(tmp_path):
+    home = tmp_path / "home"
+    project = tmp_path / "original"
+    project.mkdir()
+    original = fragments(project)
+    other = tmp_path / "other"
+    other.mkdir()
+    target = fragments(other)
+    hook_trust.mutate(home, original, revoke=False)
+    project.rename(tmp_path / "retired")
+    try:
+        project.symlink_to(other, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    assert hook_trust.inspect_file(home, target).diagnostic == "shell_hook_env_unapproved"
+    assert hook_trust.inspect_file(home, original).diagnostic == "shell_hook_env_unapproved"

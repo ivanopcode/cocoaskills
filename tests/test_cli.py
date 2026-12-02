@@ -517,7 +517,10 @@ def test_cli_bare_status_uses_current_project(monkeypatch, tmp_path, csk_home, s
     captured = capsys.readouterr()
 
     assert code == 0
-    assert captured.err == ""
+    assert captured.err == (
+        "warning: security_posture_permissive: set security_posture: hardened in the machine "
+        "configuration to adopt the hardened defaults (requires a newer configuration schema).\n"
+    )
     assert "Project app" in captured.out
 
 
