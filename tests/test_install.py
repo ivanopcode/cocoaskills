@@ -92,6 +92,21 @@ def _host_native_target() -> build_toolchain.NativeTarget:
     return build_toolchain.NativeTarget(goos=goos, goarch=goarch, tuning=tuning)
 
 
+def _without_managed_go(monkeypatch: pytest.MonkeyPatch) -> str:
+    import platform
+    import sys
+
+    # Preserve the real platform gate and make both POSIX and explicit-only hosts offline.
+    monkeypatch.delenv("CSK_GO", raising=False)
+    monkeypatch.delenv("GOROOT", raising=False)
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
+    if sys.platform in {"darwin", "linux"} and platform.machine().lower() in {
+        "amd64", "x86_64", "arm64", "aarch64",
+    }:
+        return "go-v1 go_toolchain_missing: no sealed Go toolchain is available"
+    return "go-v1 go_toolchain_missing: set CSK_GO or GOROOT on this platform"
+
+
 def _stub_trusted_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
     host = _host_native_target()
 
@@ -1192,6 +1207,7 @@ def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
     watched = (project, csk_home, skills_root, Path.home())
     before = _filesystem_state(watched)
 
+    missing_go = _without_managed_go(monkeypatch)
     result = installer.install(
         cfg,
         options=installer.InstallOptions(dry_run=True),
@@ -1199,12 +1215,7 @@ def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
 
     after = _filesystem_state(watched)
     assert result.status == "failed"
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not any("(planned)" in message for message in result.messages)
     assert before == after
@@ -1247,14 +1258,10 @@ def test_real_install_requires_build_toolchain_before_mutation(
     cfg = make_config(csk_home, skills_root, project)
     set_path_with_git_without_go(monkeypatch, tmp_path)
 
+    missing_go = _without_managed_go(monkeypatch)
     result = installer.install(cfg)[0]
 
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not (project / ".agents").exists()
     assert not (csk_home / "build-cache").exists()

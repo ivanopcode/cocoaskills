@@ -546,13 +546,13 @@ a configuration it cannot load. `--all-os` includes every supported OS. See
 - `pytest` and `pytest-xdist` run the test suite. Run `uv run pytest -q` for the
   full suite or focused test paths; temporary output belongs under `.temp/` or
   an external short-lived temp directory.
-- `Go` собирает команды `go-v1` выбранным оператором `go` из `PATH`;
-  проверьте его командой `go version`. Квалифицированы семейства 1.26 (от
+- На macOS и Linux (amd64, arm64) csk проверяет и устанавливает Go 1.27.3
+  для сборки навыков. Параметр `CSK_NO_AUTO_TOOLCHAIN=1` отключает загрузку.
+  Для собственной установки задайте абсолютный `CSK_GO` или `GOROOT`.
+  На Windows явный выбор обязателен. Квалифицированы семейства 1.26 (от
   1.26.10) и 1.27 (от 1.27.3). Более ранние и prerelease-версии этих семейств
   отклоняются с `insecure_go_release`, семейства 1.25 и старше — с
-  `unsupported_go_family`. Строка `remediation:` предлагает поставить Go
-  1.27.3 или новее первым в `PATH`: например, `go = "1.27.3"` в проектном
-  `.mise.toml` либо `brew upgrade go`. Порог нужен для исправленной проверки
+  `unsupported_go_family`. Порог нужен для исправленной проверки
   TLS-сертификатов: собранные CLI включают стандартную библиотеку выбранного Go.
   Новая версия тулчейна меняет cache key; следующая установка или обновление
   пересобирает CLI. Семейства новее 1.27 принимаются с предупреждением;

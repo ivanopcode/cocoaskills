@@ -4852,6 +4852,7 @@ def _plan_and_publish_schema2(
             ),
             cache_backend=cache_backend,
             occupied=script_owners,
+            allow_download=not dry_run,
             audit=hook,
         )
         provider_identities = {
@@ -5652,6 +5653,7 @@ def plan_schema2_local_builds(
     cache_backend: build_cache.BuildCacheBackend,
     occupied: Mapping[str, str],
     audit: Callable[[tuple[build_planner.BuildProvider, ...]], None],
+    allow_download: bool = False,
     read_only: bool = False,
 ) -> tuple[build_planner.BuildPlan, ...]:
     """Plan local builds with the source-audit hook first.
@@ -5683,6 +5685,7 @@ def plan_schema2_local_builds(
             forbidden_roots=forbidden_roots,
             cache_backend=cache_backend,
             audit=audit,
+            allow_toolchain_download=allow_download,
             read_only_preflight=read_only,
         )
     except build_planner.BuildPlanningError as exc:

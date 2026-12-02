@@ -21,6 +21,8 @@ from conftest import (
     write_skillfile,
 )
 
+from test_install import _without_managed_go
+
 from csk import cli, config, global_bins, global_install, installer, shims
 from csk.audit import pipeline as audit_pipeline
 from csk.builds import planner as build_planner
@@ -793,6 +795,7 @@ def test_global_dry_run_missing_go_fails_whole_plan_without_mutation(
     watched = (project, csk_home, skills_root, Path.home())
     before = _filesystem_state(watched)
 
+    missing_go = _without_managed_go(monkeypatch)
     result = global_install.install(
         cfg,
         options=installer.InstallOptions(dry_run=True),
@@ -800,12 +803,7 @@ def test_global_dry_run_missing_go_fails_whole_plan_without_mutation(
 
     after = _filesystem_state(watched)
     assert result.status == "failed"
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not any("(planned)" in message for message in result.messages)
     assert before == after
@@ -1355,14 +1353,10 @@ def test_global_real_install_requires_toolchain_for_active_builds_atomically(
     )
     set_path_with_git_without_go(monkeypatch, tmp_path)
 
+    missing_go = _without_managed_go(monkeypatch)
     result = global_install.install(cfg)
 
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not (csk_home / "global" / "skills" / "skill-build").exists()
     assert not (csk_home / "global" / "skills" / "skill-plain").exists()

@@ -949,7 +949,11 @@ def _add_global(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         action="store_true",
         help="print machine-readable JSON instead of the table",
     )
-    install = global_sub.add_parser("install", help="install global skills")
+    go_help = (
+        "Go builds use CSK_GO or GOROOT, then a verified manager toolchain. "
+        "Set CSK_NO_AUTO_TOOLCHAIN=1 to disable downloading the pinned Go release."
+    )
+    install = global_sub.add_parser("install", help="install global skills", epilog=go_help)
     install.add_argument("--dry-run", action="store_true", help="validate without modifying files")
     install.add_argument("--verbose", action="store_true", help="print detailed progress")
     install.add_argument("--strict-tags", action="store_true", help="fail if a tag was locally moved to another commit")
@@ -964,7 +968,9 @@ def _add_global(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     _add_build_ssh_arguments(install)
     update = global_sub.add_parser("update", help="fetch global skill source repositories")
     _add_global_only_argument(update)
-    upgrade = global_sub.add_parser("upgrade", help="fetch global skill sources, then install")
+    upgrade = global_sub.add_parser(
+        "upgrade", help="fetch global skill sources, then install", epilog=go_help,
+    )
     upgrade.add_argument("--dry-run", action="store_true", help="validate install without modifying installed files")
     upgrade.add_argument("--verbose", action="store_true", help="print detailed progress")
     upgrade.add_argument("--strict-tags", action="store_true", help="fail if a tag was locally moved to another commit")

@@ -1,0 +1,381 @@
+"""Select the operator's Go executable or publish a verified official distribution."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import platform
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import IO, BinaryIO
+from urllib.parse import urlsplit
+
+from .. import locking, protocol_json
+from . import toolchain
+
+VERSION = "1.27.3"
+# The published archive SHA-256 values are listed at https://go.dev/dl/#go1.27.3.
+DIGESTS = {
+    "darwin-amd64": "b6f8e931e4ab497fcde6da8ae4499a58f9d258e55c8a80824a516eae5950a750",
+    "darwin-arm64": "dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2",
+    "linux-amd64": "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40",
+    "linux-arm64": "a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49",
+}
+RECEIPT = ".csk-tool-receipt.json"
+MAX_ARCHIVE = 256 << 20
+MAX_EXPANDED = 2 << 30
+MAX_ENTRIES = 100_000
+
+
+@dataclass(frozen=True)
+class Pin:
+    platform: str
+    sha256: str
+
+    @property
+    def url(self) -> str:
+        system, arch = self.platform.split("-")
+        return f"https://go.dev/dl/go{VERSION}.{system}-{arch}.tar.gz"
+
+
+def _native_pin() -> Pin | None:
+    arch = {
+        "amd64": "amd64",
+        "x86_64": "amd64",
+        "arm64": "arm64",
+        "aarch64": "arm64",
+    }.get(platform.machine().lower())
+    key = f"{sys.platform}-{arch}"
+    digest = DIGESTS.get(key)
+    return Pin(key, digest) if digest else None
+
+
+class _OfficialRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        expected = urlsplit(req.full_url).path.rsplit("/", 1)[-1]
+        if newurl != f"https://dl.google.com/go/{expected}":
+            raise ValueError("unexpected toolchain download redirect")
+        return urllib.request.Request(newurl)
+
+
+def _download(pin: Pin, output: BinaryIO) -> None:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _OfficialRedirect()
+    )
+    deadline = time.monotonic() + 180
+    size = 0
+    with opener.open(pin.url, timeout=20) as response:
+        length = response.headers.get("Content-Length")
+        for chunk in iter(lambda: response.read(1 << 20), b""):
+            size += len(chunk)
+            if size > MAX_ARCHIVE or time.monotonic() > deadline:
+                raise ValueError("toolchain archive exceeds download limit")
+            output.write(chunk)
+        if length is not None and size != int(length):
+            raise ValueError("incomplete toolchain download")
+
+
+def _regular(path: Path, *, mode: int | None = None) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"toolchain file is not a private regular file: {path}")
+    if mode is not None and (
+        info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode
+    ):
+        raise ValueError(f"toolchain file is not sealed: {path}")
+    return info
+
+
+def _digest_file(path: Path) -> str:
+    before = _regular(path)
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        if not os.path.samestat(before, os.fstat(descriptor)):
+            raise ValueError("toolchain file changed")
+        result = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = os.fstat(descriptor)
+    if not os.path.samestat(after, path.lstat()) or (
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise ValueError("toolchain file changed")
+    return result
+
+
+def _extract(archive: BinaryIO, platform_dir: Path) -> None:
+    members: set[str] = set()
+    expanded = 0
+    with tarfile.open(fileobj=archive, mode="r:gz") as tar:
+        for member in tar:
+            name = member.name
+            parts = name.split("/")
+            if (
+                parts[0] != "go"
+                or any(x in ("", ".", "..") for x in parts)
+                or "\\" in name
+            ):
+                raise ValueError(f"invalid Go archive member: {name!r}")
+            if (
+                name in members
+                or len(members) >= MAX_ENTRIES
+                or member.issparse()
+                or member.type
+                not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+            ):
+                raise ValueError(
+                    f"unsupported or duplicate Go archive member: {name!r}"
+                )
+            members.add(name)
+            expanded += member.size
+            if member.size < 0 or expanded > MAX_EXPANDED:
+                raise ValueError("Go archive exceeds extraction limit")
+            target = platform_dir.joinpath(*parts)
+            # mkdir(parents=True) gives implicit ancestors the ambient umask.
+            # Make every stored directory private, even if the tar omits its header.
+            directory = platform_dir
+            for component in parts if member.isdir() else parts[:-1]:
+                directory /= component
+                directory.mkdir(mode=0o700, exist_ok=True)
+            if member.isdir():
+                continue
+            payload = tar.extractfile(member)
+            if payload is None:
+                raise ValueError("Go archive regular file has no payload")
+            with payload, target.open("xb") as handle:
+                shutil.copyfileobj(payload, handle, 1 << 20)
+            if target.stat().st_size != member.size:
+                raise ValueError("incomplete Go archive member")
+            target.chmod(0o500 if member.mode & 0o111 else 0o400)
+
+
+def _dir(path: Path, *, private: bool = False) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0)):
+        raise ValueError(f"toolchain path is not a real directory: {path}")
+    if private and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError(f"toolchain store must be owned and private: {path}")
+
+
+def _store_parent(home: Path, *, create: bool) -> Path | None:
+    # Home may be rooted at a system alias, but every manager-owned component is literal.
+    path = home
+    try:
+        _dir(home)
+        info = home.lstat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError(
+                f"Go provisioning needs an owned manager home without shared write access: {home}"
+            )
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    for part in ("tools", "store", "go", VERSION):
+        path /= part
+        if create:
+            path.mkdir(mode=0o700, exist_ok=True)
+        try:
+            _dir(path, private=True)
+        except FileNotFoundError:
+            if create:
+                raise
+            return None
+    return path
+
+
+def _receipt(pin: Pin, launcher_digest: str) -> dict[str, str]:
+    return {
+        "schema": "csk-go-toolchain/1",
+        "version": VERSION,
+        "platform": pin.platform,
+        "archive_url": pin.url,
+        "archive_sha256": pin.sha256,
+        "launcher_sha256": launcher_digest,
+    }
+
+
+def _existing(home: Path, pin: Pin) -> Path | None:
+    parent = _store_parent(home, create=False)
+    if parent is None:
+        return None
+    entry = parent / pin.platform
+    try:
+        _dir(entry, private=True)
+    except FileNotFoundError:
+        return None
+    goroot = entry / "go"
+    _dir(goroot, private=True)
+    _dir(goroot / "bin", private=True)
+    launcher = goroot / "bin" / "go"
+    _regular(launcher, mode=0o500)
+    receipt_path = entry / RECEIPT
+    _regular(receipt_path, mode=0o400)
+    raw = protocol_json.read_bytes(
+        receipt_path, maximum=16 << 10, follow_symlinks=False
+    )
+    if protocol_json.loads(raw) != _receipt(pin, _digest_file(launcher)):
+        raise ValueError(
+            "sealed Go receipt or launcher disagrees with its official release pin"
+        )
+    if not os.access(launcher, os.X_OK):
+        raise ValueError("sealed Go launcher is not executable")
+    return launcher
+
+
+def _physical_home(home: Path) -> Path:
+    # A stable operator-configured link to the home is supported by the lock.
+    # An absent home is eligible for first use, while a dangling home link is not.
+    if home.is_symlink() and not home.is_dir():
+        raise ValueError("the linked Go provisioning home is unavailable")
+    return Path(locking.canonical_manager_home_identity(home))
+
+
+def _publish(
+    home: Path, configured_home: Path, pin: Pin, guard: locking.ManagerHomeLock
+) -> Path:
+    guard.assert_held()
+    if Path(guard.home_identity) != home or _physical_home(configured_home) != home:
+        raise ValueError("Go provisioning home changed before publication")
+    winner = _existing(home, pin)
+    if winner is not None:
+        return winner
+    parent = _store_parent(home, create=True)
+    assert parent is not None
+    with tempfile.TemporaryDirectory(prefix=".csk-go-", dir=parent) as temporary:
+        work = Path(temporary)
+        staged = work / "entry"
+        staged.mkdir(mode=0o700)
+        with (work / "archive").open("w+b") as archive:
+            _download(pin, archive)
+            archive.seek(0)
+            if hashlib.file_digest(archive, "sha256").hexdigest() != pin.sha256:
+                raise toolchain.ToolchainError(
+                    "toolchain_provisioning_digest_mismatch", pin.platform
+                )
+            archive.seek(0)
+            _extract(archive, staged)
+        launcher = staged / "go" / "bin" / "go"
+        if not os.access(launcher, os.X_OK):
+            raise ValueError("official Go archive lacks its executable launcher")
+        (staged / "go").chmod(0o700)
+        (staged / RECEIPT).write_text(
+            json.dumps(_receipt(pin, _digest_file(launcher))) + "\n", encoding="utf-8"
+        )
+        (staged / RECEIPT).chmod(0o400)
+        guard.assert_held()
+        if _physical_home(configured_home) != home:
+            raise ValueError("Go provisioning home changed during publication")
+        staged.rename(parent / pin.platform)
+    selected = _existing(home, pin)
+    assert selected is not None
+    return selected
+
+
+def select(home: Path, *, allow_download: bool) -> tuple[Path, bool]:
+    """Return a selected launcher and whether it came from the verified manager store."""
+    explicit, goroot = os.environ.get("CSK_GO"), os.environ.get("GOROOT")
+    if explicit or goroot:
+        name = "go.exe" if os.name == "nt" else "go"
+        go = Path(explicit) if explicit else Path(goroot or "") / "bin" / name
+        if not go.is_absolute() or (goroot and not Path(goroot).is_absolute()):
+            raise toolchain.ToolchainError(
+                "untrusted_go_executable", "the explicit Go path must be absolute"
+            )
+        try:
+            if goroot and go.resolve() != (Path(goroot) / "bin" / name).resolve():
+                raise toolchain.ToolchainError(
+                    "toolchain_executable_mismatch", "CSK_GO and GOROOT disagree"
+                )
+            if not go.is_file() or not os.access(go, os.X_OK):
+                raise toolchain.ToolchainError(
+                    "go_toolchain_missing",
+                    "the explicitly selected Go executable is unavailable",
+                )
+        except (OSError, RuntimeError) as exc:
+            if isinstance(exc, toolchain.ToolchainError):
+                raise
+            raise toolchain.ToolchainError(
+                "untrusted_go_executable", "cannot inspect the explicit Go selection"
+            ) from exc
+        return go, False
+    pin = _native_pin()
+    if pin is None:
+        raise toolchain.ToolchainError(
+            "go_toolchain_missing", "set CSK_GO or GOROOT on this platform"
+        )
+    try:
+        physical = _physical_home(home)
+        existing = _existing(physical, pin)
+        if existing is not None:
+            if _physical_home(home) != physical:
+                raise ValueError("Go provisioning home changed during lookup")
+            return existing, True
+        if not allow_download or os.environ.get("CSK_NO_AUTO_TOOLCHAIN") == "1":
+            raise toolchain.ToolchainError(
+                "go_toolchain_missing", "no sealed Go toolchain is available"
+            )
+        held = locking.held_manager_home_lock(home)
+        if held is not None:
+            return _publish(physical, home, pin, held), True
+        with locking.ManagerHomeLock(home) as guard:
+            return _publish(physical, home, pin, guard), True
+    except (
+        OSError,
+        ValueError,
+        tarfile.TarError,
+        EOFError,
+        http.client.HTTPException,
+        locking.LockError,
+    ) as exc:
+        raise toolchain.ToolchainError(
+            "toolchain_provisioning_failed", str(exc)
+        ) from exc
+
+
+def configure(
+    config: toolchain.ToolchainConfig,
+    home: Path,
+    *,
+    allow_download: bool,
+    expected: Path | None = None,
+) -> toolchain.ToolchainConfig:
+    selected, managed = select(home, allow_download=allow_download)
+    if expected is not None:
+        try:
+            same_path = selected.resolve(strict=True) == expected.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise toolchain.ToolchainError(
+                "toolchain_executable_mismatch", "planned Go selection is unavailable"
+            ) from exc
+        if not same_path:
+            raise toolchain.ToolchainError(
+                "toolchain_executable_mismatch", "planned Go selection changed"
+            )
+    forbidden = config.forbidden_roots if managed else (home, *config.forbidden_roots)
+    root = os.environ.get("GOROOT")
+    goroot = selected.parent.parent if managed else Path(root) if root else None
+    return replace(
+        config,
+        go_executable=selected,
+        goroot=goroot,
+        forbidden_roots=forbidden,
+        provisioning_home=home,
+    )

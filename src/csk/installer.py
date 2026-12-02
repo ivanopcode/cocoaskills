@@ -1248,6 +1248,7 @@ def _install_project_once(
                 build_planner.plan_builds(
                     build_providers,
                     manager_home=config.path.parent,
+                    allow_toolchain_download=not options.dry_run,
                     operator_search_path=operator_search_path,
                     go_future_families=config_module.resolve_go_future_families(
                         config.builds
@@ -2484,27 +2485,18 @@ def _publish_external_builds(
             tempfile.TemporaryDirectory(prefix="csk-external-build-operation-")
         )
     )
-    session = stack.enter_context(
-        build_toolchain.establish_toolchain(
-            build_toolchain.ToolchainConfig(
-                private_base=private_base,
-                operator_search_path=operator_search_path,
-                forbidden_roots=tuple(
-                    path
-                    for path in (
-                        config.path.parent,
-                        project_root,
-                        config.skills_root,
-                        *(node.repo for node in nodes),
-                    )
-                    if path.exists()
-                ),
-                go_future_families=config_module.resolve_go_future_families(
-                    config.builds
-                ),
-            )
-        )
+    toolchain_config = build_toolchain.ToolchainConfig(
+        private_base=private_base,
+        operator_search_path=operator_search_path,
+        forbidden_roots=tuple(
+            path for path in (project_root, config.skills_root, *(node.repo for node in nodes))
+            if path.exists()
+        ),
+        go_future_families=config_module.resolve_go_future_families(config.builds),
+        provisioning_home=config.path.parent,
+        allow_toolchain_download=not dry_run,
     )
+    session = stack.enter_context(build_toolchain.establish_toolchain(toolchain_config))
     compiler = build_repository_pipeline.ExistingGoV1Session(session)
     store = build_repository_pipeline.DiskProtectedStore(
         config.path.parent / "external-builds"
@@ -3250,30 +3242,22 @@ def _build_private_misses(
         )
     selected_executable = next(iter(selected_executables))
     assert selected_executable is not None
-    forbidden = tuple(
-        path
-        for path in (
-            config.path.parent,
-            *operation_roots,
-            config.skills_root,
-            *(node.repo for node in nodes),
-            *(provider.snapshot.path for provider in providers),
-        )
-        if path.exists()
-    )
-    session = stack.enter_context(
-        build_toolchain.establish_toolchain(
-            build_toolchain.ToolchainConfig(
-                private_base=private_base,
-                operator_search_path=operator_search_path,
-                forbidden_roots=forbidden,
-                go_executable=selected_executable,
-                go_future_families=config_module.resolve_go_future_families(
-                    config.builds
-                ),
+    toolchain_config = build_toolchain.ToolchainConfig(
+        private_base=private_base,
+        operator_search_path=operator_search_path,
+        forbidden_roots=tuple(
+            path
+            for path in (
+                *operation_roots, config.skills_root, *(node.repo for node in nodes),
+                *(provider.snapshot.path for provider in providers),
             )
-        )
+            if path.exists()
+        ),
+        go_future_families=config_module.resolve_go_future_families(config.builds),
+        provisioning_home=config.path.parent,
+        go_executable=selected_executable,
     )
+    session = stack.enter_context(build_toolchain.establish_toolchain(toolchain_config))
     for plan in plans:
         if isinstance(plan.input, build_metadata.SourceAwareBuildInput):
             if not allow_source_aware:

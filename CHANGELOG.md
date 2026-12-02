@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Go-built skills can provision the pinned official Go 1.27.3 toolchain on macOS and
+  Linux (arm64 and amd64). Use `CSK_GO` or `GOROOT` to select an installation and
+  `CSK_NO_AUTO_TOOLCHAIN=1` to prohibit downloads.
+
 - csk can initialize, install and inspect projects before creating a machine configuration.
   Configuration writes create a validated schema-1 file on first use. The optional
   `csk bootstrap` uses the skills directory beside the config file by default.

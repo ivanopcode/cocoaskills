@@ -625,6 +625,7 @@ def _install_once(
                 build_planner.plan_builds(
                     build_providers,
                     manager_home=csk_home,
+                    allow_toolchain_download=not options.dry_run,
                     operator_search_path=operator_search_path,
                     go_future_families=config_module.resolve_go_future_families(
                         config.builds

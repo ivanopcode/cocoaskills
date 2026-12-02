@@ -1410,3 +1410,18 @@ values (`--token-file`, `--token-env`, `--token-source`) remain absent from erro
 and diagnostic output; successful `config build-https list` may show NAME.
 
 В проверках MCP-зависимостей запись Codex с `enabled = false` считается отключённой. При согласовании запуска через менеджер пакетов csk показывает аргументы и сообщает, что не может проверить запускаемую программу. Проверенные рецепты `npx` и `uvx` по-прежнему требуют согласия.
+
+## Go toolchain selection
+
+Both Go build drivers use an absolute launcher. An explicit `CSK_GO` executable or
+`GOROOT` directory takes precedence and must pass the existing native executable,
+Go family and toolchain fingerprint checks. If both variables are set they must identify
+the same executable. Package content and the caller's PATH cannot select the launcher.
+
+On macOS and Linux (amd64 and arm64), csk can download the official Go 1.27.3
+archive when no explicit selection or validated stored toolchain exists. It verifies
+the entire archive digest before extraction. The manager publishes the toolchain at
+`<csk-home>/tools/store/go/1.27.3/<os>-<arch>/go` alongside a private csk receipt.
+`CSK_NO_AUTO_TOOLCHAIN=1` disables the download and still allows a validated stored
+installation. Status and dry runs only inspect existing selections. Windows uses an
+explicit installation.
