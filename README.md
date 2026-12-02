@@ -492,6 +492,8 @@ csk cache prune --keep-last 3 --older-than 14d --dry-run --json
 csk gc                              # Очищает кэш и runtime; код 1 при незавершённой очистке snapshot
 ```
 
+В строгом режиме аудит блокирует установку, если лимит размера файла, числа находок или размера запроса оставил проверку неполной. Это действует и при `audit.fail_on=off`. В рекомендательном режиме выводится предупреждение.
+
 Installed runtime trees are read-only on POSIX; Windows permissions are unchanged.
 `runtime_tree_modified` identifies foreign entries and prints an explicit removal
 command. CPython bytecode caches of a skill's own modules in its runtime or

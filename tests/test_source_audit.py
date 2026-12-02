@@ -3039,3 +3039,28 @@ def test_dry_run_uses_real_pin_and_staged_report(tmp_path: Path) -> None:
     before = path.read_bytes()
     assert source_audit.validate_stored_report(**lookup).decision == Decision.ALLOW
     assert path.read_bytes() == before and not audit_trust.trust_path(staging, content).exists()
+
+
+# U6-p16: source admission recomputes incomplete collection after a stored advisory verdict.
+@pytest.mark.parametrize("witness", ["finding-limit", "text-limit", "request-size"])
+def test_stored_coverage_limits_refuse_strict_off(tmp_path, witness):
+    from csk.audit import detectors, secret_values
+
+    finding = {
+        "finding-limit": secret_values.finding_limit("fixture"),
+        "text-limit": detectors._opaque_finding("fixture", "scan skipped: size exceeds text limit"),
+        "request-size": audit_pipeline._too_large_finding(2, 1),
+    }[witness]
+    policy = _policy(fail_on="off")
+    _, home, package, content, _ = _recorded(tmp_path, decision=Decision.WARN, findings=(finding,), policy=policy)
+    def check(active):
+        return source_audit.validate_stored_report(
+            csk_home=home, package=package, content_sha256=content, policy=active,
+        )
+    path = source_audit.source_audit_report_path(home, content)
+    before = path.read_bytes()
+    assert check(policy).decision == Decision.WARN
+    with pytest.raises(SourceAuditError, match="recomputed decision under current policy is block") as exc:
+        check(replace(policy, mode="strict"))
+    assert exc.value.code == source_audit.CODE_DECISION_REFUSED
+    assert path.read_bytes() == before

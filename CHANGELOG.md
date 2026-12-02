@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Apply incomplete-audit policy consistently and identify download pipelines that invoke a supported interpreter through an explicit path or wrapper.
+
 - Recover independent transactions after a project disappears and identify journals that need manual repair.
 
 - Report obstructed user command directories when selecting a fallback.

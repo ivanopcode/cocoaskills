@@ -6,6 +6,9 @@ from pathlib import PurePosixPath
 from types import MappingProxyType
 
 
+TEXT_LIMIT_EVIDENCE = "scan skipped: size exceeds text limit"
+
+
 class Severity(StrEnum):
     INFO = "info"
     LOW = "low"

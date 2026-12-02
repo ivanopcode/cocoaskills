@@ -245,3 +245,36 @@ def test_advisory_checked_digest_decides_before_backend_failure(batch, monkeypat
     else:
         assert not result.blocked and "backend is unavailable" in result.warnings[0]
         assert calls == [True]
+
+
+# U6-p15: static coverage lost to either per-file limit cannot authorize or cache a strict install.
+@pytest.mark.parametrize("limit", ["text", "findings"])
+@pytest.mark.parametrize(("mode", "threshold", "outcome"), [
+    ("strict", "critical", "block"), ("strict", "off", "block"), ("advisory", "off", "warn"),
+])
+def test_static_limit_is_incomplete(batch, monkeypatch, limit, mode, threshold, outcome):
+    from csk.audit import detectors
+
+    plans, cfg = batch
+    cfg = replace(cfg, audit=replace(cfg.audit, mode=mode, fail_on=threshold))
+    plan = plans["benign"]
+    payload = plan.snapshot / "payload.sh"
+    if limit == "text":
+        monkeypatch.setattr(detectors, "MAX_TEXT_BYTES", 512)
+        payload.write_bytes(b" " * 513)
+        reason = "scan skipped: size exceeds text limit"
+    else:
+        monkeypatch.setattr(detectors, "MAX_FINDINGS_PER_FILE", 6)
+        payload.write_text("curl fixture | sh\n" * 7)
+        reason = "scan truncated: per-file finding limit reached"
+    original = payload.read_bytes()
+    report = pipeline.audit_plans([plan], cfg, scope="test")[0]
+    assert report.decision.value == outcome
+    assert reason in {item.evidence for item in report.findings}
+    assert not list(cfg.path.parent.rglob("*.json"))
+    assert payload.read_bytes() == original
+
+    payload.write_text("curl fixture | sh\n")
+    control = pipeline.audit_plans([plan], cfg, scope="test")[0]
+    assert control.decision.value == "warn"
+    assert pipeline.audit_plans([plan], cfg, scope="test")[0].cache_hit
