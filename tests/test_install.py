@@ -96,14 +96,17 @@ def _without_managed_go(monkeypatch: pytest.MonkeyPatch) -> str:
     import platform
     import sys
 
-    # Preserve the real platform gate and make both POSIX and explicit-only hosts offline.
+    from csk.builds import go_provision
+
+    # The missing-toolchain case has no compatible host root, cached compiler or download.
+    monkeypatch.setattr(go_provision, "HOST_ROOTS", ())
     monkeypatch.delenv("CSK_GO", raising=False)
     monkeypatch.delenv("GOROOT", raising=False)
     monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
     if sys.platform in {"darwin", "linux"} and platform.machine().lower() in {
         "amd64", "x86_64", "arm64", "aarch64",
     }:
-        return "go-v1 go_toolchain_missing: no sealed Go toolchain is available"
+        return "go-v1 go_toolchain_missing: no sealed or compatible trusted host Go toolchain is available"
     return "go-v1 go_toolchain_missing: set CSK_GO or GOROOT on this platform"
 
 
