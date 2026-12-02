@@ -12,7 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - csk can initialize, install and inspect projects before creating a machine configuration.
   Configuration writes create a validated schema-1 file on first use. The optional
   `csk bootstrap` uses the skills directory beside the config file by default.
-
 - Added `csk cache prune` with per-source retention, age windows, dry runs and JSON
   reports. Snapshot garbage collection now honors source locks and a 24-hour grace period.
 
@@ -20,7 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Documented package compatibility for schema 10. Skill validation currently reports
   `skill.spec_invalid` for this schema, including packages without tool requirements.
-### Changed
 
 - Expanded regression coverage for interrupted transactions, external build activation and retention of uncertain runtime and snapshot state.
 
@@ -40,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Suppress askpass programs during Git credential lookup, disclose unverified
   MCP package-manager commands before consent, and exclude disabled Codex MCP
   entries from configured dependencies.
+- Selective global installs preserve context and commands for a directly declared, installed provider reached through a runtime dependency.
+- Global command publication reports a skipped linked user bin even when it finds a usable fallback.
 
 - Concurrent installs now publish complete snapshots from private staging directories.
   Legacy runtime validation can read snapshots through a linked cache root. Garbage

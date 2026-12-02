@@ -75,7 +75,7 @@ def plan_user_bin_targets(
     )
     managed = _read_managed(target)
     next_managed: set[str] = set()
-    messages: list[str] = []
+    messages: list[str] = [selection.warning] if selection.warning else []
     targets: list[UserBinTarget] = []
     canonical_bin = shims.global_bin_dir(csk_home)
     root_key = hashlib.sha256(
@@ -263,7 +263,7 @@ def refresh_user_bin_shims(
         return []
     managed = _read_managed(target)
     next_managed: set[str] = set()
-    messages: list[str] = []
+    messages: list[str] = [selection.warning] if selection.warning else []
     canonical_bin = shims.global_bin_dir(csk_home)
 
     for command_name in managed - expected_commands:
@@ -335,32 +335,28 @@ def select_user_bin_with_warning(
         (home / ".local" / "bin", (".local", "bin")),
         (home / "bin", ("bin",)),
     ]
-    skipped_symlink: Path | None = None
+    warning: str | None = None
     for candidate, rel_parts in preferred:
         if _path_contains(path_dirs, candidate):
             if _is_real_or_creatable_under(home, rel_parts):
-                return UserBinSelection(candidate)
-            if skipped_symlink is None and _has_link_under(home, rel_parts):
-                skipped_symlink = candidate
+                return UserBinSelection(candidate, warning)
+            if warning is None and _has_link_under(home, rel_parts):
+                warning = (
+                    f"global: {candidate} is a symbolic link and was skipped; "
+                    f"set {USER_BIN_ENV} to a real writable directory, add "
+                    "~/.cocoaskills/global/bin to PATH, or run csk shell-init"
+                )
 
     csk_executable = shutil.which("csk", path=env.get("PATH"))
     if csk_executable:
         csk_bin = Path(csk_executable).expanduser().parent
         if _is_safe_home_bin(csk_bin, home=home, csk_home=csk_home):
-            return UserBinSelection(csk_bin)
+            return UserBinSelection(csk_bin, warning)
 
     for candidate in path_dirs:
         if _is_safe_home_bin(candidate, home=home, csk_home=csk_home):
-            return UserBinSelection(candidate)
-    if skipped_symlink is not None:
-        return UserBinSelection(
-            None,
-            "global: command shims were installed in ~/.cocoaskills/global/bin, "
-            f"but {skipped_symlink} is a symbolic link and was skipped; "
-            f"set {USER_BIN_ENV} to a real writable directory, add "
-            "~/.cocoaskills/global/bin to PATH, or run csk shell-init",
-        )
-    return UserBinSelection(None)
+            return UserBinSelection(candidate, warning)
+    return UserBinSelection(None, warning)
 
 
 def _path_dirs(path_env: str) -> list[Path]:
@@ -416,7 +412,7 @@ def _is_real_or_creatable_under(base: Path, rel_parts: tuple[str, ...]) -> bool:
 
 
 def _is_safe_home_bin(path: Path, *, home: Path, csk_home: Path) -> bool:
-    if _is_link_entry(path):
+    if not path.is_relative_to(home) or _has_link_under(home, path.relative_to(home).parts):
         return False
     try:
         info = path.lstat()

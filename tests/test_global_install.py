@@ -2133,6 +2133,36 @@ def test_global_user_bin_refuses_symlinked_user_bin_preserving_foreign_files(tmp
     assert (target_dir / "foreign-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho foreign\n"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires ordinary POSIX directory symlinks")
+@pytest.mark.parametrize("shape", ["leaf-link", "parent-link", "real"])
+def test_fallback_bin_keeps_the_skipped_directory_warning(tmp_path, csk_home, shape):
+    linked = shape != "real"
+    # Both planning and publication explain a skipped link even when another bin is usable.
+    local_bin = tmp_path / ".local" / "bin"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if shape == "parent-link":
+        (outside / "bin").mkdir()
+        local_bin.parent.symlink_to(outside, target_is_directory=True)
+    else:
+        local_bin.parent.mkdir()
+        if linked:
+            local_bin.symlink_to(outside, target_is_directory=True)
+        else:
+            local_bin.mkdir()
+    fallback = tmp_path / "bin"
+    fallback.mkdir()
+    env = {"PATH": os.pathsep.join(map(str, (local_bin, fallback)))}
+    selected = fallback if linked else local_bin
+    targets, plan = global_bins.plan_user_bin_targets(csk_home, set(), env=env, home=tmp_path)
+    assert all(target.live_path.parent == selected for target in targets)
+    refreshed = global_bins.refresh_user_bin_shims(csk_home, set(), env=env, home=tmp_path)
+    for messages in (plan, refreshed):
+        assert any(str(local_bin) in message and "symbolic link" in message for message in messages) == linked
+    assert (selected / ".csk-managed.json").is_file()
+    assert not list(outside.rglob(".csk-managed.json"))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Creates POSIX directory symlinks")
 def test_global_install_succeeds_with_symlinked_user_claude_dir_preserving_unmanaged_files(
     monkeypatch, tmp_path, skills_root, csk_home

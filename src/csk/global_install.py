@@ -496,10 +496,20 @@ def _install_once(
             global_manifest,
             skills=_select_declarations(global_manifest, only),
         )
+        retained_direct = {}
+        if only:
+            selected_names = {decl.name for decl in selected_manifest.skills}
+            for decl in global_manifest.skills:
+                if decl.name in selected_names:
+                    continue
+                marker = _read_installed_marker(global_skills_root(csk_home) / decl.name / ".csk-install.json")
+                if marker is not None and closure.PROJECT_EDGE in (marker.requirers or ()):
+                    retained_direct[decl.name] = decl
         with ExitStack() as stack:
             nodes = _build_nodes(
                 config,
                 selected_manifest,
+                retained_direct=retained_direct,
                 options=options,
                 stack=stack,
                 result=result,
@@ -1479,6 +1489,7 @@ def _build_nodes(
     options: installer.InstallOptions,
     stack: ExitStack,
     result: GlobalResult,
+    retained_direct: Mapping[str, manifest.SkillDecl] | None = None,
 ) -> list[closure.ClosureNode]:
     # One canonical-URL guard for every resolution below: all global
     # declarations count, also when a failing one is isolated.
@@ -1502,6 +1513,7 @@ def _build_nodes(
             fetched_repos=set(),
             stack=stack,
             check_system_commands=check_system_commands,
+            retained_direct=retained_direct,
             spelling_guard=guard,
         )
 
