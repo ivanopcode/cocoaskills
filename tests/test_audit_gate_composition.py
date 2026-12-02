@@ -209,3 +209,19 @@ def test_backend_skip_with_content_revocations(batch, content_revocation):
     result = pipeline.gate_plans([plans['oversized']], cfg, scope='test', record=False)
     assert result.blocked == content_revocation
     assert 'Unsupported audit backend: unavailable' in (result.errors + result.warnings)[0]
+
+
+# An incomplete serialized request cannot authorize strict installs or poison a later complete audit.
+@pytest.mark.parametrize(("mode", "expected"), [("strict", "block"), ("advisory", "warn")])
+def test_serialized_request_over_limit_is_incomplete(batch, monkeypatch, mode, expected):
+    plans, cfg = batch
+    cfg = replace(cfg, audit=replace(cfg.audit, mode=mode, fail_on="off"))
+    oversized = cfg.audit.max_request_bytes + 1
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pipeline, "_request_size", lambda request: oversized)
+        reports = pipeline.audit_plans([plans["benign"]], cfg, scope="test", record=True)
+    assert reports[0].decision.value == expected
+    assert any(f.id == "audit.request.too-large" for f in reports[0].findings)
+    control = pipeline.audit_plans([plans["benign"]], cfg, scope="test", record=False)[0]
+    assert not control.cache_hit
+    assert control.decision.value == "allow"

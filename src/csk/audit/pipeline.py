@@ -178,7 +178,7 @@ def _audit_plans(
             ran_at=ran_at,
             trust=trust_record,
         )
-        if record:
+        if record and request_size <= config.audit.max_request_bytes:
             trust.store_verdict(config.path.parent, verdict)
         reports.append(
             AuditReport(
@@ -553,6 +553,8 @@ def _decide(
     revocation: str | None,
 ) -> Decision:
     if revocation is not None:
+        return Decision.BLOCK
+    if config.audit.mode == "strict" and any(f.id == "audit.request.too-large" for f in findings):
         return Decision.BLOCK
     if config.audit.mode == "strict" and plan.spec.schema_version < 3 and not trust_record.pinned:
         return Decision.REQUIRE_PIN
