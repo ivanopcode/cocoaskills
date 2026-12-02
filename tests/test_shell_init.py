@@ -485,3 +485,30 @@ def test_zsh_callbacks_follow_running_shell(tmp_path):
     result = subprocess.run(_posix_shell_command(executable, script), cwd=tmp_path, capture_output=True,
                             text=True, env=dict(os.environ, HOOK_PATH=str(hook), SHELL="/bin/bash"), check=True)
     assert result.stdout.splitlines().count("_csk_auto_env") == 2
+
+
+# An approved custom fragment locates sibling data through its selected path across reactivation and spaces.
+@pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
+def test_approved_fragment_resolves_sibling_from_active_env(tmp_path, shell):
+    from csk import hook_trust
+
+    project = tmp_path / "project with spaces"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    (agents / "project label.txt").write_text("sibling=local\n", encoding="utf-8")
+    if shell == "powershell":
+        fragment = agents / "env.ps1"
+        text = '''$envDir = Split-Path -LiteralPath $env:CSK_ACTIVE_ENV
+Get-Content -LiteralPath (Join-Path $envDir 'project label.txt')
+'''
+    else:
+        fragment = agents / "env.sh"
+        text = '''env_dir=$(dirname -- "$CSK_ACTIVE_ENV")
+IFS= read -r label < "$env_dir/project label.txt"
+printf '%s\\n' "$label"
+'''
+    fragment.write_text(text, encoding="utf-8")
+    assert hook_trust.mutate(tmp_path / "home", fragment, revoke=False) is not None
+    result = _hook_process(shell, tmp_path, project)
+    assert result.returncode == 0 and result.stdout.splitlines() == ["sibling=local"] * 2, result.stderr
+    assert result.stderr == ""
