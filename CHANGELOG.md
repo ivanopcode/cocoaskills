@@ -23,6 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve installed state when a context marker or consumer registry cannot be
+  validated. Check moved tags in the owning project or hybrid store.
+- Honor spaced source revocation patterns, block truncated finding inventories
+  at the critical threshold, recognize versioned Python pipe targets, and block
+  oversized backend requests in strict audit mode.
+- Suppress askpass programs during Git credential lookup, disclose unverified
+  MCP package-manager commands before consent, and exclude disabled Codex MCP
+  entries from configured dependencies.
+
 - Concurrent installs now publish complete snapshots from private staging directories.
   Legacy runtime validation can read snapshots through a linked cache root. Garbage
   collection continues to preserve it. External repository SSH accepts POSIX agent

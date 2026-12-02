@@ -258,6 +258,8 @@ Stages:
 
 ## 8. Detector Layer
 
+A per-file finding limit emits a CRITICAL coverage finding. Strict mode blocks it at every enabled severity threshold. The pipe detector recognizes versioned Python interpreter names. Strict mode also blocks an audit request whose serialized bytes exceed the request limit, including when the severity threshold is off. An incomplete request produces no reusable verdict. Source revocation patterns discard whitespace around the pattern before matching.
+
 ```python
 # csk/audit/detectors/base.py
 class Detector(Protocol):

@@ -338,7 +338,7 @@ usage: csk install [-h] [--all] [--dry-run] [--verbose] [--fix-gitignore]
 * `--dry-run`: рассчитывает план действий без изменения файлов на диске.
 * `--verbose`: выводит подробный ход выполнения.
 * `--fix-gitignore`: устаревший флаг; в режиме `gitignore` дописывает недостающие правила как раньше. В режиме `exclude` ничего не меняет и сообщает `no-op in exclude mode`; `.gitignore` не записывается.
-* `--strict-tags`: завершает работу ошибкой, если тег локально указывает на другой коммит.
+* `--strict-tags`: завершает работу ошибкой, если тег локально указывает на другой коммит. Для гибридного скилла команда сверяет тег с опубликованным маркером в гибридном хранилище. Без флага она выводит предупреждение и продолжает установку.
 * `--audit [{advisory,strict}]`: запускает проверку аудита перед установкой (по умолчанию: `advisory`).
 * `--build-ssh-identity PATH`: файл идентичности SSH для приватных репозиториев сборки; приватный ключ или соответствующий публичный ключ в сочетании с `--build-ssh-agent` (переменная: `CSK_BUILD_SSH_IDENTITY`).
 * `--build-ssh-agent [SOCKET]`: сокет SSH-агента для приватных репозиториев сборки; голый флаг или `auto` берёт `SSH_AUTH_SOCK` на POSIX, а на Windows выбирает стандартный pipe службы OpenSSH и игнорирует `SSH_AUTH_SOCK` (переменная: `CSK_BUILD_SSH_AGENT`).
@@ -1394,3 +1394,5 @@ scope, or the audit record path supplied to `audit --publish PATH`. This bound
 does not cover usage errors: those never show argv values. Credential-only
 values (`--token-file`, `--token-env`, `--token-source`) remain absent from error
 and diagnostic output; successful `config build-https list` may show NAME.
+
+В проверках MCP-зависимостей запись Codex с `enabled = false` считается отключённой. При согласовании запуска через менеджер пакетов csk показывает аргументы и сообщает, что не может проверить запускаемую программу. Проверенные рецепты `npx` и `uvx` по-прежнему требуют согласия.
