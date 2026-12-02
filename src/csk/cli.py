@@ -492,7 +492,8 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
         help="known_hosts override for this scope",
     )
     build_ssh_doctor = build_ssh_sub.add_parser(
-        "doctor", help="Inspect local SSH metadata and print operator setup steps (read-only)."
+        "doctor", help="Inspect local SSH metadata and print operator setup steps (read-only).",
+        description="Inspect local SSH metadata using the effective configuration. The machine config file is optional.",
     )
     build_ssh_doctor.add_argument("scope", nargs="?", help="scope or canonical repository identity")
     build_ssh_doctor.add_argument("--all-os", action="store_true", help="include macOS, Linux and Windows steps")
@@ -1485,7 +1486,10 @@ def _cmd_config_build_ssh(args: argparse.Namespace) -> int:
     if args.build_ssh_command == "doctor":
         config_status = None
         try:
-            rules = config.load_config(quiet=True).build_ssh
+            cfg = config.load_config(quiet=True)
+            rules = cfg.build_ssh
+            if cfg.user_file_was_missing:
+                config_status = "Config: using effective defaults (optional machine config is absent)"
         except (config.ConfigError, OSError, RuntimeError):
             rules = ()
             config_status = "Config: unavailable or invalid; inspecting explicit options and environment only"

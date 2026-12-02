@@ -184,7 +184,7 @@ class GlobalConfig:
     experimental: ExperimentalConfig = field(default_factory=ExperimentalConfig)
     # First-run reads remember which optional values belong to the system file.
     # A later lazy write must not promote them into permanent user overrides.
-    _read_as_missing: bool = field(default=False, compare=False, repr=False)
+    user_file_was_missing: bool = field(default=False, compare=False, repr=False)
     _inherited_values: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     def trusted_registries(self) -> tuple[RegistryConfig, ...]:
@@ -316,7 +316,7 @@ def load_config(path: Path | None = None, *, quiet: bool = False) -> GlobalConfi
         user_data = protocol_json.loads(protocol_json.read_bytes(resolved))
     except FileNotFoundError:
         if config_file_missing(resolved):
-            return dataclasses.replace(default_config(resolved, quiet=quiet), _read_as_missing=True)
+            return dataclasses.replace(default_config(resolved, quiet=quiet), user_file_was_missing=True)
         raise ConfigError(f"Global config changed during read: {resolved}")
     except protocol_json.ProtocolJSONError as exc:
         raise ConfigError(f"Malformed JSON in global config {resolved}: {exc}") from exc
@@ -602,12 +602,12 @@ def create_config_file(config: GlobalConfig) -> None:
 
 def save_config(config: GlobalConfig) -> None:
     try:
-        if config._read_as_missing:
+        if config.user_file_was_missing:
             create_config_file(config)
         else:
             _write_json_atomic(config.path, _user_config_data(config))
     except FileExistsError as exc:
-        if not config._read_as_missing:
+        if not config.user_file_was_missing:
             raise
         raise ConfigError(f"Another command created {config.path}; retry with the current configuration") from exc
 

@@ -318,28 +318,79 @@ def test_security_key_refuses_before_transport(real_ssh, software_sk, tmp_path, 
     assert trace.read_bytes() == before
 
 
-# Doctor needs neither global config nor private-byte reads in Python. Missing
-# and malformed config remain visible but cannot hide explicit local diagnostics.
-@pytest.mark.parametrize('config_bytes', [None, b'{', b'valid'])
-def test_doctor_without_working_config(tmp_path, monkeypatch, capsys, config_bytes):
+# A first-run doctor reports effective defaults without creating machine configuration or its parent.
+def test_doctor_uses_defaults_without_machine_config(tmp_path, monkeypatch, capsys):
+    path = tmp_path / 'machine' / 'config.json'
+    monkeypatch.setenv('CSK_CONFIG', str(path))
+    monkeypatch.setenv('CSK_SYSTEM_CONFIG', str(tmp_path / 'absent-system.json'))
+    assert not path.exists() and not path.parent.exists()
+    effective = config.load_config()
+    assert effective.skills_root == path.parent / 'skills'
+    assert effective.projects == {} and effective.build_ssh == ()
+    assert cli.main(['config', 'build-ssh', 'doctor', '--all-os', '--identity', str(tmp_path / 'missing')]) == 0
+    text = capsys.readouterr().out
+    assert 'Config: using effective defaults (optional machine config is absent)' in text
+    assert 'Config: unavailable or invalid' not in text
+    assert 'identity file is missing' in text
+    assert 'Terminal:' in text and 'Host key:' in text and 'Agent keys:' in text
+    assert 'macOS:' in text and 'Windows (' in text
+    assert not path.exists() and not path.parent.exists()
+
+
+# An absent user file still applies the matching system SSH rule to the local diagnostic.
+def test_doctor_without_user_file_applies_system_rule(tmp_path, monkeypatch, capsys):
+    path = tmp_path / 'machine' / 'config.json'
+    system = tmp_path / 'system.json'
+    identity = tmp_path / 'missing-system-identity'
+    system.write_text(json.dumps({
+        'schema_version': 1,
+        'build_ssh': {'example.test/group': {'identity': str(identity)}},
+    }))
+    before = system.read_bytes()
+    monkeypatch.setenv('CSK_CONFIG', str(path))
+    monkeypatch.setenv('CSK_SYSTEM_CONFIG', str(system))
+    monkeypatch.delenv('CSK_BUILD_SSH_IDENTITY', raising=False)
+    assert cli.main(['config', 'build-ssh', 'doctor', 'example.test/group/demo']) == 0
+    text = capsys.readouterr().out
+    assert 'Config: using effective defaults' in text and f'Identity: {identity}' in text
+    assert 'identity file is missing' in text
+    assert not path.parent.exists() and system.read_bytes() == before
+
+
+# Invalid or unreadable config refuses normal loading. Doctor still inspects explicit local options without modifying it.
+@pytest.mark.parametrize('state', ['malformed', 'unreadable', 'valid'])
+def test_doctor_without_working_config(tmp_path, monkeypatch, capsys, state):
+    from conftest import make_config
     path = tmp_path / 'config.json'
-    if config_bytes == b'valid':
-        from conftest import make_config
+    monkeypatch.setenv('CSK_CONFIG', str(path))
+    monkeypatch.setenv('CSK_SYSTEM_CONFIG', str(tmp_path / 'absent-system.json'))
+    if state == 'malformed':
+        path.write_bytes(b'{')
+    else:
         (tmp_path / 'skills').mkdir()
         (tmp_path / 'project').mkdir()
         config.save_config(make_config(tmp_path, tmp_path / 'skills', tmp_path / 'project'))
-    elif config_bytes is not None:
-        path.write_bytes(config_bytes)
-    monkeypatch.setenv('CSK_CONFIG', str(path))
-    before = path.read_bytes() if path.exists() else None
+    if state == 'unreadable':
+        read = config.protocol_json.read_bytes
+        def refuse_config(candidate):
+            if candidate == path:
+                raise PermissionError("cannot read machine config")
+            return read(candidate)
+        monkeypatch.setattr(config.protocol_json, 'read_bytes', refuse_config)
+    if state != 'valid':
+        error = config.ConfigError if state == 'malformed' else PermissionError
+        with pytest.raises(error):
+            config.load_config()
+    before = path.read_bytes()
     before_files = {str(p): (p.stat().st_size, p.stat().st_mode, p.stat().st_mtime_ns) for p in tmp_path.rglob('*') if p.is_file()}
     assert cli.main(['config', 'build-ssh', 'doctor', '--all-os', '--identity', str(tmp_path / 'missing')]) == 0
     text = capsys.readouterr().out
     assert 'identity file is missing' in text
     assert 'Terminal:' in text and 'Host key:' in text and 'Agent keys:' in text
     assert 'macOS:' in text and 'Windows (' in text
-    assert ('Config: unavailable or invalid' in text) == (config_bytes in (None, b'{'))
-    assert (path.read_bytes() if path.exists() else None) == before
+    assert ('Config: unavailable or invalid' in text) == (state != 'valid')
+    assert 'optional machine config is absent' not in text
+    assert path.read_bytes() == before
     assert {str(p): (p.stat().st_size, p.stat().st_mode, p.stat().st_mtime_ns) for p in tmp_path.rglob('*') if p.is_file()} == before_files
 
 
