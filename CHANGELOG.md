@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `csk cache prune` with per-source retention, age windows, dry runs and JSON
   reports. Snapshot garbage collection now honors source locks and a 24-hour grace period.
 
+### Changed
+
+- Documented package compatibility for schema 10. Skill validation currently reports
+  `skill.spec_invalid` for this schema, including packages without tool requirements.
+
 ### Fixed
 
 - Concurrent installs now publish complete snapshots from private staging directories.
