@@ -200,7 +200,10 @@ def iter_snapshot_entries(
                 source = "/".join(rel_parts[:-1])
                 commit = rel_parts[-1]
                 allowed_tmp = _snapshot_tmp_name(commit)
-                unexpected = tuple(name for name in other_names if name != allowed_tmp)
+                # Private publisher stages coexist with the immutable snapshot.
+                # Prune detaches only the snapshot leaf and preserves each stage.
+                private_stages = {directory.name for directory in staging_dirs}
+                unexpected = tuple(name for name in other_names if name not in private_stages)
                 entries.append(
                     SnapshotEntry(
                         source=source,

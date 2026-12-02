@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import protocol_json, snapshot
+from . import protocol_json, snapshot, snapshot_retention_windows
 from .snapshot import is_link as is_link
 from .transactions import HomeLockWitness
 
@@ -151,12 +151,25 @@ class Report:
     warnings: list[str] = field(default_factory=list)
 
 
+def _windows_mutations_available() -> bool:
+    return os.name == "nt" and snapshot_retention_windows.available()
+
+
+def _descriptor_mutations_available() -> bool:
+    required = (os.open, os.rename, os.rmdir, os.unlink, os.stat)
+    return (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+            and all(op in os.supports_dir_fd for op in required)
+            and shutil.rmtree.avoids_symlink_attacks)
+
+
 @contextmanager
-def _pinned_directory(path: Path) -> Iterator[int | None]:
+def _pinned_directory(path: Path, *, mutate: bool = False) -> Iterator[int | None]:
     """Pin each parent independently of later renames on descriptor-capable hosts."""
     if not directory_chain(path):
         raise FileNotFoundError(path)
-    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+    if not _descriptor_mutations_available():
+        if mutate:
+            raise ValueError("snapshot removal requires descriptor-relative directory operations on this platform")
         yield None
         return
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
@@ -197,7 +210,10 @@ def read_reference(path: Path, expected: os.stat_result) -> bytes:
 def _cleanup_tomb(root: Path, tomb: Path) -> None:
     if tomb.parent != root or not snapshot.REMOVAL_TOMB.fullmatch(tomb.name):
         raise ValueError(f"unsafe snapshot removal path: {tomb}")
-    with _pinned_directory(root) as root_fd:
+    if _windows_mutations_available():
+        snapshot_retention_windows.remove_tomb(tomb)
+        return
+    with _pinned_directory(root, mutate=True) as root_fd:
         path = tomb if root_fd is None else Path(tomb.name)
         info = os.stat(path, dir_fd=root_fd, follow_symlinks=False)
         if is_link(info) or not stat.S_ISDIR(info.st_mode):
@@ -208,7 +224,10 @@ def _cleanup_tomb(root: Path, tomb: Path) -> None:
 def _detach(root: Path, item: snapshot.SnapshotEntry,
             expected: tuple[int, int, int, int, int]) -> Path:
     tomb = root / f".snapshot-removed-v1-{uuid.uuid4().hex}.tmp"
-    with _pinned_directory(item.commit_dir) as src_fd, _pinned_directory(root) as dst_fd:
+    if _windows_mutations_available():
+        snapshot_retention_windows.rename_snapshot(item.snapshot_dir, tomb, expected)
+        return tomb
+    with _pinned_directory(item.commit_dir, mutate=True) as src_fd, _pinned_directory(root, mutate=True) as dst_fd:
         src = item.snapshot_dir if src_fd is None else Path(item.snapshot_dir.name)
         dst = tomb if dst_fd is None else Path(tomb.name)
         if _state(os.stat(src, dir_fd=src_fd, follow_symlinks=False)) != expected:
@@ -218,8 +237,11 @@ def _detach(root: Path, item: snapshot.SnapshotEntry,
 
 
 def _prune_empty(path: Path, root: Path) -> None:
+    if _windows_mutations_available():
+        snapshot_retention_windows.remove_empty_parents(path, root)
+        return
     while path != root:
-        with _pinned_directory(path.parent) as fd:
+        with _pinned_directory(path.parent, mutate=True) as fd:
             leaf = path if fd is None else Path(path.name)
             try:
                 os.rmdir(leaf, dir_fd=fd)
@@ -230,7 +252,10 @@ def _prune_empty(path: Path, root: Path) -> None:
 
 
 def _prune_metadata(directory: Path) -> None:
-    with _pinned_directory(directory) as fd:
+    if _windows_mutations_available():
+        snapshot_retention_windows.remove_metadata(directory / ".DS_Store")
+        return
+    with _pinned_directory(directory, mutate=True) as fd:
         name = (directory / ".DS_Store") if fd is None else Path(".DS_Store")
         try:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -265,6 +290,9 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
     inventory: list[Entry] = []
     locations: dict[Entry, tuple[snapshot.SnapshotEntry, tuple[int, int, int, int, int]]] = {}
     for item in entries:
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", item.commit):
+            report.warnings.append(f"snapshot retained because the key is not a full Git commit: {item.commit_dir}")
+            continue
         try:
             if item.unexpected_siblings:
                 report.warnings.append(f"snapshot retained because commit directory contains unexpected entries: {item.commit_dir}")

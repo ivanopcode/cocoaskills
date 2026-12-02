@@ -351,20 +351,20 @@ def test_collect_snapshots_preserves_live_snapshot_containing_snapshot_dirs(
     from csk import cli
 
     # Function-level regression witness + positive control.
-    live_snap = csk_home / "cache" / "src" / "c1" / "snapshot"
+    live_snap = csk_home / "cache" / "src" / ("1" * 40) / "snapshot"
     (live_snap / "snapshot").mkdir(parents=True)
     (live_snap / "snapshot" / "a.txt").write_text("top-level", encoding="utf-8")
     (live_snap / "foo" / "snapshot").mkdir(parents=True)
     (live_snap / "foo" / "snapshot" / "b.txt").write_text("nested", encoding="utf-8")
     (live_snap / "SKILL.md").write_text("---\nname: src\n---\n", encoding="utf-8")
 
-    stale_snap = csk_home / "cache" / "src" / "c2" / "snapshot"
+    stale_snap = csk_home / "cache" / "src" / ("2" * 40) / "snapshot"
     stale_snap.mkdir(parents=True)
     (stale_snap / "SKILL.md").write_text("---\nname: src\n---\n", encoding="utf-8")
     os.utime(stale_snap, (1, 1))
 
     warnings: list[str] = []
-    removed = gc._collect_snapshots(csk_home, {("src", "c1")}, warnings=warnings)
+    removed = gc._collect_snapshots(csk_home, {("src", "1" * 40)}, warnings=warnings)
     assert removed == 1
     assert warnings == []
     assert (live_snap / "SKILL.md").is_file()
@@ -443,7 +443,7 @@ def test_collect_snapshots_retains_shallow_snapshot_dirs_with_warnings(
     one_below.mkdir(parents=True)
     (one_below / "keep.txt").write_text("one", encoding="utf-8")
 
-    stale = csk_home / "cache" / "valid-source" / "deadbeef" / "snapshot"
+    stale = csk_home / "cache" / "valid-source" / ("1" * 40) / "snapshot"
     stale.mkdir(parents=True)
     os.utime(stale, (1, 1))  # Outside the snapshot publication grace period.
 
@@ -465,35 +465,35 @@ def test_collect_snapshots_retains_sources_with_snapshot_path_segment_with_warni
     tmp_path, skills_root, csk_home
 ):
     # Sources whose path contains a `snapshot` segment (including host/snapshot/repo and deeper org/team/snapshot/repo) are retained with warnings, live sibling sources under the same host/org survive, and unreferenced sibling/normal snapshots are still collected.
-    shallow_source = csk_home / "cache" / "snapshot" / "skill-a" / "c1" / "snapshot"
+    shallow_source = csk_home / "cache" / "snapshot" / "skill-a" / ("1" * 40) / "snapshot"
     shallow_source.mkdir(parents=True)
     (shallow_source / "SKILL.md").write_text("a", encoding="utf-8")
 
-    host_snapshot_repo = csk_home / "cache" / "host" / "snapshot" / "repo" / "c2" / "snapshot"
+    host_snapshot_repo = csk_home / "cache" / "host" / "snapshot" / "repo" / ("2" * 40) / "snapshot"
     host_snapshot_repo.mkdir(parents=True)
     (host_snapshot_repo / "SKILL.md").write_text("b", encoding="utf-8")
-    host_sibling_live = csk_home / "cache" / "host" / "other-repo" / "c2live" / "snapshot"
+    host_sibling_live = csk_home / "cache" / "host" / "other-repo" / ("2" * 40) / "snapshot"
     host_sibling_live.mkdir(parents=True)
     (host_sibling_live / "SKILL.md").write_text("live-sibling", encoding="utf-8")
-    host_sibling_stale = csk_home / "cache" / "host" / "stale-repo" / "c2stale" / "snapshot"
+    host_sibling_stale = csk_home / "cache" / "host" / "stale-repo" / ("6" * 40) / "snapshot"
     host_sibling_stale.mkdir(parents=True)
     os.utime(host_sibling_stale, (1, 1))  # Outside the snapshot publication grace period.
 
-    deep_live = csk_home / "cache" / "org" / "team" / "snapshot" / "c3" / "snapshot"
+    deep_live = csk_home / "cache" / "org" / "team" / "snapshot" / ("3" * 40) / "snapshot"
     deep_live.mkdir(parents=True)
     (deep_live / "SKILL.md").write_text("c", encoding="utf-8")
 
     deep_with_sibling = csk_home / "cache" / "corp" / "eng" / "snapshot" / "repo" / "c4" / "snapshot"
     deep_with_sibling.mkdir(parents=True)
     (deep_with_sibling / "SKILL.md").write_text("d", encoding="utf-8")
-    deep_sibling_live = csk_home / "cache" / "corp" / "eng" / "other-repo" / "c4live" / "snapshot"
+    deep_sibling_live = csk_home / "cache" / "corp" / "eng" / "other-repo" / ("4" * 40) / "snapshot"
     deep_sibling_live.mkdir(parents=True)
     (deep_sibling_live / "SKILL.md").write_text("corp-live-sibling", encoding="utf-8")
-    deep_sibling_stale = csk_home / "cache" / "corp" / "eng" / "stale-repo" / "c4stale" / "snapshot"
+    deep_sibling_stale = csk_home / "cache" / "corp" / "eng" / "stale-repo" / ("7" * 40) / "snapshot"
     deep_sibling_stale.mkdir(parents=True)
     os.utime(deep_sibling_stale, (1, 1))  # Outside the snapshot publication grace period.
 
-    stale_normal = csk_home / "cache" / "normal-src" / "c5" / "snapshot"
+    stale_normal = csk_home / "cache" / "normal-src" / ("5" * 40) / "snapshot"
     stale_normal.mkdir(parents=True)
     os.utime(stale_normal, (1, 1))  # Outside the snapshot publication grace period.
 
@@ -501,9 +501,9 @@ def test_collect_snapshots_retains_sources_with_snapshot_path_segment_with_warni
     removed = gc._collect_snapshots(
         csk_home,
         {
-            ("host/other-repo", "c2live"),
-            ("org/team/snapshot", "c3"),
-            ("corp/eng/other-repo", "c4live"),
+            ("host/other-repo", "2" * 40),
+            ("org/team/snapshot", "3" * 40),
+            ("corp/eng/other-repo", "4" * 40),
         },
         warnings=warnings,
     )
@@ -524,11 +524,11 @@ def test_collect_snapshots_retains_sources_with_snapshot_path_segment_with_warni
 def test_collect_snapshots_never_touches_or_prunes_registry_cache(csk_home):
     # The audit registry cache under cache/registry is skipped by snapshot enumeration and never deleted or pruned, even when it holds nested directories named snapshot, while a stale snapshot beside it is removed.
     registry_dir = csk_home / "cache" / "registry"
-    (registry_dir / "nested" / "c1" / "snapshot").mkdir(parents=True)
-    (registry_dir / "nested" / "c1" / "snapshot" / "data.json").write_text("{}", encoding="utf-8")
+    (registry_dir / "nested" / ("1" * 40) / "snapshot").mkdir(parents=True)
+    (registry_dir / "nested" / ("1" * 40) / "snapshot" / "data.json").write_text("{}", encoding="utf-8")
     (registry_dir / "records-abc.json").write_text("{}", encoding="utf-8")
 
-    stale = csk_home / "cache" / "stale-src" / "c2" / "snapshot"
+    stale = csk_home / "cache" / "stale-src" / ("2" * 40) / "snapshot"
     stale.mkdir(parents=True)
     os.utime(stale, (1, 1))  # Outside the snapshot publication grace period.
 
@@ -539,7 +539,7 @@ def test_collect_snapshots_never_touches_or_prunes_registry_cache(csk_home):
     assert warnings == []
     assert not stale.parent.exists()
     assert (registry_dir / "records-abc.json").is_file()
-    assert (registry_dir / "nested" / "c1" / "snapshot" / "data.json").is_file()
+    assert (registry_dir / "nested" / ("1" * 40) / "snapshot" / "data.json").is_file()
 
 
 def test_validate_legacy_runtime_ignores_nested_snapshot_content_decoy(tmp_path, csk_home):
@@ -609,7 +609,7 @@ def test_collect_snapshots_retains_symlinked_snapshot_and_warns(tmp_path, csk_ho
     linked_commit.mkdir(parents=True)
     (linked_commit / "snapshot").symlink_to(outside)
 
-    real_stale = csk_home / "cache" / "real-src" / "c2" / "snapshot"
+    real_stale = csk_home / "cache" / "real-src" / ("2" * 40) / "snapshot"
     real_stale.mkdir(parents=True)
     os.utime(real_stale, (1, 1))  # Outside the snapshot publication grace period.
 
@@ -629,7 +629,7 @@ def test_collect_snapshots_does_not_descend_into_staging_tmp_dirs(csk_home):
     (orphan_tmp / "snapshot").mkdir(parents=True)
     (orphan_tmp / "snapshot" / "inside.txt").write_text("staging", encoding="utf-8")
 
-    real_stale = csk_home / "cache" / "src" / "c2" / "snapshot"
+    real_stale = csk_home / "cache" / "src" / ("2" * 40) / "snapshot"
     real_stale.mkdir(parents=True)
     os.utime(real_stale, (1, 1))  # Outside the snapshot publication grace period.
 

@@ -376,3 +376,73 @@ def test_valid_marker_precedes_uncertain_lock(cfg):
     report, ok = _run(cfg)
     assert not ok and good.is_dir() and unknown.is_dir()
     assert [row["reason"] for row in report.entries] == ["reachable", "reference_uncertain"]
+
+# Store admission requires a complete lowercase Git object key. Other namespace content survives.
+@pytest.mark.parametrize("commit", ["config", "123abc", "F"*40, "0"*41])
+def test_non_commit_preserved_with_stale_entry_control(cfg, commit):
+    foreign = _snap(cfg.path.parent, commit)
+    stale = _snap(cfg.path.parent, OTHER)
+    report, ok = _run(cfg)
+    assert ok and [row["commit"] for row in report.entries] == [OTHER]
+    assert foreign.is_dir() and not stale.exists()
+    assert any("not a full Git commit" in warning for warning in report.warnings)
+
+
+# An overlapping private stage leaves the published canonical entry visible and independently removable.
+def test_publisher_stage_does_not_hide_canonical_entry(cfg):
+    tree = _snap(cfg.path.parent)
+    stage = tree.parent / ".snapshot-abcd1234.tmp"
+    stage.mkdir()
+    (stage / "in-progress").write_bytes(b"producer")
+    plan, ok = _run(cfg, True)
+    assert ok and [(r["commit"], r["action"]) for r in plan.entries] == [(SHA, "remove")]
+    complete, ok = _run(cfg)
+    assert ok and complete.entries[0]["removed"] and not tree.exists()
+    assert (stage / "in-progress").read_bytes() == b"producer"
+
+
+# Missing descriptor authority refuses before the first destructive action on entries and leftovers.
+def test_no_descriptor_mutation_preserves_store(cfg, monkeypatch):
+    home = cfg.path.parent
+    tree = _snap(home)
+    tomb = tree.parents[2] / (".snapshot-removed-v1-" + "3" * 32 + ".tmp")
+    tomb.mkdir()
+    monkeypatch.setattr(retention, "_descriptor_mutations_available", lambda: False)
+    monkeypatch.setattr(retention, "_windows_mutations_available", lambda: False)
+    dry, ok = _run(cfg, True)
+    assert ok and dry.entries[0]["action"] == "remove"
+    real, ok = _run(cfg)
+    assert not ok and not real.entries[0]["removed"]
+    assert any("descriptor-relative" in w for w in real.warnings)
+    assert tree.is_dir() and tomb.is_dir()
+
+
+# Windows traversal never descends into a reparse point; each deletion uses a selected handle.
+def test_windows_tomb_traversal_keeps_link_target(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    import stat
+    from csk import snapshot_retention_windows as windows
+
+    children = {1: {"dir": 2, "link": 3}, 2: {"file": 4}}
+    modes = {1: stat.S_IFDIR, 2: stat.S_IFDIR, 3: stat.S_IFLNK, 4: stat.S_IFREG}
+    live = {1}
+    removed = []
+    @contextmanager
+    def open_child(parent, name, *, deleting):
+        assert deleting and parent in live
+        child = children[parent][name]
+        live.add(child)
+        try:
+            yield child
+        finally:
+            live.remove(child)
+    def remove(child):
+        assert child in live
+        removed.append(child)
+    monkeypatch.setattr(windows, "_child", open_child)
+    monkeypatch.setattr(windows.fs, "_directory_names", lambda handle: list(children[handle]))
+    monkeypatch.setattr(windows.fs, "stat_handle", lambda handle: SimpleNamespace(st_mode=modes[handle]))
+    monkeypatch.setattr(windows, "_remove_handle", remove)
+    windows._remove_children(1)
+    assert removed == [4, 2, 3] and live == {1}

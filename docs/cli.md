@@ -939,7 +939,9 @@ source locks, or an in-flight transaction remain protected. Unreadable reference
 sources retain everything and produce exit 1. A dry run refuses pending transaction
 recovery and preserves all state. A real invocation completes recovery before
 pruning. Interrupted snapshot removals are cleaned only after reference discovery
-succeeds. JSON includes each entry’s reason and both allocated and logical sizes.
+succeeds. Destructive removal uses held directory descriptors on POSIX and native
+directory handles on Windows. Without a supported mutation API, entries remain
+intact and the command reports failure. JSON includes each entry’s reason and both allocated and logical sizes.
 Hard links count once per entry. Filesystem clones may share their storage.
 
 ### csk gc
