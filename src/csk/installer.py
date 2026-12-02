@@ -638,14 +638,6 @@ def _install_schema2_once(
     result = ProjectResult(alias=project.alias, path=project.path, status="ok")
     mcp_plan = None
     try:
-        # Recovery owns prepared sidecars. Inspect canonical children only after
-        # replay, so an authentic journal never exempts unrelated lookalikes.
-        recovery = _transaction_engine(config.path.parent)
-        if options.dry_run:
-            recovery.check_recovery_for_plan()
-        else:
-            with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
-                recovery.recover(recovery_lock)
         if project_manifest.schema_version == 3:
             mcp_plan = mcp_project.plan_project(
                 project.path,
@@ -1012,6 +1004,27 @@ def _install_project_once(
             result.messages.append(f"{terminal_text(project.alias)}: Skillfile.json not found; skipped")
             _publish_empty_dispatch_scope(config, project, options, result)
             return result
+
+        if project_manifest.schema_version in (2, 3):
+            # Resolve journals before any ignore repair, skip or ownership scan.
+            # Only recovery may consume prepared sidecars.
+            recovery = _transaction_engine(config.path.parent)
+            try:
+                if options.dry_run:
+                    recovery.check_recovery_for_plan()
+                else:
+                    with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
+                        recovery.recover(recovery_lock)
+                        if manifest.load_manifest(project.path) != project_manifest:
+                            raise _concurrent_state_change("project declaration changed during recovery")
+            except transactions.TransactionError as exc:
+                result.status = "failed"
+                message = _schema2_failure_text(exc, verbose=options.verbose)
+                if project_manifest.schema_version == 3:
+                    _record_mcp_failure(result, None, exc, dry_run=options.dry_run, detail=message)
+                else:
+                    result.errors.append(message)
+                return result
 
         agents = project_manifest.agents or project.agents or config.default_agents
         expected_ignore = adapters.required_gitignore_entries(agents)

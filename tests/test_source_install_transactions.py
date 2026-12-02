@@ -2967,3 +2967,34 @@ def test_unjournaled_sidecar_names_refuse_without_changes(tmp_path, csk_home, su
     foreign.rmdir()
     _install_ok(cfg, dry_run=True)
     _install_ok(cfg)
+
+
+# U8-p21: pending recovery precedes .gitignore repair or skip; clean state still admits an ordinary install.
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_pending_journal_precedes_project_ignore_gate(tmp_path, csk_home, dry_run):
+    project, cfg, _ = _basic_fixture(tmp_path, csk_home)
+    path = project / "Skillfile.json"
+    document = json.loads(path.read_bytes())
+    document["ignore_mode"] = "gitignore"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    original_manifest = path.read_bytes()
+    ignore = project / ".gitignore"
+    original_ignore = b"# operator policy\n"
+    ignore.write_bytes(original_ignore)
+    journal = csk_home / "state/transactions/v1" / ("f" * 32 + ".json")
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_bytes(b"invalid journal")
+    result = _install(cfg, dry_run=dry_run, fix_gitignore=True)
+    assert result.status == "failed"
+    reason = "transaction_recovery_required" if dry_run else "invalid journal"
+    assert reason in result.errors[0], result.errors
+    assert path.read_bytes() == original_manifest and ignore.read_bytes() == original_ignore
+    assert journal.read_bytes() == b"invalid journal"
+    assert not (project / "Skillfile.lock.json").exists()
+    journal.unlink()
+    if dry_run:
+        clean_preview = _install(cfg, dry_run=True, fix_gitignore=True)
+        assert clean_preview.status == "skipped" and any("gitignore_required" in m for m in clean_preview.messages)
+        assert ignore.read_bytes() == original_ignore
+    _install_ok(cfg, fix_gitignore=True)
+    assert ignore.read_bytes().startswith(original_ignore) and (project / "Skillfile.lock.json").is_file()
