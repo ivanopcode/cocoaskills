@@ -401,6 +401,67 @@ def test_publisher_stage_does_not_hide_canonical_entry(cfg):
     assert (stage / "in-progress").read_bytes() == b"producer"
 
 
+# U2-p8: real and dry prune preserve a paused writer's private file or directory, even with an old mtime.
+@pytest.mark.parametrize("writer", ["snapshot", "config"])
+def test_prune_preserves_live_private_staging(cfg, monkeypatch, writer):
+    from csk import config as config_module
+
+    home = cfg.path.parent
+    stale = _snap(home)
+    reached, release = Event(), Event()
+    stages = []
+
+    def pause(stage):
+        stages.append(stage)
+        os.utime(stage, (1, 1), follow_symlinks=False)
+        reached.set()
+        assert release.wait(30)
+
+    if writer == "snapshot":
+        def archive(repo, commit, stage):
+            (stage / "first").write_bytes(b"partial")
+            pause(stage)
+            (stage / "last").write_bytes(b"complete")
+
+        monkeypatch.setattr(snapshot.git_ops, "archive", archive)
+        publish = lambda: snapshot.get_snapshot(home, "tools", home, OTHER)
+    else:
+        config_module.save_config(cfg)
+        replace_file = os.replace
+
+        def publish_file(source, destination, *args, **kwargs):
+            if destination == cfg.path:
+                pause(Path(source))
+            return replace_file(source, destination, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", publish_file)
+        publish = lambda: config_module.save_config(replace(cfg, preferred_locale="en"))
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        job = workers.submit(publish)
+        try:
+            assert reached.wait(30)
+            stage, = stages
+            for dry in (True, False):
+                report, ok = _run(cfg, dry)
+                assert ok and stale.exists() == dry
+                assert any(row["commit"] == SHA and row["removed"] == (not dry) for row in report.entries)
+                if writer == "snapshot":
+                    assert (stage / "first").read_bytes() == b"partial"
+                    assert not snapshot.snapshot_dir(home, "tools", OTHER).exists()
+                else:
+                    assert json.loads(stage.read_bytes())["preferred_locale"] == "en"
+                    assert config_module.load_config(cfg.path, quiet=True).preferred_locale == "ru"
+        finally:
+            release.set()
+        job.result()
+    assert not stage.exists()
+    if writer == "snapshot":
+        assert (snapshot.snapshot_dir(home, "tools", OTHER) / "last").read_bytes() == b"complete"
+    else:
+        assert config_module.load_config(cfg.path, quiet=True).preferred_locale == "en"
+
+
 # Missing descriptor authority refuses before the first destructive action on entries and leftovers.
 def test_no_descriptor_mutation_preserves_store(cfg, monkeypatch):
     home = cfg.path.parent
