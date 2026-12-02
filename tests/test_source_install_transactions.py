@@ -2998,3 +2998,33 @@ def test_pending_journal_precedes_project_ignore_gate(tmp_path, csk_home, dry_ru
         assert ignore.read_bytes() == original_ignore
     _install_ok(cfg, fix_gitignore=True)
     assert ignore.read_bytes().startswith(original_ignore) and (project / "Skillfile.lock.json").is_file()
+
+
+def test_source_install_replans_when_recovery_changes_the_ignore_policy(tmp_path, csk_home, monkeypatch):
+    # Recovery may restore a different Skillfile. Replan before skip or repair, preserving the user's ignore file.
+    project, cfg, _ = _basic_fixture(tmp_path, csk_home)
+    declaration = project / "Skillfile.json"
+    original = json.loads(declaration.read_bytes())
+    declaration.write_text(json.dumps({**original, "ignore_mode": "gitignore"}), encoding="utf-8")
+    recovered = json.dumps({**original, "ignore_mode": "exclude"}).encode()
+    ignore = project / ".gitignore"
+    user_bytes = b"# user rules\n"
+    ignore.write_bytes(user_bytes)
+    recover = TransactionEngine.recover
+    replayed = False
+
+    def replay(engine, guard):
+        nonlocal replayed
+        recover(engine, guard)
+        if not replayed:
+            # Model an ignore-policy transaction restoring its Skillfile preimage under the actual home lock.
+            guard.assert_held()
+            declaration.write_bytes(recovered)
+            replayed = True
+
+    monkeypatch.setattr(TransactionEngine, "recover", replay)
+    _install_ok(cfg)
+    assert replayed and declaration.read_bytes() == recovered
+    assert ignore.read_bytes() == user_bytes
+    assert (project / "Skillfile.lock.json").is_file()
+    assert (project / ".agents" / "skills").is_dir()
