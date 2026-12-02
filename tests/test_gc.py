@@ -5,6 +5,8 @@ import os
 import shutil
 import stat
 
+import pytest
+
 from conftest import make_config, make_project, make_skill_repo, write_skillfile
 
 from csk import gc, installer
@@ -741,3 +743,51 @@ def test_validate_legacy_runtime_and_install_succeed_with_ds_store_registry_skil
     assert removed == 1
     assert not stale_ds2.parent.exists()
     assert not any("stale-ds-2" in w for w in warnings)
+
+
+# A corrupt or unreadable registry cannot be replaced with just the current consumer.
+@pytest.mark.parametrize("fault", ["syntax", "shape", "unreadable"])
+def test_record_consumer_refuses_uncertain_registry(tmp_path, monkeypatch, fault):
+    from csk import consumers, snapshot_retention
+
+    home = tmp_path / "home"
+    home.mkdir()
+    registry = consumers.registry_path(home)
+    first, second = tmp_path / "first", tmp_path / "second"
+    consumers.record_consumer(home, first)
+    good = registry.read_bytes()
+    if fault == "unreadable":
+        def denied(*args, **kwargs):
+            raise PermissionError("unreadable test registry")
+        monkeypatch.setattr(snapshot_retention, "read_reference", denied)
+    else:
+        registry.write_bytes(b"{" if fault == "syntax" else b'{"schema_version":1,"consumers":false}')
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="consumers.json"):
+        consumers.record_consumer(home, second)
+    assert registry.read_bytes() == before
+    monkeypatch.undo()
+    registry.write_bytes(good)
+    consumers.record_consumer(home, second)
+    assert consumers.load_consumers(home) == [first, second]
+
+# Refusing a damaged registry on reinstall protects already-published contexts and membership.
+def test_install_preserves_context_when_consumer_registry_is_corrupt(tmp_path, skills_root, csk_home):
+    project = make_project(tmp_path)
+    make_skill_repo(skills_root, "one", tag="v1")
+    write_skillfile(project, {"schema_version": 1, "skills": [{"name": "one", "tag": "v1"}]})
+    config = make_config(csk_home, skills_root, project)
+    assert not installer.install(config)[0].errors
+    marker = project / ".agents/skills/one/.csk-install.json"
+    installed = marker.read_bytes()
+    registry = csk_home / "consumers.json"
+    good = registry.read_bytes()
+    registry.write_bytes(b"broken")
+    write_skillfile(project, {"schema_version": 1, "skills": []})
+    refused = installer.install(config)[0]
+    assert any("consumers.json" in error for error in refused.errors)
+    assert registry.read_bytes() == b"broken"
+    assert marker.read_bytes() == installed
+    registry.write_bytes(good)
+    assert not installer.install(config)[0].errors
+    assert not marker.exists()

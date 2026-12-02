@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from . import protocol_json
+from . import dispatch, protocol_json, snapshot_retention
 
 import json
+import os
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -22,16 +24,39 @@ def registry_path(csk_home: Path) -> Path:
 
 def load_consumers(csk_home: Path) -> list[Path]:
     path = registry_path(csk_home)
-    if not path.exists():
-        return []
     try:
-        data = protocol_json.loads_compatible(protocol_json.read_bytes(path))
-    except (protocol_json.ProtocolJSONError, OSError):
+        info = path.lstat()
+    except FileNotFoundError:
         return []
-    raw = data.get("consumers") if isinstance(data, dict) else None
-    if not isinstance(raw, list):
-        return []
-    return [Path(item) for item in raw if isinstance(item, str) and item]
+    except OSError as exc:
+        raise ValueError(f"cannot inspect {path}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path} is not a regular non-link file")
+    try:
+        value = protocol_json.loads(snapshot_retention.read_reference(path, info))
+    except (OSError, protocol_json.ProtocolJSONError) as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(value, dict) or set(value) != {
+        "schema_version",
+        "consumers",
+    }:
+        raise ValueError(f"{path} has an invalid object shape")
+    if type(value.get("schema_version")) is not int or value["schema_version"] != SCHEMA_VERSION:
+        raise ValueError(f"{path} has an unsupported schema_version")
+    raw = value.get("consumers")
+    if (
+        not isinstance(raw, list)
+        or not all(isinstance(item, str) and item for item in raw)
+        or raw != sorted(set(raw))
+    ):
+        raise ValueError(f"{path} has an invalid consumers list")
+    result: list[Path] = []
+    for item in raw:
+        candidate = Path(item)
+        if not candidate.is_absolute() or Path(os.path.abspath(candidate)) != candidate:
+            raise ValueError(f"{path} contains a non-canonical consumer path")
+        result.append(candidate)
+    return result
 
 
 def record_consumer(csk_home: Path, project_root: Path) -> None:
@@ -60,6 +85,6 @@ def encode_consumers(values: Iterable[Path]) -> bytes:
 
 def _write(csk_home: Path, consumers: list[str]) -> None:
     csk_home.mkdir(parents=True, exist_ok=True)
-    registry_path(csk_home).write_bytes(
-        encode_consumers(Path(path) for path in consumers)
+    dispatch.atomic_write_bytes(
+        registry_path(csk_home), encode_consumers(Path(path) for path in consumers), mode=0o600
     )

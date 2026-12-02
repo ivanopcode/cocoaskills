@@ -304,40 +304,7 @@ def prune_snapshots(config: GlobalConfig, policy: retention.Policy, *,
 
 
 def _load_consumers_strict(csk_home: Path) -> list[Path]:
-    path = consumers.registry_path(csk_home)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return []
-    except OSError as exc:
-        raise ValueError(f"cannot inspect {path}: {exc}") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{path} is not a regular non-link file")
-    try:
-        value = protocol_json.loads(retention.read_reference(path, info))
-    except (OSError, protocol_json.ProtocolJSONError) as exc:
-        raise ValueError(f"cannot read {path}: {exc}") from exc
-    if not isinstance(value, dict) or set(value) != {
-        "schema_version",
-        "consumers",
-    }:
-        raise ValueError(f"{path} has an invalid object shape")
-    if value.get("schema_version") != consumers.SCHEMA_VERSION:
-        raise ValueError(f"{path} has an unsupported schema_version")
-    raw = value.get("consumers")
-    if (
-        not isinstance(raw, list)
-        or not all(isinstance(item, str) and item for item in raw)
-        or raw != sorted(set(raw))
-    ):
-        raise ValueError(f"{path} has an invalid consumers list")
-    result: list[Path] = []
-    for item in raw:
-        candidate = Path(item)
-        if not candidate.is_absolute() or Path(os.path.abspath(candidate)) != candidate:
-            raise ValueError(f"{path} contains a non-canonical consumer path")
-        result.append(candidate)
-    return result
+    return consumers.load_consumers(csk_home)
 
 
 def _collect_marker_root(
