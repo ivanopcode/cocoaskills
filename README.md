@@ -548,18 +548,18 @@ a configuration it cannot load. `--all-os` includes every supported OS. See
 - `pytest` and `pytest-xdist` run the test suite. Run `uv run pytest -q` for the
   full suite or focused test paths; temporary output belongs under `.temp/` or
   an external short-lived temp directory.
-- На macOS и Linux (amd64, arm64) csk проверяет и устанавливает Go 1.27.3
-  для сборки навыков. Параметр `CSK_NO_AUTO_TOOLCHAIN=1` отключает загрузку.
+- На macOS и Linux (amd64, arm64) csk проверяет и устанавливает Go 1.27.4
+  для сборки навыков, если нет явно выбранного Go, сохранённого тулчейна или совместимой установки в стандартных системных каталогах. Параметр `CSK_NO_AUTO_TOOLCHAIN=1` отключает загрузку.
   Для собственной установки задайте абсолютный `CSK_GO` или `GOROOT`.
   На Windows явный выбор обязателен. Квалифицированы семейства 1.26 (от
-  1.26.10) и 1.27 (от 1.27.3). Более ранние и prerelease-версии этих семейств
+  1.26.11) и 1.27 (от 1.27.3). Более ранние и prerelease-версии этих семейств
   отклоняются с `insecure_go_release`, семейства 1.25 и старше — с
   `unsupported_go_family`. Порог нужен для исправленной проверки
   TLS-сертификатов: собранные CLI включают стандартную библиотеку выбранного Go.
   Новая версия тулчейна меняет cache key; следующая установка или обновление
   пересобирает CLI. Семейства новее 1.27 принимаются с предупреждением;
   строгий отказ задаётся через `builds.go_future_families = "refuse"` или
-  `CSK_GO_FUTURE_FAMILIES=refuse`. CI закрепляет Go 1.26.10 и 1.27.3 через
+  `CSK_GO_FUTURE_FAMILIES=refuse`. CI закрепляет Go 1.26.11 и 1.27.4 через
   `actions/setup-go@v7` в `.github/workflows/ci.yml`; кэш сборок находится в
   `<csk-home>/builds/go-v1/`.
 - `mypy` performs strict source type checking. Run `uv run mypy`; it writes no

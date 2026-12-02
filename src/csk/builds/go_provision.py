@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import sys
@@ -22,18 +23,25 @@ from urllib.parse import urlsplit
 from .. import locking, protocol_json
 from . import toolchain
 
-VERSION = "1.27.3"
-# The published archive SHA-256 values are listed at https://go.dev/dl/#go1.27.3.
+VERSION = "1.27.4"
+# The published archive SHA-256 values are listed at https://go.dev/dl/#go1.27.4.
 DIGESTS = {
-    "darwin-amd64": "b6f8e931e4ab497fcde6da8ae4499a58f9d258e55c8a80824a516eae5950a750",
-    "darwin-arm64": "dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2",
-    "linux-amd64": "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40",
-    "linux-arm64": "a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49",
+    "darwin-amd64": "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43",
+    "darwin-arm64": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4",
+    "linux-amd64": "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840",
+    "linux-arm64": "3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92",
 }
 RECEIPT = ".csk-tool-receipt.json"
 MAX_ARCHIVE = 256 << 20
 MAX_EXPANDED = 2 << 30
 MAX_ENTRIES = 100_000
+DOWNLOAD_TIMEOUT = 180
+HOST_ROOTS = (
+    Path("/opt/homebrew/opt/go/libexec"),
+    Path("/usr/local/go"),
+    Path("/usr/lib/go"),
+    Path("/usr/local/opt/go/libexec"),
+)
 
 
 @dataclass(frozen=True)
@@ -79,7 +87,7 @@ def _download(pin: Pin, output: BinaryIO) -> None:
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), _OfficialRedirect()
     )
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT
     size = 0
     with opener.open(pin.url, timeout=20) as response:
         length = response.headers.get("Content-Length")
@@ -289,6 +297,32 @@ def _publish(
     return selected
 
 
+def _trusted_host_go() -> Path | None:
+    """Read release evidence at fixed roots; the closed driver subsequently checks the binary."""
+    for candidate in HOST_ROOTS:
+        try:
+            root = candidate.resolve(strict=True)
+            launcher = root / "bin" / "go"
+            if launcher.resolve(strict=True) != launcher:
+                continue
+            if not stat.S_ISREG(launcher.stat().st_mode) or not os.access(launcher, os.X_OK):
+                continue
+            evidence = protocol_json.read_bytes(
+                root / "VERSION", maximum=toolchain.MAX_VERSION_OUTPUT, follow_symlinks=False,
+            )
+        except (OSError, RuntimeError):
+            continue
+        version = re.fullmatch(
+            rb"go(1\.[0-9]+)\.(0|[1-9][0-9]*)(?:\r?\ntime [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?(?:\r?\n)?",
+            evidence,
+        )
+        if version is not None:
+            floor = toolchain.MINIMUM_GO_RELEASES.get(version[1].decode("ascii"))
+            if floor is not None and int(version[2]) >= int(floor.rsplit(".", 1)[1]):
+                return launcher
+    return None
+
+
 def select(home: Path, *, allow_download: bool) -> tuple[Path, bool]:
     """Return a selected launcher and whether it came from the verified manager store."""
     explicit, goroot = os.environ.get("CSK_GO"), os.environ.get("GOROOT")
@@ -328,14 +362,20 @@ def select(home: Path, *, allow_download: bool) -> tuple[Path, bool]:
             if _physical_home(home) != physical:
                 raise ValueError("Go provisioning home changed during lookup")
             return existing, True
+        host_go = _trusted_host_go()
+        if host_go is not None:
+            return host_go, False
         if not allow_download or os.environ.get("CSK_NO_AUTO_TOOLCHAIN") == "1":
             raise toolchain.ToolchainError(
-                "go_toolchain_missing", "no sealed Go toolchain is available"
+                "go_toolchain_missing", "no sealed or compatible trusted host Go toolchain is available"
             )
         held = locking.held_manager_home_lock(home)
         if held is not None:
             return _publish(physical, home, pin, held), True
-        with locking.ManagerHomeLock(home) as guard:
+        # A second first use may wait for the bounded download and extraction.
+        # Respect an operator-configured timeout, including a non-blocking one.
+        wait = None if os.environ.get("CSK_LOCK_TIMEOUT") else DOWNLOAD_TIMEOUT + 120
+        with locking.ManagerHomeLock(home, timeout=wait) as guard:
             return _publish(physical, home, pin, guard), True
     except (
         OSError,
@@ -371,7 +411,12 @@ def configure(
             )
     forbidden = config.forbidden_roots if managed else (home, *config.forbidden_roots)
     root = os.environ.get("GOROOT")
-    goroot = selected.parent.parent if managed else Path(root) if root else None
+    if root:
+        goroot = Path(root)
+    elif managed or not os.environ.get("CSK_GO"):
+        goroot = selected.parent.parent
+    else:
+        goroot = None
     return replace(
         config,
         go_executable=selected,

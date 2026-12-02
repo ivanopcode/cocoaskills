@@ -818,7 +818,7 @@ def test_tested_go_families_match_the_qualified_release_set() -> None:
 
 @pytest.mark.parametrize(
     ("family", "version"),
-    [("1.26", "1.26.10"), ("1.26", "1.26.11"), ("1.27", "1.27.3"), ("1.27", "1.27.4")],
+    [("1.26", "1.26.11"), ("1.26", "1.26.12"), ("1.27", "1.27.3"), ("1.27", "1.27.4")],
 )
 def test_qualified_new_go_toolchains_are_accepted_under_the_full_lockdown(
     tmp_path: Path,
@@ -853,18 +853,19 @@ def test_qualified_new_go_toolchains_are_accepted_under_the_full_lockdown(
 @pytest.mark.parametrize(
     ("version", "floor"),
     [
-        ("go1.26.9", "1.26.10"),
+        ("go1.26.9", "1.26.11"),
+        ("go1.26.10", "1.26.11"),
         ("go1.27.3", "1.27.3"),
         ("go1.27.0", "1.27.3"),
         ("go1.27.2", "1.27.3"),
         ("go1.27rc1", "1.27.3"),
-        ("go1.26beta1", "1.26.10"),
+        ("go1.26beta1", "1.26.11"),
         ("go1.27", "1.27.3"),
         ("go1.27.3rc1", "1.27.3"),
         ("go1.27.3-devel", "1.27.3"),
-        ("go1.26.10+patched", "1.26.10"),
+        ("go1.26.10+patched", "1.26.11"),
         ("go1.27.03", "1.27.3"),
-        ("go1.26.010", "1.26.10"),
+        ("go1.26.010", "1.26.11"),
         ("devel go1.27-deadbeef", "1.27.3"),
     ],
 )

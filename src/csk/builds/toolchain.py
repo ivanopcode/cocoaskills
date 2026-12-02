@@ -36,7 +36,7 @@ TOOLCHAIN_ALGORITHM: Final = "curator-go-toolchain-v1"
 GO_RELPATH: Final = "bin/go"
 TESTED_GO_FAMILIES: Final[tuple[str, ...]] = ("1.26", "1.27")
 MINIMUM_GO_RELEASES: Final[Mapping[str, str]] = MappingProxyType(
-    {"1.26": "1.26.10", "1.27": "1.27.3"}
+    {"1.26": "1.26.11", "1.27": "1.27.3"}
 )
 _MINIMUM_GO_FAMILY: Final = (1, 23)
 

@@ -1435,10 +1435,19 @@ Both Go build drivers use an absolute launcher. An explicit `CSK_GO` executable 
 Go family and toolchain fingerprint checks. If both variables are set they must identify
 the same executable. Package content and the caller's PATH cannot select the launcher.
 
-On macOS and Linux (amd64 and arm64), csk can download the official Go 1.27.3
-archive when no explicit selection or validated stored toolchain exists. It verifies
+On macOS and Linux (amd64 and arm64), csk can download the official Go 1.27.4
+archive after checking the explicit selection, the validated stored toolchain and
+the compatible installation at each of these fixed roots in order:
+`/opt/homebrew/opt/go/libexec`, `/usr/local/go`, `/usr/lib/go`, `/usr/local/opt/go/libexec`. It verifies
 the entire archive digest before extraction. The manager publishes the toolchain at
-`<csk-home>/tools/store/go/1.27.3/<os>-<arch>/go` alongside a private csk receipt.
+`<csk-home>/tools/store/go/1.27.4/<os>-<arch>/go` alongside a private csk receipt.
 `CSK_NO_AUTO_TOOLCHAIN=1` disables the download and still allows a validated stored
-installation. Status and dry runs only inspect existing selections. Windows uses an
+installation or a compatible fixed host root. Status and dry runs only inspect existing selections. Windows uses an
 explicit installation.
+
+
+A damaged stored receipt or executable stops selection so it can be inspected.
+When all csk processes using that home have stopped, move the affected platform
+directory outside the Go store. The next install can publish a fresh verified copy.
+A private `.csk-go-*` staging directory from an interrupted process can also be
+removed after confirming that no install is running.

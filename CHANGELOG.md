@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Go-built skills can provision the pinned official Go 1.27.3 toolchain on macOS and
+- Go-built skills can reuse a trusted system installation or automatically provision Go 1.27.4 on macOS and Linux (amd64 and arm64). Explicit Go selections on every platform must pass the version policy, including the Go 1.26.11 minimum for the 1.26 family.
+
+- Go-built skills can provision the pinned official Go 1.27.4 toolchain on macOS and
   Linux (arm64 and amd64). Use `CSK_GO` or `GOROOT` to select an installation and
   `CSK_NO_AUTO_TOOLCHAIN=1` to prohibit downloads.
 

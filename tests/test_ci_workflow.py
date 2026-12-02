@@ -455,7 +455,7 @@ def test_external_build_repeat_is_manual_windows_only() -> None:
     assert job["runs-on"] == "windows-latest"
     assert job["timeout-minutes"] == 240
     go_setup = next(step for step in job["steps"] if step.get("uses") == "actions/setup-go@v7")
-    assert go_setup["with"] == {"go-version": "1.27.3", "cache": False}
+    assert go_setup["with"] == {"go-version": "1.27.4", "cache": False}
     run_steps = [step for step in job["steps"] if "run" in step]
     repeat = next(step for step in run_steps if step["name"] == "Repeat cold external build installs")
     assert repeat["env"] == {"CSK_EXTERNAL_BUILD_REPEAT": "1"}
@@ -616,8 +616,8 @@ def test_go_qualification_lanes_pin_each_family_across_all_platforms() -> None:
     assert isinstance(workflow, dict)
     jobs = workflow["jobs"]
     expected_go = [
-        {"version": "1.26.10", "family": "1.26"},
-        {"version": "1.27.3", "family": "1.27"},
+        {"version": "1.26.11", "family": "1.26"},
+        {"version": "1.27.4", "family": "1.27"},
     ]
 
     for job_id in ("fast_go_e2e", "merge_go_e2e"):
