@@ -1692,7 +1692,9 @@ def test_cli_commands_parse_before_reporting_unloadable_config(
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "missing-check-config.json"))
     assert cli.main(["check", "app"]) == 2, kind
     check_error = capsys.readouterr().err
-    assert "Unknown project alias: app" in check_error, (kind, check_error)
+    # Removing only the user file preserves system-policy refusals; otherwise no project is registered.
+    expected = "Malformed JSON in system config" if kind == "system-config-malformed" else "Unknown project alias: app"
+    assert expected in check_error, (kind, check_error)
     assert "invalid choice" not in check_error, (kind, check_error)
 
 
