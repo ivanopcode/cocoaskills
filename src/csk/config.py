@@ -186,6 +186,9 @@ class GlobalConfig:
     user_file_was_missing: bool = field(default=False, compare=False, repr=False)
     _inherited_values: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
+    # Provenance belongs to the effective read and is never stored in schema 1.
+    posture_sources: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
+
     def trusted_registries(self) -> tuple[RegistryConfig, ...]:
         """Effective registries: built-in defaults plus configured entries.
 
@@ -297,12 +300,17 @@ def _read_config_object(path: Path, label: str) -> dict[str, Any] | None:
     return data
 
 
-def _with_system_config(user_data: dict[str, Any], *, quiet: bool) -> dict[str, Any]:
+def _with_system_config(
+    user_data: dict[str, Any], *, quiet: bool, locked_keys: set[str] | None = None
+) -> dict[str, Any]:
     path = system_config_path()
     data = _read_config_object(path, "system")
     if data is None:
         return user_data
-    return _apply_system_config(data, user_data, path, quiet=quiet)
+    merged = _apply_system_config(data, user_data, path, quiet=quiet)
+    if locked_keys is not None:
+        locked_keys.update(data.get("locked", []))
+    return merged
 
 
 def _remember_system_defaults(
@@ -321,11 +329,13 @@ def default_config(
     path: Path, *, quiet: bool = False, explicit_fields: frozenset[str] = frozenset()
 ) -> GlobalConfig:
     """Effective first-run configuration, without creating any machine state."""
-    data = _with_system_config({"schema_version": SCHEMA_VERSION}, quiet=quiet)
+    locked_keys: set[str] = set()
+    data = _with_system_config({"schema_version": SCHEMA_VERSION}, quiet=quiet, locked_keys=locked_keys)
     system_only = data.keys() - explicit_fields
     data.setdefault("skills_root", str(path.absolute().parent / "skills"))
     data.setdefault("projects", {})
-    return _remember_system_defaults(parse_config(data, path), system_only)
+    parsed = parse_config(data, path, locked_keys=frozenset(locked_keys))
+    return _remember_system_defaults(parsed, system_only)
 
 
 def load_config(path: Path | None = None, *, quiet: bool = False) -> GlobalConfig:
@@ -333,11 +343,13 @@ def load_config(path: Path | None = None, *, quiet: bool = False) -> GlobalConfi
     user_data = _read_config_object(resolved, "global")
     if user_data is None:
         return dataclasses.replace(default_config(resolved, quiet=quiet), user_file_was_missing=True)
-    merged = _with_system_config(user_data, quiet=quiet)
+    locked_keys: set[str] = set()
+    merged = _with_system_config(user_data, quiet=quiet, locked_keys=locked_keys)
     if "skills_root" not in user_data:
         # The on-disk schema still requires this field in the user file.
         merged.pop("skills_root", None)
-    return _remember_system_defaults(parse_config(merged, resolved), merged.keys() - user_data.keys())
+    parsed = parse_config(merged, resolved, locked_keys=frozenset(locked_keys))
+    return _remember_system_defaults(parsed, merged.keys() - user_data.keys())
 
 
 def _apply_system_config(
@@ -391,7 +403,9 @@ def _apply_system_config(
     return merged
 
 
-def parse_config(data: dict[str, Any], path: Path) -> GlobalConfig:
+def parse_config(
+    data: dict[str, Any], path: Path, *, locked_keys: frozenset[str] = frozenset()
+) -> GlobalConfig:
     if not isinstance(data, dict):
         raise ConfigError("Global config must be a JSON object")
     _reject_unknown_fields(data, set(MANAGER_KEYS), "top level")
@@ -521,7 +535,15 @@ def parse_config(data: dict[str, Any], path: Path) -> GlobalConfig:
             checkout_alias=checkout_alias,
         )
 
+    posture_sources: dict[str, str] = {}
+    for member, gate in (("mode", "audit-mode"), ("registry_policy", "registry-policy")):
+        if member in (data.get("audit") or {}):
+            posture_sources[gate] = "lock" if "audit" in locked_keys else "explicit"
+    if "allowed_sources" in data:
+        posture_sources["source-allowlist"] = "lock" if "allowed_sources" in locked_keys else "explicit"
+
     return GlobalConfig(
+        posture_sources=posture_sources,
         path=path,
         skills_root=Path(skills_root_raw).expanduser(),
         preferred_locale=preferred_locale,

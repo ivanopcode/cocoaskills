@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Status reports machine security posture and the origin of effective settings. Project shell environments can be approved by digest, listed and revoked. Diagnostic commands report permissive posture.
+
 - Go-built skills can reuse a trusted system installation or provision the pinned
   Go 1.27.4 release on macOS and Linux (amd64 and arm64). Set `CSK_GO` or
   `GOROOT` to select an installation, including on Windows. Go 1.26 requires

@@ -102,6 +102,32 @@ def _run_command_copy(
     return run_cli(source_root, render_argv(command, run_root), cwd=cwd, env=env), run_root
 
 
+# Independent expected schema-1 feature delta; every other released byte is still compared.
+_POSTURE_WARNING = (
+    b"warning: security_posture_permissive: set security_posture: hardened in the machine "
+    b"configuration to adopt the hardened defaults (requires a newer configuration schema).\n"
+)
+_POSTURE_TEXT = (
+    b"security_posture: permissive (profile)\nhook-trust: A-warning (shipped)\n"
+    b"registry-policy: advisory (profile)\naudit-mode: advisory (profile)\nsource-allowlist: 0 (profile)\n"
+)
+
+
+def _posture_expected_json(released: bytes) -> bytes:
+    assert released.count(b'    "skillfile_present":') == 1
+    rows = [
+        {"gate": "security_posture", "source": "profile", "value": "permissive"},
+        {"gate": "hook-trust", "source": "shipped", "value": "A-warning"},
+        {"gate": "registry-policy", "source": "profile", "value": "advisory"},
+        {"gate": "audit-mode", "source": "profile", "value": "advisory"},
+        {"gate": "source-allowlist", "source": "profile", "value": 0},
+    ]
+    lines = json.dumps(rows, indent=2, sort_keys=True).splitlines()
+    field = '    "security_posture_rows": ' + lines[0] + '\n'
+    field += '\n'.join('    ' + line for line in lines[1:]) + ',\n'
+    return released.replace(b'    "skillfile_present":', field.encode() + b'    "skillfile_present":')
+
+
 @pytest.mark.parametrize("slug", _command_ids())
 def test_cli_v1_golden_byte_identical(
     slug: str,
@@ -279,6 +305,16 @@ def test_cli_v1_golden_byte_identical(
             exit_code=released.exit_code, stdout=expected_stdout,
             stderr=released.stderr, version=released.version,
             terminal_width=released.terminal_width,
+        )
+    if slug in {"status-alias", "status-bare", "status-all", "status-check", "status-json", "config-show", "audit-alias"}:
+        stdout = released.stdout
+        if slug == "status-json":
+            stdout = _posture_expected_json(stdout)
+        elif slug.startswith("status-"):
+            stdout = _POSTURE_TEXT + stdout
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=stdout, stderr=_POSTURE_WARNING + released.stderr,
+            version=released.version, terminal_width=released.terminal_width,
         )
     if slug == "init-empty":
         # Outside-Git init now refuses without writing either policy or manifest;
@@ -653,6 +689,7 @@ def test_status_json_golden_rejects_one_byte_product_drift_at_alternate_width(
             released.stdout, root=str(released_root), version=released.version
         )
     )
+    released_bytes = _posture_expected_json(released_bytes)
     assert len(candidate_bytes) == len(released_bytes) + 1
     assert candidate_bytes == released_bytes.replace(
         b'"alias": "demo"', b'"alias": "demox"', 1

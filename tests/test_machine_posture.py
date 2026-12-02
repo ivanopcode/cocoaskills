@@ -1,0 +1,193 @@
+import json
+
+import pytest
+
+from conftest import make_project
+from csk import cli, config, hook_trust, status
+
+
+def machine(tmp_path, monkeypatch, user=None, system=None):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    user_path = home / "config.json"
+    system_path = tmp_path / "organization.json"
+    project = make_project(tmp_path, "demo")
+    (project / "Skillfile.json").write_text('{"schema_version":1,"skills":[]}')
+    monkeypatch.setenv("CSK_CONFIG", str(user_path))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(system_path))
+    if user is not None:
+        user_path.write_text(json.dumps({"schema_version": 1, "projects": {"demo": {"path": str(project)}},
+                                         "skills_root": str(home / "skills"), **user}))
+    if system is not None:
+        system_path.write_text(json.dumps({"schema_version": 1, **system}))
+    return home, project
+
+
+# U11-p1: defaults, explicit defaults, unlocked inherited settings, and locks have distinct sources.
+@pytest.mark.parametrize(("user", "system", "audit", "registry", "allowlist"), [
+    (None, None, ("advisory", "profile"), ("advisory", "profile"), (0, "profile")),
+    ({"audit": {"mode": "advisory"}, "allowed_sources": []}, None,
+     ("advisory", "explicit"), ("advisory", "profile"), (0, "explicit")),
+    ({}, {"audit": {"registry_policy": "strict"}, "allowed_sources": ["example/repo"]},
+     ("advisory", "profile"), ("strict", "explicit"), (1, "explicit")),
+    ({"audit": {"mode": "advisory"}}, {"locked": ["audit", "allowed_sources"],
+     "audit": {"mode": "strict"}, "allowed_sources": []},
+     ("strict", "lock"), ("advisory", "profile"), (0, "lock")),
+])
+def test_posture_sources(tmp_path, monkeypatch, user, system, audit, registry, allowlist):
+    home, _ = machine(tmp_path, monkeypatch, user, system)
+    before = list(home.iterdir())
+    rows = status.security_posture_rows(config.load_config())
+    assert [(r["gate"],r["value"],r["source"]) for r in rows] == [
+        ("security_posture","permissive","profile"), ("hook-trust","A-warning","shipped"),
+        ("registry-policy", *registry), ("audit-mode", *audit), ("source-allowlist", *allowlist),
+    ]
+    assert list(home.iterdir()) == before
+
+
+# U11-p2: diagnostics warn exactly once; other commands and help stay quiet.
+@pytest.mark.parametrize("args", [
+    ["status", "demo"], ["status", "--all", "--json"], ["status", "demo", "--check"],
+    ["config", "show"], ["audit", "demo", "--json"], ["list"], ["status", "--help"],
+    ["audit", "--help"], ["hook", "approvals"],
+])
+def test_posture_warning_scope(tmp_path, monkeypatch, capsys, args):
+    home, _ = machine(tmp_path, monkeypatch, {})
+    before = (home / "config.json").read_bytes()
+    assert cli.main(args) == 0
+    out, err = capsys.readouterr()
+    warns = args[0] in ("status", "config", "audit") and "--help" not in args
+    assert err.count("security_posture_permissive") == int(warns)
+    if warns:
+        assert "set security_posture: hardened in the machine configuration to adopt the hardened defaults" in err
+    if args[0] == "status" and warns:
+        if "--json" in args:
+            payload = json.loads(out)
+            assert [row["gate"] for row in payload[0]["security_posture_rows"]] == [
+                "security_posture", "hook-trust", "registry-policy", "audit-mode", "source-allowlist"]
+        else:
+            assert out.count("security_posture: permissive (profile)") == 1
+    assert (home / "config.json").read_bytes() == before
+
+
+# Status in a fresh project reads the implicit machine posture without materializing its config.
+def test_fresh_status(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch)
+    monkeypatch.chdir(project)
+    assert cli.main(["status", "--json"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)[0]["security_posture_rows"][0]["value"] == "permissive"
+    assert err.count("security_posture_permissive") == 1
+    assert not list(home.iterdir())
+
+
+def fragments(project):
+    agents = project / ".agents"
+    agents.mkdir()
+    script = agents / "env.sh"
+    script.write_bytes(b"original")
+    return script
+
+
+# U11-p3: approvals bind exact bytes, path, issuer and timestamp. Stale approvals affect --check.
+def test_approval_lifecycle_and_status(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approvals"]) == 0
+    assert not (home / hook_trust.STATE_FILE).exists()
+    assert cli.main(["status", "demo", "--check"]) == 0
+    assert "shell_hook_env_unapproved" in capsys.readouterr().out
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    approved = hook_trust.inspect_file(home, path)
+    assert approved.data == b"original" and approved.diagnostic is None
+    assert approved.record.approved_by == "operator"
+    assert cli.main(["hook", "approvals"]) == 0
+    assert approved.record.sha256 in capsys.readouterr().out
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"] == [
+        {"path": str(path), "approved_by": "operator", "state": "approved"}]
+    path.write_bytes(b"changed")
+    assert cli.main(["status", "demo", "--check", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "shell_hook_env_changed"
+    path.unlink()
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert hook_trust.records(home)[str(path)] == approved.record
+    assert cli.main(["status", "demo", "--check"]) == 1
+    assert cli.main(["hook", "revoke", str(path)]) == 0
+    assert cli.main(["hook", "revoke", str(path)]) == 0
+    assert "No approval to revoke" in capsys.readouterr().out
+    assert hook_trust.records(home) == {}
+
+
+# A project-local registry cannot authorize anything; a linked registry is refused without mutation.
+def test_forged_approval_and_link(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    state = home / hook_trust.STATE_FILE
+    forged = project / hook_trust.STATE_FILE
+    state.rename(forged)
+    assert hook_trust.inspect_file(home, path).diagnostic == "shell_hook_env_unapproved"
+    try:
+        state.symlink_to(forged)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    before = forged.read_bytes()
+    assert cli.main(["hook", "revoke", str(path)]) == 2
+    assert "unsafe shell-hook approval file" in capsys.readouterr().err
+    assert state.is_symlink() and forged.read_bytes() == before
+
+
+# Manager approval records and published fragments participate in the same transaction.
+def test_manager_approves_published_bytes(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    assert cli.main(["install", "demo"]) == 0, capsys.readouterr()
+    for name in hook_trust.FILES:
+        seen = hook_trust.inspect_file(home, project / ".agents" / name)
+        assert seen.record and seen.record.approved_by == "manager"
+        assert seen.diagnostic is None
+    original = (home / hook_trust.STATE_FILE).read_bytes()
+    assert cli.main(["install", "demo"]) == 0
+    assert (home / hook_trust.STATE_FILE).read_bytes() == original
+
+
+
+# Missing input and revoking an unknown path leave first-use machine storage unchanged.
+def test_failed_approval_and_missing_revoke_leave_home_absent(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "absent"
+    path = tmp_path / "project/.agents/env.ps1"
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert cli.main(["hook", "revoke", str(path)]) == 0
+    assert "No approval to revoke" in capsys.readouterr().out
+    assert not home.exists()
+
+
+# Other filesystem objects cannot inherit a valid approval or damage the referring project.
+@pytest.mark.parametrize("kind", ["directory", "symlink", "hardlinked-registry", "corrupt-registry"])
+def test_unsafe_fragments_or_approval_state(tmp_path, monkeypatch, capsys, kind):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    state = home / hook_trust.STATE_FILE
+    previous = state.read_bytes()
+    if kind == "directory":
+        path.unlink()
+        path.mkdir()
+    elif kind == "symlink":
+        path.unlink()
+        other = tmp_path / "other"
+        other.write_bytes(b"original")
+        try:
+            path.symlink_to(other)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    elif kind == "hardlinked-registry":
+        (tmp_path / "other-state").hardlink_to(state)
+    else:
+        state.write_text('{"approvals":[{}]}')
+        previous = state.read_bytes()
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert state.read_bytes() == previous

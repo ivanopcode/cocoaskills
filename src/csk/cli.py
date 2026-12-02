@@ -35,6 +35,7 @@ from . import (
     gitignore_gate,
     global_install,
     hybrid,
+    hook_trust,
     identifiers,
     installer,
     mcp_declarations,
@@ -139,6 +140,16 @@ def _token_env_type(value: str) -> str:
     return value
 
 
+def _build_hook_parser() -> argparse.ArgumentParser:
+    parser = _CskArgumentParser(prog="csk hook", description="Manage approvals for project shell fragments.")
+    operations = parser.add_subparsers(dest="hook_command", required=True)
+    for verb, help_text in (("approve", "Approve the current bytes."), ("revoke", "Revoke an approval.")):
+        operations.add_parser(verb, help=help_text).add_argument("path", type=Path)
+    operations.add_parser("approvals", help="List recorded approvals.")
+    parser.set_defaults(command="hook", version=False)
+    return parser
+
+
 def _build_recover_parser() -> argparse.ArgumentParser:
     parser = _CskArgumentParser(prog="csk recover", description="Roll back one unfinished installation using its recorded preimages.")
     parser.add_argument("--rollback", required=True, metavar="TRANSACTION_ID")
@@ -151,7 +162,7 @@ def entry_parser_factories() -> dict[str, Callable[[], argparse.ArgumentParser]]
 
     return {"": build_parser, "check": _build_check_parser,
             "dispatch": _build_dispatch_parser, "recover": _build_recover_parser,
-            "mcp": mcp_settings.parser}
+            "mcp": mcp_settings.parser, "hook": _build_hook_parser}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -195,7 +206,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser: argparse.ArgumentParser
     factory = entry_parser_factories().get(arguments[0] if arguments else "", build_parser)
     parser = factory()
-    if is_check or is_dispatch or is_recover:
+    if is_check or is_dispatch or is_recover or arguments[:1] == ["hook"]:
         arguments = arguments[1:]
     try:
         args = parser.parse_args(arguments)
@@ -1030,6 +1041,33 @@ def _add_audit(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     )
 
 
+def _cmd_hook(args: argparse.Namespace) -> int:
+    home = config.config_path().parent
+    try:
+        if args.hook_command == "approvals":
+            for record in sorted(hook_trust.records(home).values(), key=lambda item: item.path):
+                print(f"{terminal_text(record.path)}  {record.sha256}  {record.approved_by}  {record.approved_at}")
+        else:
+            updated = hook_trust.mutate(home, args.path, revoke=args.hook_command == "revoke")
+            if updated is None:
+                print(f"No approval to revoke for {terminal_text(args.path)}")
+            else:
+                action = "Approved" if args.hook_command == "approve" else "Revoked"
+                print(f"{action} {terminal_text(updated.path)}")
+    except (OSError, ValueError, transactions.TransactionError) as exc:
+        print(f"error: {terminal_text(exc)}", file=sys.stderr)
+        return EXIT_CONFIG
+    return EXIT_OK
+
+
+def _warn_permissive_posture() -> None:
+    print(
+        "warning: security_posture_permissive: set security_posture: hardened in the machine "
+        "configuration to adopt the hardened defaults (requires a newer configuration schema).",
+        file=sys.stderr,
+    )
+
+
 def _cmd_cache_prune(args: argparse.Namespace) -> int:
     try:
         keep_last = None if args.keep_last is None else snapshot_retention.keep_count(args.keep_last)
@@ -1096,6 +1134,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             if result["deprecated_ignore_mode"] is not None:
                 print("Deprecated ignore_mode: " + result["deprecated_ignore_mode"])
         return EXIT_OK
+    if args.command == "hook":
+        return _cmd_hook(args)
     if args.command == "cache":
         return _cmd_cache_prune(args)
     if args.command == "bootstrap":
@@ -1148,6 +1188,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "status":
         if args.attest and (args.json or args.check):
             raise ValueError("--attest cannot be combined with --json or --check")
+        _warn_permissive_posture()
+        rows = status.security_posture_rows(cfg)
+        if not args.json:
+            print(status.render_posture(rows))
         cfg, alias = _cfg_and_alias_for_target(cfg, args)
         if getattr(args, "attest", False):
             results = attest.attest_projects(cfg, alias=alias)
@@ -1155,7 +1199,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             return EXIT_PARTIAL_FAIL if attest.has_revocation(results) else EXIT_OK
         statuses = status.collect_status(cfg, alias=alias)
         if args.json:
-            print(json.dumps(status.statuses_to_payload(statuses), indent=2, sort_keys=True))
+            projects = status.statuses_to_payload(statuses)
+            for project_payload in projects:
+                project_payload["security_posture_rows"] = rows
+            print(json.dumps(projects, indent=2, sort_keys=True))
         else:
             print(status.render_collected(statuses))
         digest_problems: list[str] = []
@@ -1492,12 +1539,21 @@ def _cmd_config_show() -> int:
         content = content.replace("\r\n", "\n").replace("\r", "\n")
     except FileNotFoundError:
         cfg = config.load_config(path)
+        _warn_permissive_posture()
         print("Config does not exist; using in-memory defaults")
         print(terminal_document(json.dumps(config.validate_config(cfg), indent=2)))
     except OSError as exc:
         print(f"error: cannot read config at {terminal_text(path)}: {terminal_text(exc)}", file=sys.stderr)
         return EXIT_CONFIG
     else:
+        # This command remains a raw-file diagnostic even for a damaged file.
+        # Only a recognized schema-1 document can establish its implicit posture.
+        try:
+            document = protocol_json.loads(content)
+        except protocol_json.ProtocolJSONError:
+            document = None
+        if isinstance(document, dict) and type(document.get("schema_version")) is int and document["schema_version"] == 1:
+            _warn_permissive_posture()
         print(terminal_document(content), end="")
     return EXIT_OK
 
@@ -2180,6 +2236,7 @@ def _cmd_global_install(cfg: config.GlobalConfig, args: argparse.Namespace) -> i
 
 def _cmd_audit(args: argparse.Namespace) -> int:
     cfg = config.load_config()
+    _warn_permissive_posture()
     if args.publish:
         return _cmd_audit_publish(args)
     if args.allow:

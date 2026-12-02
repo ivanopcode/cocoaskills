@@ -1893,7 +1893,13 @@ def test_cli_locked_conflict_warning_exactly_once_on_runnable(
         code = cli.main(argv)
         captured = capsys.readouterr()
         assert code == 0, (key, argv)
-        assert captured.err == "", (key, argv, captured.err)
+        if argv == ["config", "show"]:
+            assert captured.err == (
+                "warning: security_posture_permissive: set security_posture: hardened in the machine "
+                "configuration to adopt the hardened defaults (requires a newer configuration schema).\n"
+            )
+        else:
+            assert captured.err == "", (key, argv, captured.err)
 
 
 def test_cli_help_skips_config_and_dispatch_warns_once(

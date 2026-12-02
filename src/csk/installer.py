@@ -39,6 +39,7 @@ from . import (
     gitignore_gate,
     mcp_project,
     hashing,
+    hook_trust,
     hybrid,
     install_marker,
     locale,
@@ -3000,6 +3001,10 @@ def _materialization_targets(
             )
         )
 
+    targets.append(
+        _MaterializationTarget("55-hook-approvals", "project-shell", home / hook_trust.STATE_FILE)
+    )
+
     project_context_names = tuple(
         sorted(
             node.name
@@ -3979,6 +3984,10 @@ def _stage_materialization(
             desired[key] = (
                 staged_project / ".agents" / target.identifier
             )
+        elif target.target_class == "55-hook-approvals":
+            staged_approvals = staged_home / hook_trust.STATE_FILE
+            hook_trust.stage_manager_records(config.path.parent, project.path, staged_project, staged_approvals)
+            desired[key] = staged_approvals
         elif target.target_class == "80-removal":
             desired[key] = None
         else:

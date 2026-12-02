@@ -1,0 +1,251 @@
+"""Digest approvals for the two project shell fragments, stored in the manager home."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from . import config, protocol_json, transactions
+from .locking import ManagerHomeLock
+
+STATE_FILE = "hook-approvals.json"
+REVISION = "A-warning"
+FILES = ("env.sh", "env.ps1")
+Approver = Literal["manager", "operator"]
+
+
+@dataclass(frozen=True)
+class Record:
+    path: str
+    sha256: str
+    approved_by: Approver
+    approved_at: str
+
+
+@dataclass(frozen=True)
+class Inspection:
+    path: Path
+    data: bytes
+    diagnostic: str | None
+    record: Record | None
+
+
+def canonical_file(path: Path) -> Path:
+    if path.name not in FILES or path.parent.name != ".agents":
+        raise ValueError("expected a project .agents/env.sh or .agents/env.ps1")
+    return path.parent.parent.resolve() / ".agents" / path.name
+
+
+def _linked(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
+
+
+def _state_path(home: Path, project_env: Path | None = None) -> Path:
+    if project_env is not None and home.resolve().is_relative_to(project_env.parent.parent):
+        raise ValueError("shell-hook approvals must be stored outside the project")
+    try:
+        info = home.lstat()
+    except FileNotFoundError:
+        return home / STATE_FILE
+    if _linked(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"unsafe shell-hook approval directory: {home}")
+    if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise ValueError(f"shell-hook approval directory permits untrusted mutation: {home}")
+    return home / STATE_FILE
+
+
+def _windows_record(home: Path, *, read: bool) -> bytes | None:
+    from .builds import cache_windows as native
+
+    try:
+        with native._open_manager_home(home.absolute()) as parent:
+            if not read:
+                return None
+            with native._open_raw_handle(
+                home.absolute() / STATE_FILE,
+                desired_access=native._GENERIC_READ | native._READ_CONTROL | native._FILE_READ_ATTRIBUTES,
+                missing=FileNotFoundError(STATE_FILE),
+            ) as handle:
+                native._require_direct_child(parent, handle, STATE_FILE)
+                native._require_singly_linked_file(handle, STATE_FILE)
+                native._ensure_no_named_streams(handle, STATE_FILE)
+                native._validate_manager_home_security(handle, required_access=native._READ_CONTROL, label=STATE_FILE)
+                data = native._read_bounded_handle(handle, protocol_json.MAX_INPUT_BYTES, STATE_FILE)
+                current = native._revalidate_handle(handle, None, STATE_FILE)
+                native._require_direct_child(parent, current, STATE_FILE)
+                native._validate_manager_home_security(current, required_access=native._READ_CONTROL, label=STATE_FILE)
+                return data
+    except (native._MissingState, native._UntrustedState, native._CorruptState) as exc:
+        raise ValueError(f"cannot establish trusted shell-hook approval state: {exc}") from exc
+
+
+def _read_posix(path: Path, *, protected: bool) -> bytes:
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if protected:
+            parent = os.fstat(directory)
+            if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+                raise ValueError(f"unsafe shell-hook approval directory: {path.parent}")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"shell-hook input must be a regular file: {path}")
+            if protected and (info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+                raise ValueError(f"unsafe shell-hook approval file: {path}")
+            if info.st_size > protocol_json.MAX_INPUT_BYTES:
+                raise ValueError(f"shell-hook input exceeds size limit: {path}")
+            data = stream.read(info.st_size + 1)
+            after = os.fstat(stream.fileno())
+            if (len(data) != info.st_size or after.st_ctime_ns != info.st_ctime_ns
+                    or not os.path.samestat(info, os.stat(path.name, dir_fd=directory, follow_symlinks=False))):
+                raise ValueError(f"shell-hook input changed during read: {path}")
+    finally:
+        os.close(directory)
+    return data
+
+
+def records(home: Path) -> dict[str, Record]:
+    path = _state_path(home)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {}
+    if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"unsafe shell-hook approval file: {path}")
+    if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise ValueError(f"shell-hook approval file permits untrusted mutation: {path}")
+    if os.name == "nt":
+        data = _windows_record(home, read=True)
+        assert data is not None
+    else:
+        data = _read_posix(path, protected=True)
+    raw = protocol_json.loads(data)
+    if not isinstance(raw, dict) or set(raw) != {"approvals"} or not isinstance(raw["approvals"], list):
+        raise ValueError(f"invalid shell-hook approval state: {path}")
+    result: dict[str, Record] = {}
+    for item in raw["approvals"]:
+        if not isinstance(item, dict) or set(item) != {"path", "sha256", "approved_by", "approved_at"}:
+            raise ValueError(f"invalid shell-hook approval record: {path}")
+        name, digest, by, at = item["path"], item["sha256"], item["approved_by"], item["approved_at"]
+        if (not isinstance(name, str) or not Path(name).is_absolute()
+                or Path(name).name not in FILES or Path(name).parent.name != ".agents"
+                or os.path.normpath(name) != name or name in result
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or by not in ("manager", "operator") or not isinstance(at, str)
+                or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", at)):
+            raise ValueError(f"invalid shell-hook approval record: {path}")
+        datetime.fromisoformat(at.replace("Z", "+00:00"))
+        result[name] = Record(name, digest, by, at)
+    return result
+
+
+def payload(items: dict[str, Record]) -> dict[str, list[dict[str, str]]]:
+    return {"approvals": [asdict(items[key]) for key in sorted(items)]}
+
+
+def set_record(items: dict[str, Record], path: Path, data: bytes, by: Approver) -> Record:
+    name = str(canonical_file(path))
+    digest = hashlib.sha256(data).hexdigest()
+    existing = items.get(name)
+    if existing and existing.sha256 == digest and existing.approved_by == by:
+        return existing
+    record = Record(name, digest, by, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    items[name] = record
+    return record
+
+
+def _candidate_bytes(path: Path) -> bytes:
+    info = path.parent.lstat()
+    if _linked(info) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"unsafe project shell fragment directory: {path.parent}")
+    if os.name != "nt":
+        return _read_posix(path, protected=False)
+    from .builds import cache_windows as native
+    try:
+        with native._open_raw_handle(path.parent, desired_access=native._FILE_READ_ATTRIBUTES) as parent:
+            with native._open_raw_handle(path, desired_access=native._GENERIC_READ) as child:
+                native._require_direct_child(parent, child, path.name)
+                if child.standard.directory:
+                    raise ValueError(f"shell-hook input must be a regular file: {path}")
+                return native._read_bounded_handle(child, protocol_json.MAX_INPUT_BYTES, "project shell fragment")
+    except (native._UntrustedState, native._CorruptState) as exc:
+        raise ValueError(f"cannot establish readable shell fragment: {exc}") from exc
+
+
+def inspect_file(home: Path, path: Path) -> Inspection:
+    path = canonical_file(path)
+    _state_path(home, path)
+    return _inspect_bytes(path, _candidate_bytes(path), records(home).get(str(path)))
+
+
+def _inspect_bytes(path: Path, data: bytes, existing: Record | None) -> Inspection:
+    diagnostic = None
+    if existing is None:
+        diagnostic = "shell_hook_env_unapproved"
+    elif existing.sha256 != hashlib.sha256(data).hexdigest():
+        diagnostic = "shell_hook_env_changed"
+    return Inspection(path, data, diagnostic, existing)
+
+
+def mutate(home: Path, path: Path, *, revoke: bool) -> Record | None:
+    path = canonical_file(path)
+    state = _state_path(home, path)
+    if revoke and str(path) not in records(home):
+        return None
+    # Read before acquiring a creating lock: missing/unreadable candidates leave a fresh home untouched.
+    captured = None if revoke else _candidate_bytes(path)
+    with ManagerHomeLock(home) as lock:
+        transactions.TransactionEngine(home).require_recovered(lock)
+        if os.name == "nt":
+            _windows_record(home, read=False)
+        items = records(home)
+        if revoke:
+            previous = items.pop(str(path), None)
+            if previous is None:
+                return None
+        else:
+            assert captured is not None
+            if _candidate_bytes(path) != captured:
+                raise ValueError(f"project shell fragment changed during approval: {path}")
+            previous = set_record(items, path, captured, "operator")
+        config._write_json_atomic(state, payload(items))
+        return previous
+
+
+def stage_manager_records(home: Path, project: Path, staged_project: Path, destination: Path) -> None:
+    if os.name == "nt":
+        _windows_record(home, read=False)
+    items = records(home)
+    for name in FILES:
+        path = canonical_file(project / ".agents" / name)
+        _state_path(home, path)
+        set_record(items, path, _candidate_bytes(staged_project / ".agents" / name), "manager")
+    destination.write_text(json.dumps(payload(items), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    destination.chmod(0o600)
+
+
+def status_files(home: Path, project: Path, approvals: dict[str, Record]) -> tuple[dict[str, str], ...]:
+    rows = []
+    for name in FILES:
+        path = canonical_file(project / ".agents" / name)
+        approved = approvals.get(str(path))
+        try:
+            data = _candidate_bytes(path)
+        except FileNotFoundError:
+            if approved is not None:
+                rows.append({"path": approved.path, "state": "shell_hook_env_changed", "approved_by": approved.approved_by})
+            continue
+        _state_path(home, path)
+        seen = _inspect_bytes(path, data, approved)
+        row = {"path": str(seen.path), "state": seen.diagnostic or "approved"}
+        if seen.record is not None:
+            row["approved_by"] = seen.record.approved_by
+        rows.append(row)
+    return tuple(rows)

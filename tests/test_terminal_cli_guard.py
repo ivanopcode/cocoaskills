@@ -113,7 +113,23 @@ def prune_operation(tmp_path, monkeypatch, capsys, field, value):
     return received == marker and not (tmp_path / "config.json").exists()
 
 
+def hook_operation(tmp_path, monkeypatch, capsys, field, marker):
+    home = tmp_path / "home"
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    # Keep arbitrary terminal bytes in the record data, including Windows-illegal path characters.
+    from csk import hook_trust
+    path = tmp_path / marker / ".agents" / "env.sh"
+    record = hook_trust.Record(str(path), "a" * 64, "operator", "2026-12-01T12:00:00Z")
+    monkeypatch.setattr(hook_trust, "records", lambda home: {str(path): record})
+    monkeypatch.setattr(hook_trust, "mutate", lambda home, candidate, revoke: record)
+    args = ["hook", field] if field == "approvals" else ["hook", field, str(path)]
+    assert cli.main(args) == 0
+    captured = capsys.readouterr()
+    return terminal_text(path) in captured.out and not captured.err
+
+
 OPERATIONAL_COVERAGE = {
+    **{("hook", command): (hook_operation, (command,)) for command in ("approve", "approvals", "revoke")},
     ('config', 'build-ssh', 'doctor'): (doctor_operation, FIELDS),
     ('cache', 'prune'): (prune_operation, ('source', 'warning')),
 }
