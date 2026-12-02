@@ -370,17 +370,27 @@ def test_doctor_without_working_config(tmp_path, monkeypatch, capsys, state):
         (tmp_path / 'skills').mkdir()
         (tmp_path / 'project').mkdir()
         config.save_config(make_config(tmp_path, tmp_path / 'skills', tmp_path / 'project'))
+    denial = PermissionError("cannot read machine config")
     if state == 'unreadable':
         read = config.protocol_json.read_bytes
+
         def refuse_config(candidate):
             if candidate == path:
-                raise PermissionError("cannot read machine config")
+                raise denial
             return read(candidate)
+
         monkeypatch.setattr(config.protocol_json, 'read_bytes', refuse_config)
     if state != 'valid':
-        error = config.ConfigError if state == 'malformed' else PermissionError
-        with pytest.raises(error):
+        # Normal configuration reads keep the typed failure and its cause; doctor
+        # can still inspect explicit options without treating the config as absent.
+        with pytest.raises(config.ConfigError) as refused:
             config.load_config()
+        if state == 'unreadable':
+            assert refused.value.__cause__ is denial
+            assert str(refused.value) == f"Cannot read global config {path}: {denial}"
+        else:
+            assert isinstance(refused.value.__cause__, config.protocol_json.ProtocolJSONError)
+            assert str(refused.value).startswith(f"Malformed JSON in global config {path}:")
     before = path.read_bytes()
     before_files = {str(p): (p.stat().st_size, p.stat().st_mode, p.stat().st_mtime_ns) for p in tmp_path.rglob('*') if p.is_file()}
     assert cli.main(['config', 'build-ssh', 'doctor', '--all-os', '--identity', str(tmp_path / 'missing')]) == 0
