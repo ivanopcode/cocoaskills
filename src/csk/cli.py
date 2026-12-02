@@ -1514,19 +1514,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     if not _is_inside_git_worktree(root):
         raise manifest.ManifestError("A git repository is required for csk init")
-    loaded = manifest.load_manifest(root)
-    if loaded is not None:
-        skillfile_deprecations.require_writable({
-            "mcp_servers": loaded.mcp_servers,
-            **({"ignore_mode": loaded.ignore_mode} if loaded.ignore_mode is not None else {}),
-        })
-    ignore_mode = gitignore_gate.effective_mode(root, loaded.ignore_mode if loaded else None)
-    entries = adapters.all_gitignore_entries() + [dev_substitutions.DEV_MANIFEST_NAME]
-    if ignore_mode == "gitignore":
-        gitignore_gate.append_entries(root / ".gitignore", entries)
-    else:
-        gitignore_gate.ensure_ignored(root, entries, fix=True, mode=ignore_mode)
-    manifest.ensure_project_manifest(root, alias=alias, agents=agents)
+    with ProjectLock(config.config_path().parent, root):
+        loaded = manifest.load_manifest(root)
+        if loaded is not None:
+            skillfile_deprecations.require_writable({
+                "mcp_servers": loaded.mcp_servers,
+                **({"ignore_mode": loaded.ignore_mode} if loaded.ignore_mode is not None else {}),
+            })
+        ignore_mode = gitignore_gate.effective_mode(root, loaded.ignore_mode if loaded else None)
+        entries = adapters.all_gitignore_entries() + [dev_substitutions.DEV_MANIFEST_NAME]
+        if ignore_mode == "gitignore":
+            gitignore_gate.append_entries(root / ".gitignore", entries)
+        else:
+            gitignore_gate.ensure_ignored(root, entries, fix=True, mode=ignore_mode)
+        manifest.ensure_project_manifest(root, alias=alias, agents=agents)
     print(f"Initialized CocoaSkill project at {terminal_text(root)}")
     return EXIT_OK
 

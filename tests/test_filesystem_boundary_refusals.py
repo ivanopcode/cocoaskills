@@ -1200,8 +1200,9 @@ def _check_cli_outcome(
         else:
             assert "RuntimeError:" in captured.err and payload in captured.err
         return
-    if kind == "refuse":
-        assert code == cli.EXIT_CONFIG, (
+    if kind in {"refuse", "lock-refuse"}:
+        expected_code = cli.EXIT_LOCK if kind == "lock-refuse" else cli.EXIT_CONFIG
+        assert code == expected_code, (
             f"{label} ord{ordinal} errno={err}: expected refusal, got {code}"
         )
         assert payload in captured.err, (
@@ -1306,12 +1307,12 @@ def _sweep_api(
     marker0, thunk0 = setup("dry")
     with count_touches(monkeypatch, target=marker0) as touches:
         thunk0()
-    _assert_sweep_sites(touches, sites, label)
+    aligned = _assert_sweep_sites(touches, sites, label)
     knob = len(touches)
     assert knob >= 1, f"{label}: dry run touched nothing; sweep is vacuous"
 
     for k in range(1, knob + 1):
-        exc_type, match = expect[k]
+        exc_type, match = expect[aligned[k - 1]]
         for err in _SWEEP_ERRNOS:
             marker, thunk = setup(f"k{k}-e{err}")
             with broad_fault(monkeypatch, target=marker, err=err, nth=k) as firings:
@@ -1436,6 +1437,7 @@ def test_sweep_ensure_empty_each_ordinal_refuses(monkeypatch, tmp_path):
             ("io.open", "csk.manifest", "_write_skillfile_text"),
             ("os.link", "csk.manifest", "_write_skillfile_text"),
             ("os.unlink", "csk.manifest", "_write_skillfile_text"),
+            ("os.open", "csk.transactions", "_sync_directory"),
         ],
         expect={
             1: (manifest.ManifestError, "Cannot access project path"),
@@ -1444,6 +1446,7 @@ def test_sweep_ensure_empty_each_ordinal_refuses(monkeypatch, tmp_path):
             4: (manifest.ManifestError, "Cannot write Skillfile at"),
             5: (manifest.ManifestError, "Cannot write Skillfile at"),
             6: (manifest.ManifestError, "Cannot clean temporary Skillfile"),
+            7: (manifest.ManifestError, "directory sync failed"),
         },
     )
 
@@ -1466,9 +1469,9 @@ def test_sweep_add_decl_each_ordinal_refuses(monkeypatch, tmp_path):
         sites=[
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
+            ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -1577,6 +1580,18 @@ def test_sweep_init_target_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
     if sys.version_info < (3, 13):
         sites.append(("os.stat", "csk.cli", "_cmd_init"))
     prefix_count = len(sites)
+    resolver_checks = [("os.lstat", "csk.locking", "_canonical_filesystem_identity")]
+    if sys.version_info < (3, 13):
+        resolver_checks.append(("os.stat", "csk.locking", "_canonical_filesystem_identity"))
+    sites.extend(resolver_checks)
+    lock_checks = [("os.stat", "csk.locking", "_longest_existing_prefix")]
+    if sys.platform == "darwin":
+        lock_checks += [
+            ("os.open", "csk.locking", "_canonicalize_darwin_existing_path"),
+            ("os.stat", "csk.locking", "_canonicalize_darwin_existing_path"),
+            ("os.stat", "csk.locking", "_canonicalize_darwin_existing_path"),
+        ]
+    sites.extend(lock_checks)
     sites.extend([
         ("os.stat", "csk.protocol_json", "read_bytes"),
         ("os.stat", "csk.gitignore_gate", "_gitignore_state"),
@@ -1589,32 +1604,40 @@ def test_sweep_init_target_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         ("os.open", "csk.protocol_json", "_open_regular"),
         ("os.replace", "csk.gitignore_gate", "append_entries"),
         ("os.unlink", "csk.gitignore_gate", "append_entries"),
+        ("os.open", "csk.transactions", "_sync_directory"),
         ("os.stat", "csk.manifest", "_require_project_dir"),
         ("os.stat", "csk.manifest", "_skillfile_present"),
         ("os.stat", "csk.protocol_json", "require_missing_file_parent"),
         ("io.open", "csk.manifest", "_write_skillfile_text"),
         ("os.link", "csk.manifest", "_write_skillfile_text"),
         ("os.unlink", "csk.manifest", "_write_skillfile_text"),
+        ("os.open", "csk.transactions", "_sync_directory"),
     ])
     expect = {index: ("ok", "Initialized") for index in range(1, prefix_count)}
     expect[prefix_count] = ("refuse", "cannot access target path")
-    tail = [
+    tail = [("ok", "Initialized")] * len(resolver_checks)
+    tail += [("lock-refuse", "cannot resolve physical project path")] * len(lock_checks)
+    tail += [
         ("refuse", "Cannot read Skillfile at"),
         ("refuse", "Cannot read"), ("refuse", "Cannot read"),
         ("refuse", "Cannot read"), ("refuse", "Cannot read"),
         ("refuse", "Cannot"), ("refuse", "Cannot"),
         ("refuse", "Cannot read"), ("refuse", "Cannot read"),
         ("refuse", "Cannot"), ("reported-oserror", ""),
+        ("refuse", "directory sync failed"),
         ("refuse", "Cannot access project path"),
         ("refuse", "Cannot read Skillfile at"),
         ("refuse", "Cannot read Skillfile at"),
         ("refuse", "Cannot write Skillfile at"),
         ("refuse", "Cannot write Skillfile at"),
         ("refuse", "Cannot clean temporary Skillfile"),
+        ("refuse", "directory sync failed"),
     ]
     expect.update({prefix_count + index: outcome for index, outcome in enumerate(tail, 1)})
     overrides = {(2, errno.ELOOP): ("refuse", "cannot access target path")} if prefix_count == 3 else {}
 
+    if len(resolver_checks) == 2:
+        overrides[(prefix_count + 2, errno.ELOOP)] = ("lock-refuse", "cannot resolve physical project path")
     _sweep_cli(
         monkeypatch, capsys,
         label="init target",
@@ -1927,6 +1950,7 @@ def test_sweep_project_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
             ("io.open", "csk.manifest", "_write_skillfile_text"),
             ("os.link", "csk.manifest", "_write_skillfile_text"),
             ("os.unlink", "csk.manifest", "_write_skillfile_text"),
+            ("os.open", "csk.transactions", "_sync_directory"),
             ("os.lstat", "csk.dispatch", "canonical_root_for_project"),
             ("os.stat", "csk.dispatch", "_refuse_manager_inside_checkout"),
             ("os.stat", "csk.dispatch", "_project_entry"),
@@ -1950,13 +1974,14 @@ def test_sweep_project_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
             8: ("refuse", "Cannot write Skillfile at"),
             9: ("refuse", "Cannot write Skillfile at"),
             10: ("refuse", "Cannot clean temporary Skillfile"),
-            11: ("ok", "Added project"),
-            12: ("refuse", "dispatch scope failed"),
+            11: ("refuse", "directory sync failed"),
+            12: ("ok", "Added project"),
             13: ("refuse", "dispatch scope failed"),
-            14: ("ok", "Added project"),
+            14: ("refuse", "dispatch scope failed"),
             15: ("ok", "Added project"),
             16: ("ok", "Added project"),
             17: ("ok", "Added project"),
+            18: ("ok", "Added project"),
         },
         dry=(cli.EXIT_OK, "Added project", ""),
         kp1=(cli.EXIT_OK, "Added project", ""),
@@ -1989,9 +2014,9 @@ def test_sweep_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         sites=[
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
+            ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2033,9 +2058,9 @@ def test_sweep_remove_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         sites=[
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
+            ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2273,9 +2298,9 @@ def test_sweep_remove_decl_each_ordinal_refuses(monkeypatch, tmp_path):
         sites=[
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
+            ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2308,6 +2333,7 @@ def test_sweep_ensure_project_each_ordinal_refuses(monkeypatch, tmp_path):
             ("io.open", "csk.manifest", "_write_skillfile_text"),
             ("os.link", "csk.manifest", "_write_skillfile_text"),
             ("os.unlink", "csk.manifest", "_write_skillfile_text"),
+            ("os.open", "csk.transactions", "_sync_directory"),
         ],
         expect={
             1: (manifest.ManifestError, "Cannot access project path"),
@@ -2316,6 +2342,7 @@ def test_sweep_ensure_project_each_ordinal_refuses(monkeypatch, tmp_path):
             4: (manifest.ManifestError, "Cannot write Skillfile at"),
             5: (manifest.ManifestError, "Cannot write Skillfile at"),
             6: (manifest.ManifestError, "Cannot clean temporary Skillfile"),
+            7: (manifest.ManifestError, "directory sync failed"),
         },
     )
 

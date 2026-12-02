@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -281,6 +282,7 @@ def test_ignore_create_mode_and_edit_mode(tmp_path, mask):
 
     script = """
 import os
+import stat
 from pathlib import Path
 import sys
 from csk import gitignore_gate
@@ -455,3 +457,157 @@ def test_skillfile_blocking_ancestor_refuses(tmp_path, monkeypatch, windows_enoe
     assert blocked.read_bytes() == b"owner"
     blocked.unlink()
     assert not manifest._skillfile_present(path) and hybrid.load_hybrid_decls(blocked) == []
+
+
+def _publication_case(tmp_path, kind):
+    from csk import gitignore_gate, manifest
+
+    if kind == "manifest":
+        path = manifest.ensure_empty_manifest(tmp_path)
+        return path, lambda: manifest.add_skill_decl(tmp_path, name="added", ref_kind="tag", ref="v1"), manifest.ManifestError
+    if kind == "gitignore":
+        path = tmp_path / ".gitignore"
+        path.write_bytes(b"old\n")
+        return path, lambda: gitignore_gate.append_entries(path, ["new"]), gitignore_gate.GitignoreError
+    path = tmp_path / ".git/info/exclude"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"old\n")
+    return path, lambda: gitignore_gate.write_exclude(path, b"old\nnew\n"), gitignore_gate.ExcludeError
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX uid and gid")
+@pytest.mark.parametrize("kind", ["manifest", "gitignore", "exclude"])
+@pytest.mark.parametrize("changed", ["owner", "group"])
+@pytest.mark.parametrize("allowed", [True, False])
+def test_project_replacement_preserves_ownership_or_refuses(tmp_path, monkeypatch, kind, changed, allowed):
+    # An owner change is applied only to staging; denied ownership leaves live bytes/mode intact.
+    from types import SimpleNamespace
+
+    path, publish, error = _publication_case(tmp_path, kind)
+    path.chmod(0o640)
+    before = path.read_bytes()
+    live = path.stat()
+    original = transactions.preserve_replacement_owner
+    observed = []
+    assigned = []
+
+    def check_staged(fd, uid, gid):
+        observed.append((uid, gid))
+        assert not os.path.samestat(os.fstat(fd), live)
+        with monkeypatch.context() as patch:
+            staged = SimpleNamespace(st_uid=uid + (changed == "owner"), st_gid=gid + (changed == "group"))
+            patch.setattr(os, "fstat", lambda _: staged)
+
+            def set_owner(staged_fd, staged_uid, staged_gid):
+                assert staged_fd == fd
+                assert (staged_uid, staged_gid) == ((uid, -1) if changed == "owner" else (-1, gid))
+                assigned.append((uid, gid))
+                if not allowed:
+                    raise PermissionError("ownership cannot be preserved")
+
+            patch.setattr(os, "fchown", set_owner)
+            original(fd, uid, gid)
+
+    monkeypatch.setattr(transactions, "preserve_replacement_owner", check_staged)
+    entries = set(path.parent.iterdir())
+    if allowed:
+        publish()
+        assert path.read_bytes() != before
+    else:
+        with pytest.raises(error, match="ownership cannot be preserved"):
+            publish()
+        assert path.read_bytes() == before
+    after = path.stat()
+    assert (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode)) == (live.st_uid, live.st_gid, 0o640)
+    assert set(path.parent.iterdir()) == entries
+    assert observed == assigned == [(live.st_uid, live.st_gid)]
+
+
+@pytest.mark.parametrize("kind", ["manifest", "gitignore", "exclude"])
+@pytest.mark.parametrize("fault", [True, False])
+@pytest.mark.parametrize("creating", [True, False])
+def test_project_parent_sync_follows_complete_publication(tmp_path, monkeypatch, kind, fault, creating):
+    # A directory flush observes the complete new file; on flush refusal retries can inspect it.
+    from csk import manifest
+
+    path, publish, error = _publication_case(tmp_path, kind)
+    if creating:
+        path.unlink()
+        if kind == "manifest":
+            publish = lambda: manifest.ensure_empty_manifest(path.parent)
+    before = None if creating else path.read_bytes()
+    expected_entries = set(path.parent.iterdir()) | {path}
+    observed = []
+
+    def sync(directory):
+        assert directory == path.parent
+        assert set(directory.iterdir()) == expected_entries
+        observed.append(path.read_bytes())
+        if fault:
+            raise OSError("flush unavailable")
+
+    monkeypatch.setattr(transactions, "_sync_directory", sync)
+    if fault:
+        with pytest.raises(error, match="directory sync failed"):
+            publish()
+    else:
+        publish()
+    assert observed == [path.read_bytes()]
+    assert observed[0] != before
+
+
+def test_init_serializes_project_writes_before_exclude_lock(tmp_path, monkeypatch):
+    # Two mutating initializers share their project lock, while config and status reads remain lazy.
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+    from csk import cli, gitignore_gate, manifest
+
+    project = make_project(tmp_path, gitignore=False)
+    machine = tmp_path / "fresh-home/config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(machine))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "no-system.json"))
+    monkeypatch.chdir(project)
+    assert cli.main(["config", "show"]) == cli.EXIT_OK
+    cli.main(["status"])
+    assert not machine.parent.exists()
+
+    publishing = Event()
+    contended = Event()
+    proceed = Event()
+    ensure = manifest.ensure_project_manifest
+    try_lock = locking._try_file_lock
+    exclude = gitignore_gate.exclude_file_lock
+
+    def pause_first(root, *, alias, agents):
+        if alias == "first":
+            publishing.set()
+            assert proceed.wait(12)
+        return ensure(root, alias=alias, agents=agents)
+
+    def try_contended(fd):
+        acquired = try_lock(fd)
+        if not acquired:
+            contended.set()
+        return acquired
+
+    @contextmanager
+    def checked_exclude(path):
+        assert locking._STATE.projects and locking._STATE.home is None
+        with exclude(path):
+            yield
+
+    monkeypatch.setattr(manifest, "ensure_project_manifest", pause_first)
+    monkeypatch.setattr(locking, "_try_file_lock", try_contended)
+    monkeypatch.setattr(gitignore_gate, "exclude_file_lock", checked_exclude)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cli.main, ["init", "--alias", "first"])
+        try:
+            assert publishing.wait(6)
+            second = pool.submit(cli.main, ["init", "--alias", "second"])
+            assert contended.wait(6)
+        finally:
+            proceed.set()
+        assert first.result(timeout=10) == second.result(timeout=10) == cli.EXIT_OK
+    assert not machine.exists()
+    assert json.loads((project / manifest.MANIFEST_NAME).read_bytes())["project"]["alias"] == "first"

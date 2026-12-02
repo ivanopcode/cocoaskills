@@ -2859,6 +2859,14 @@ def _sync_regular(path: Path) -> None:
         os.fsync(handle.fileno())
 
 
+def preserve_replacement_owner(fd: int, uid: int, gid: int) -> None:
+    """Keep POSIX ownership on a private stage, or refuse before publication."""
+    if os.name == "posix":
+        staged = os.fstat(fd)
+        if (staged.st_uid, staged.st_gid) != (uid, gid):
+            os.fchown(fd, uid if staged.st_uid != uid else -1, gid if staged.st_gid != gid else -1)
+
+
 def _sync_directory(path: Path) -> None:
     if _is_windows():
         _windows_sync_directory(path)

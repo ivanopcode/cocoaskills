@@ -10,8 +10,9 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
-from . import git_ops, locking, protocol_json
+from . import git_ops, locking, protocol_json, transactions
 from .tool_paths import resolve_tool
 
 
@@ -138,20 +139,47 @@ def write_exclude(path: Path, data: bytes) -> None:
     """Atomically publish under the common lock, preserving target mode."""
     _exclude_bytes(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".csk-exclude-", delete=False) as stream:
-        temporary_path = Path(stream.name)
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
     try:
-        temporary_path.chmod(mode)
+        previous = path.lstat()
+    except FileNotFoundError:
+        previous = None
+    except OSError as exc:
+        raise ExcludeError(f"Cannot inspect Git info/exclude at {path}: {exc}") from exc
+    if previous is not None and (
+        not stat.S_ISREG(previous.st_mode)
+        or getattr(previous, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ExcludeError("Git info/exclude must be a regular file without links")
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".csk-exclude-", delete=False) as stream:
+            temporary_path = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            if previous is not None:
+                transactions.preserve_replacement_owner(stream.fileno(), previous.st_uid, previous.st_gid)
+            temporary_path.chmod(stat.S_IMODE(previous.st_mode) if previous is not None else 0o644)
+            os.fsync(stream.fileno())
         os.replace(temporary_path, path)
+    except OSError as exc:
+        raise ExcludeError(f"Cannot publish Git info/exclude at {path}: {exc}") from exc
     finally:
-        temporary_path.unlink(missing_ok=True)
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    try:
+        transactions._sync_directory(path.parent)
+    except OSError as exc:
+        raise ExcludeError(f"Published Git info/exclude at {path}, but directory sync failed: {exc}") from exc
 
 
-def _gitignore_state(path: Path) -> tuple[bytes, int] | None:
+class _GitignoreState(NamedTuple):
+    data: bytes
+    mode: int
+    uid: int
+    gid: int
+
+
+def _gitignore_state(path: Path) -> _GitignoreState | None:
     try:
         try:
             before = path.lstat()
@@ -169,21 +197,21 @@ def _gitignore_state(path: Path) -> tuple[bytes, int] | None:
             if not os.path.samestat(before, opened) or not stat.S_ISREG(opened.st_mode):
                 raise GitignoreError(f"Cannot read {path}: entry changed during inspection")
             content = stream.read()
-        return content, stat.S_IMODE(opened.st_mode)
+        return _GitignoreState(content, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_gid)
     except OSError as exc:
         raise GitignoreError(f"Cannot read {path}: {exc}") from exc
 
 
-def _gitignore_text(state: tuple[bytes, int] | None, path: Path) -> str:
+def _gitignore_text(state: _GitignoreState | None, path: Path) -> str:
     try:
-        return state[0].decode("utf-8") if state is not None else ""
+        return state.data.decode("utf-8") if state is not None else ""
     except UnicodeError as exc:
         raise GitignoreError(f"Cannot read {path}: invalid UTF-8") from exc
 
 
 def legacy_block(project_root: Path) -> bool:
     state = _gitignore_state(project_root / ".gitignore")
-    return state is not None and b"# CocoaSkill" in state[0].splitlines()
+    return state is not None and b"# CocoaSkill" in state.data.splitlines()
 
 
 def effective_mode(project_root: Path, declared: str | None) -> str:
@@ -346,9 +374,10 @@ def append_entries(path: Path, entries: list[str]) -> None:
             temporary = Path(stream.name)
             stream.write((existing + block).encode("utf-8"))
             stream.flush()
+            if state is not None:
+                transactions.preserve_replacement_owner(stream.fileno(), state.uid, state.gid)
+                temporary.chmod(state.mode)
             os.fsync(stream.fileno())
-        if state is not None:
-            temporary.chmod(state[1])
         if _gitignore_state(path) != state:
             raise GitignoreError(f"Cannot repair {path}: file changed during planning")
         if state is None:
@@ -360,6 +389,11 @@ def append_entries(path: Path, entries: list[str]) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+    try:
+        transactions._sync_directory(path.parent)
+    except OSError as exc:
+        raise GitignoreError(f"Published {path}, but directory sync failed: {exc}") from exc
 
 
 def is_tracked(project_root: Path, relpath: str) -> bool:

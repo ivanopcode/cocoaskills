@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import protocol_json, skillfile_deprecations
+from . import protocol_json, skillfile_deprecations, transactions
 from .identifiers import IDENTIFIER_RULE, is_valid_identifier, is_valid_locale, is_valid_portable_path
 from .sources import skillfile_v2
 from .sources.errors import (
@@ -119,6 +119,12 @@ def _write_skillfile_text(path: Path, text: str, *, expected: bytes | None) -> N
             temporary = Path(stream.name)
             stream.write(text.encode("utf-8"))
             stream.flush()
+            if expected is not None:
+                info = path.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise ManifestError(f"Cannot write Skillfile at {path}: linked or non-regular file")
+                transactions.preserve_replacement_owner(stream.fileno(), info.st_uid, info.st_gid)
+                temporary.chmod(stat.S_IMODE(info.st_mode))
             os.fsync(stream.fileno())
         if expected is None:
             # Concurrent initializers must not overwrite a populated Skillfile.
@@ -127,10 +133,6 @@ def _write_skillfile_text(path: Path, text: str, *, expected: bytes | None) -> N
             current = protocol_json.read_bytes(path, follow_symlinks=False)
             if current != expected:
                 raise ManifestError(f"Cannot write Skillfile at {path}: file changed during editing")
-            info = path.stat(follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ManifestError(f"Cannot write Skillfile at {path}: linked or non-regular file")
-            temporary.chmod(stat.S_IMODE(info.st_mode))
             os.replace(temporary, path)
             temporary = None
     except OSError as exc:
@@ -141,6 +143,11 @@ def _write_skillfile_text(path: Path, text: str, *, expected: bytes | None) -> N
                 temporary.unlink(missing_ok=True)
             except OSError as exc:
                 raise ManifestError(f"Cannot clean temporary Skillfile at {temporary}: {exc}") from exc
+
+    try:
+        transactions._sync_directory(path.parent)
+    except OSError as exc:
+        raise ManifestError(f"Skillfile published at {path}, but directory sync failed: {exc}") from exc
 
 
 def ensure_empty_manifest(project_root: Path) -> Path:
