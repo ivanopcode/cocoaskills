@@ -184,6 +184,7 @@ class GlobalConfig:
     experimental: ExperimentalConfig = field(default_factory=ExperimentalConfig)
     # First-run reads remember which optional values belong to the system file.
     # A later lazy write must not promote them into permanent user overrides.
+    _read_as_missing: bool = field(default=False, compare=False, repr=False)
     _inherited_values: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     def trusted_registries(self) -> tuple[RegistryConfig, ...]:
@@ -315,7 +316,7 @@ def load_config(path: Path | None = None, *, quiet: bool = False) -> GlobalConfi
         user_data = protocol_json.loads(protocol_json.read_bytes(resolved))
     except FileNotFoundError:
         if config_file_missing(resolved):
-            return default_config(resolved, quiet=quiet)
+            return dataclasses.replace(default_config(resolved, quiet=quiet), _read_as_missing=True)
         raise ConfigError(f"Global config changed during read: {resolved}")
     except protocol_json.ProtocolJSONError as exc:
         raise ConfigError(f"Malformed JSON in global config {resolved}: {exc}") from exc
@@ -595,7 +596,12 @@ def _user_config_data(config: GlobalConfig) -> dict[str, Any]:
 
 
 def save_config(config: GlobalConfig) -> None:
-    _write_json_atomic(config.path, _user_config_data(config))
+    try:
+        _write_json_atomic(config.path, _user_config_data(config), only_if_missing=config._read_as_missing)
+    except FileExistsError as exc:
+        if not config._read_as_missing:
+            raise
+        raise ConfigError(f"Another command created {config.path}; retry with the current configuration") from exc
 
 
 def ensure_config_file(config: GlobalConfig) -> None:
@@ -603,6 +609,8 @@ def ensure_config_file(config: GlobalConfig) -> None:
     if config_file_missing(config.path):
         try:
             _write_json_atomic(config.path, _user_config_data(config), only_if_missing=True)
+        except FileExistsError:
+            load_config(config.path, quiet=True)
         except OSError as exc:
             raise ConfigError(f"Cannot create global config at {config.path}: {exc}") from exc
     else:
@@ -733,11 +741,7 @@ def _write_json_atomic(
             handle.flush()
             os.fsync(handle.fileno())
         if only_if_missing:
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                # Another writer won publication. Verify its complete record.
-                load_config(path, quiet=True)
+            os.link(temporary, path)
         else:
             os.replace(temporary, path)
     finally:

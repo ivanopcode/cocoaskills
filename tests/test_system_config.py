@@ -345,3 +345,22 @@ def test_explicit_bootstrap_value_equal_to_system_default_persists(tmp_path, mon
     assert json.loads(user.read_bytes())["preferred_locale"] == "ru"
     _write(system, {"schema_version": 1, "preferred_locale": "en"})
     assert csk_config.load_config(user).preferred_locale == "ru"
+
+
+def test_competing_first_mutations_preserve_the_winning_registration(tmp_path, monkeypatch):
+    # Only the first writer publishes. A retry loads that winner before adding its own project.
+    path = tmp_path / "machine" / "config.json"
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "no-system"))
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    left = csk_config.add_project(csk_config.load_config(path), "first", first)
+    right = csk_config.add_project(csk_config.load_config(path), "second", second)
+    csk_config.save_config(left)
+    winner = path.read_bytes()
+    with pytest.raises(csk_config.ConfigError, match="retry with the current configuration"):
+        csk_config.save_config(right)
+    assert path.read_bytes() == winner and list(path.parent.iterdir()) == [path]
+    csk_config.save_config(csk_config.add_project(csk_config.load_config(path), "second", second))
+    assert set(csk_config.load_config(path).projects) == {"first", "second"}
