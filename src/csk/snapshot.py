@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import errno
 import os
-import shutil
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,6 +71,7 @@ def iter_snapshot_entries(
     csk_home: Path,
     *,
     include_reserved: bool = False,
+    follow_cache_root: bool = False,
 ) -> tuple[list[SnapshotEntry], list[str]]:
     """Walk ``cache/<source>/<commit>/snapshot`` without descending into snapshot trees.
 
@@ -80,11 +82,12 @@ def iter_snapshot_entries(
     retained with warnings instead of raising. ``include_reserved`` is for
     read-only lookups only (e.g. legacy runtime validation of a skill literally
     named ``registry``); garbage collection leaves it ``False`` so
-    ``cache/registry`` is never pruned.
+    ``cache/registry`` is never pruned. Only read-only lookup may follow an
+    operator's cache-root link; links below that root remain opaque.
     """
     cache_root = csk_home / CACHE_DIRNAME
     try:
-        root_info = cache_root.lstat()
+        root_info = cache_root.stat() if follow_cache_root else cache_root.lstat()
     except FileNotFoundError:
         return [], []
     except OSError as exc:
@@ -197,9 +200,11 @@ def find_snapshot_for_commit(
     adjacent metadata or sibling directories are always found. If no primary
     match exists, falls back to walking source paths whose own path contains a
     ``snapshot`` segment, without ever descending into a real skill snapshot
-    content tree or following symbolic links.
+    content tree or following symbolic links below the cache root.
     """
-    entries, _warnings = iter_snapshot_entries(csk_home, include_reserved=True)
+    entries, _warnings = iter_snapshot_entries(
+        csk_home, include_reserved=True, follow_cache_root=True,
+    )
     fallback_match: Path | None = None
     for entry in entries:
         if entry.commit != commit:
@@ -213,10 +218,10 @@ def find_snapshot_for_commit(
 
     cache_root = csk_home / CACHE_DIRNAME
     try:
-        root_info = cache_root.lstat()
+        root_info = cache_root.stat()
     except OSError:
         return None
-    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+    if not stat.S_ISDIR(root_info.st_mode):
         return None
 
     # Fallback for source paths containing a `snapshot` segment (e.g.
@@ -266,16 +271,28 @@ def find_snapshot_for_commit(
 
 def get_snapshot(csk_home: Path, source: str, repo: Path, commit: str) -> Path:
     target = snapshot_dir(csk_home, source, commit)
-    if target.exists():
+    if _published_snapshot(target):
         return target
-    tmp = target.with_name(_snapshot_tmp_name(commit))
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir(parents=True, exist_ok=True)
-    git_ops.archive(repo, commit, tmp)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        shutil.rmtree(tmp)
-        return target
-    tmp.rename(target)
+    with tempfile.TemporaryDirectory(
+        prefix=SNAPSHOT_TMP_PREFIX, suffix=SNAPSHOT_TMP_SUFFIX, dir=target.parent,
+    ) as staging:
+        tmp = Path(staging)
+        git_ops.archive(repo, commit, tmp)
+        try:
+            tmp.rename(target)
+        except OSError as exc:
+            # Another install published first. Its complete tree stays put.
+            if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not _published_snapshot(target):
+                raise
     return target
+
+
+def _published_snapshot(target: Path) -> bool:
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(f"Snapshot is not a real directory: {target}")
+    return True

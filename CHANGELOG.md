@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Configuration writes create a validated schema-1 file on first use. The optional
   `csk bootstrap` uses the skills directory beside the config file by default.
 
+### Fixed
+
+- Concurrent installs now publish complete snapshots from private staging directories.
+  Legacy runtime validation can read snapshots through a linked cache root. Garbage
+  collection continues to preserve it. External repository SSH accepts POSIX agent
+  socket and known-hosts paths containing spaces.
+
 ## [0.24.1] - 2026-12-01
 
 ### Fixed
