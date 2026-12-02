@@ -37,9 +37,20 @@ class Inspection:
 
 
 def canonical_file(path: Path) -> Path:
-    if path.name not in FILES or path.parent.name != ".agents":
+    name = path.name.casefold()
+    if name not in FILES or path.parent.name.casefold() != ".agents":
         raise ValueError("expected a project .agents/env.sh or .agents/env.ps1")
-    return Path(canonical_project_identity(path.parent.parent)) / ".agents" / path.name
+    canonical = Path(canonical_project_identity(path.parent.parent)) / ".agents" / name
+    if path.name != name or path.parent.name != ".agents":
+        # A differently spelled suffix is valid only when this file system
+        # resolves it to the actual named fragment, including on mixed-case volumes.
+        try:
+            same = path.samefile(canonical)
+        except (FileNotFoundError, NotADirectoryError):
+            same = False
+        if not same:
+            raise ValueError("expected a project .agents/env.sh or .agents/env.ps1")
+    return canonical
 
 
 def _linked(info: os.stat_result) -> bool:
@@ -191,8 +202,10 @@ def _candidate_bytes(path: Path) -> bytes:
         return _read_posix(path, protected=False)
     from .builds import cache_windows as native
     try:
-        with native._open_raw_handle(path.parent, desired_access=native._FILE_READ_ATTRIBUTES) as parent:
-            with native._open_raw_handle(path, desired_access=native._GENERIC_READ) as child:
+        with native._open_raw_handle(path.parent, desired_access=native._FILE_READ_ATTRIBUTES,
+                                     missing=FileNotFoundError(path.parent)) as parent:
+            with native._open_raw_handle(path, desired_access=native._GENERIC_READ,
+                                         missing=FileNotFoundError(path)) as child:
                 native._require_direct_child(parent, child, path.name)
                 if child.standard.directory:
                     raise ValueError(f"shell-hook input must be a regular file: {path}")

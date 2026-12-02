@@ -296,3 +296,22 @@ def test_old_project_symlink_never_retargets_grant(tmp_path):
         pytest.skip("directory symlinks unavailable")
     assert hook_trust.inspect_file(home, target).diagnostic == "shell_hook_env_unapproved"
     assert hook_trust.inspect_file(home, original).diagnostic == "shell_hook_env_unapproved"
+
+
+# Different casing on a fragment is admissible only for the same file on the actual volume.
+def test_fragment_spelling_obeys_native_file_identity(tmp_path):
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    canonical = fragments(project)
+    alias = project / ".AGENTS" / "ENV.SH"
+    original = hook_trust.mutate(home, canonical, revoke=False)
+    if alias.exists() and alias.samefile(canonical):
+        assert hook_trust.inspect_file(home, alias).record == original
+        assert hook_trust.mutate(home, alias, revoke=True) == original
+    else:
+        alias.parent.mkdir(exist_ok=True)
+        alias.write_bytes(canonical.read_bytes())
+        with pytest.raises(ValueError, match="expected a project"):
+            hook_trust.mutate(home, alias, revoke=True)
+        assert hook_trust.inspect_file(home, canonical).record == original
