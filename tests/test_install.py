@@ -2078,11 +2078,42 @@ def test_marker_schema_mismatch_is_repaired_without_aliasing_v2_as_v3(tmp_path, 
     marker["schema_version"] = 3
     marker_path.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
 
+    # A mistagged marker never proves currentness; its valid v2 inventory permits replacement.
+    with pytest.raises(install_marker.InstallMarkerError):
+        install_marker.read_install_marker(marker_path.read_bytes())
     result = installer.install(cfg)[0]
 
     assert not result.errors
     repaired = json.loads(marker_path.read_text(encoding="utf-8"))
     assert repaired["schema_version"] == 2
+
+
+# A mistagged marker must validate in full as v2 and belong to the exact context being replaced.
+@pytest.mark.parametrize("fault", ["files", "name", "version"])
+def test_unproven_mistagged_inventory_preserves_context(tmp_path, skills_root, csk_home, fault):
+    project = make_project(tmp_path)
+    make_skill_repo(skills_root, "skill-a", tag="v1")
+    write_skillfile(project, {"schema_version": 1, "skills": [{"name": "skill-a", "tag": "v1"}]})
+    cfg = make_config(csk_home, skills_root, project)
+    assert not installer.install(cfg)[0].errors
+    context = project / ".agents/skills/skill-a"
+    path = context / ".csk-install.json"
+    original = path.read_bytes()
+    marker = json.loads(original)
+    marker["schema_version"] = 3
+    if fault == "files":
+        marker["files"] = False
+    elif fault == "name":
+        marker["name"] = "other-skill"
+    else:
+        marker["schema_version"] = 11
+    path.write_text(json.dumps(marker), encoding="utf-8")
+    before = (path.read_bytes(), (context / "SKILL.md").read_bytes())
+    refused = installer.install(cfg)[0]
+    assert any("runtime_inventory_unavailable" in error for error in refused.errors)
+    assert (path.read_bytes(), (context / "SKILL.md").read_bytes()) == before
+    path.write_bytes(original)
+    assert not installer.install(cfg)[0].errors
 
 
 def test_snapshot_cache_reused_for_same_skill_commit_across_projects(tmp_path, skills_root, csk_home):
