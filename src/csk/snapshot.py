@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import stat
 import tempfile
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ IGNORED_METADATA_NAMES = frozenset({".DS_Store"})
 SNAPSHOT_ROOT_MARKER_FILES = frozenset({"SKILL.md", "csk-skill.json", "agent-skill.json"})
 SNAPSHOT_TMP_PREFIX = ".snapshot-"
 SNAPSHOT_TMP_SUFFIX = ".tmp"
+REMOVAL_TOMB = re.compile(r"\.snapshot-removed-v1-[0-9a-f]{32}\.tmp\Z")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
@@ -176,6 +178,8 @@ def iter_snapshot_entries(
                 )
 
         for staging_dir in staging_dirs:
+            if not rel_parts and REMOVAL_TOMB.fullmatch(staging_dir.name):
+                continue
             if allowed_tmp is None or staging_dir.name != allowed_tmp:
                 warnings.append(
                     f"snapshot staging directory retained without descending: {staging_dir}"
@@ -279,6 +283,8 @@ def get_snapshot(csk_home: Path, source: str, repo: Path, commit: str) -> Path:
     ) as staging:
         tmp = Path(staging)
         git_ops.archive(repo, commit, tmp)
+        # Retention uses publication time even when archive metadata is older.
+        os.utime(tmp, None, follow_symlinks=False)
         try:
             tmp.rename(target)
         except OSError as exc:

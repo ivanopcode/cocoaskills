@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Configuration writes create a validated schema-1 file on first use. The optional
   `csk bootstrap` uses the skills directory beside the config file by default.
 
+- Added `csk cache prune` with per-source retention, age windows, dry runs and JSON
+  reports. Snapshot garbage collection now honors source locks and a 24-hour grace period.
+
 ### Fixed
 
 - Concurrent installs now publish complete snapshots from private staging directories.

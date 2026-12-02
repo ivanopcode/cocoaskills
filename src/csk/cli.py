@@ -11,7 +11,7 @@ import json
 import re
 import stat
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, NoReturn
 from collections.abc import Callable
@@ -45,6 +45,8 @@ from . import (
     skillcheck,
     skillspec,
     source_update,
+    snapshot_retention,
+    transactions,
     status,
     usage_errors,
 )
@@ -361,6 +363,16 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
             "entries plus dead consumer registry entries."
         ),
     )
+    cache = sub.add_parser("cache", help="Manage cached snapshots.")
+    prune = cache.add_subparsers(dest="cache_action", required=True).add_parser(
+        "prune", help="Remove unreachable snapshots outside retention windows."
+    )
+    prune.add_argument("--keep-last", metavar="N", type=snapshot_retention.keep_count,
+                       help="retain the newest N snapshots of each source")
+    prune.add_argument("--older-than", metavar="D", type=snapshot_retention.duration_ns,
+                       help="remove snapshots older than a duration or whole days")
+    prune.add_argument("--dry-run", action="store_true", help="show the plan without deleting state")
+    prune.add_argument("--json", action="store_true", help="print a machine-readable retention report")
     add_parser = sub.add_parser("add", help="Add or replace a skill declaration in the project Skillfile.")
     add_parser.add_argument("name")
     add_parser.add_argument("--git", help="git clone URL")
@@ -1014,7 +1026,6 @@ def _add_audit(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
 def _dispatch(args: argparse.Namespace) -> int:
     from . import skillfile_deprecations
     if args.command == "recover":
-        from . import transactions
         from .locking import ManagerHomeLock
 
         home = config.config_path().parent
@@ -1155,8 +1166,29 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "hybrid":
         return _cmd_hybrid(cfg, args)
 
+    if args.command == "cache":
+        policy = snapshot_retention.Policy(args.keep_last, args.older_than)
+        try:
+            report, ok = gc.prune_snapshots(cfg, policy, dry_run=args.dry_run)
+        except (OSError, ValueError, transactions.TransactionError, LockError) as exc:
+            print(f"cache prune: {terminal_text(exc)}", file=sys.stderr)
+            return EXIT_PARTIAL_FAIL
+        if args.json:
+            print(json.dumps(asdict(report), ensure_ascii=False))
+        else:
+            for row in report.entries:
+                print(terminal_text(f"{row['action']} {row['source']}@{row['commit']} ({row['reason']})"))
+            for warning in report.warnings:
+                print(f"cache prune: {terminal_text(warning)}", file=sys.stderr)
+        return EXIT_OK if ok else EXIT_PARTIAL_FAIL
+
     if args.command == "gc":
         with GlobalLock(cfg.path.parent) as home_lock:
+            try:
+                gc.recover_for_collection(cfg.path.parent, home_lock, dry_run=False)
+            except (OSError, ValueError, transactions.TransactionError) as exc:
+                print(f"gc: {terminal_text(exc)}", file=sys.stderr)
+                return EXIT_PARTIAL_FAIL
             stats = gc.collect_runtime(
                 cfg,
                 cfg.path.parent,

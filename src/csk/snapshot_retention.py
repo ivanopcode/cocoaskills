@@ -1,0 +1,333 @@
+"""Inventory and retention policy for commit-keyed snapshots (manager §10.1)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+import uuid
+from contextlib import contextmanager
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import protocol_json, snapshot
+from .transactions import HomeLockWitness
+
+SECOND = 1_000_000_000
+GRACE_SECONDS = 86_400
+_COMPONENT = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)", re.ASCII)
+_UNIT_NS = {"ns": 1, "us": 1000, "µs": 1000, "μs": 1000, "ms": 10**6,
+            "s": SECOND, "m": 60 * SECOND, "h": 3600 * SECOND}
+
+
+def duration_ns(text: str) -> int:
+    """Parse non-negative Go durations or whole days without losing precision."""
+    value = text.removeprefix("+")
+    days = re.fullmatch(r"([0-9]+)d?", value)
+    total = 0
+    if days:
+        total = int(days[1]) * 86400 * SECOND
+    else:
+        pos = 0
+        while pos < len(value):
+            match = _COMPONENT.match(value, pos)
+            if match is None:
+                raise ValueError("expected a non-negative duration or whole days")
+            digits, _, fraction = match[1].partition(".")
+            scale = _UNIT_NS[match[2]]
+            total += int(digits or 0) * scale
+            if fraction:
+                total += int(fraction) * scale // (10 ** len(fraction))
+            pos = match.end()
+        if not pos:
+            raise ValueError("empty duration")
+    if total >= 1 << 63:
+        raise ValueError("duration exceeds supported range")
+    return total
+
+
+def keep_count(text: str) -> int:
+    if not re.fullmatch(r"\+?[0-9]+", text):
+        raise ValueError("expected a non-negative integer")
+    return int(text)
+
+
+@dataclass(frozen=True)
+class Policy:
+    keep_last: int | None = None
+    older_than_ns: int | None = None
+    grace_seconds: int = GRACE_SECONDS
+
+
+@dataclass(frozen=True)
+class Entry:
+    source: str
+    commit: str
+    used_ns: int
+    reachable: bool
+    allocated: int = 0
+    logical: int = 0
+
+
+def decisions(entries: list[Entry], certain: bool, now_ns: int,
+              policy: Policy) -> list[tuple[Entry, str]]:
+    ranked = sorted(entries, key=lambda e: (e.source.encode(), -e.used_ns, e.commit.encode()))
+    counts: dict[str, int] = {}
+    rows = []
+    for entry in ranked:
+        rank = counts.get(entry.source, 0)
+        counts[entry.source] = rank + 1
+        age = now_ns - entry.used_ns
+        if entry.reachable:
+            reason = "reachable"
+        elif not certain:
+            reason = "reference_uncertain"
+        elif age < policy.grace_seconds * SECOND:
+            reason = "grace"
+        elif rank < (policy.keep_last or 0):
+            reason = "keep_last"
+        elif policy.older_than_ns is not None and age <= policy.older_than_ns:
+            reason = "newer_than"
+        else:
+            reason = "unreachable"
+        rows.append((entry, reason))
+    return sorted(rows, key=lambda row: (row[0].source.encode(), row[0].commit.encode()))
+
+
+def is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def directory_chain(path: Path) -> bool:
+    """Prove every component of an absolute directory path, allowing true absence."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"non-canonical directory path: {path}")
+    for component in (*reversed(path.parents), path):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            return False
+        if is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"not a real directory: {component}")
+    return True
+
+
+def _state(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _sizes(root: Path) -> tuple[int, int]:
+    allocated = logical = 0
+    seen: set[tuple[int, int]] = set()
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if is_link(info):
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+        elif stat.S_ISREG(info.st_mode):
+            key = info.st_dev, info.st_ino
+            if info.st_ino and key in seen:
+                continue
+            seen.add(key)
+            logical += info.st_size
+            blocks = getattr(info, "st_blocks", None)
+            allocated += info.st_size if blocks is None else 512 * int(blocks)
+    return allocated, logical
+
+
+@dataclass
+class Report:
+    dry_run: bool
+    policy: dict[str, int | None]
+    size_measure: str = "allocated"
+    entries: list[dict[str, object]] = field(default_factory=list)
+    totals: dict[str, int] = field(default_factory=lambda: dict.fromkeys(
+        ("entries", "allocated_bytes", "logical_bytes", "remove_entries",
+         "remove_allocated_bytes", "remove_logical_bytes"), 0
+    ))
+    warnings: list[str] = field(default_factory=list)
+
+
+@contextmanager
+def _pinned_directory(path: Path) -> Iterator[int | None]:
+    """Pin each parent independently of later renames on descriptor-capable hosts."""
+    if not directory_chain(path):
+        raise FileNotFoundError(path)
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        yield None
+        return
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_reference(path: Path, expected: os.stat_result) -> bytes:
+    """Read a bounded reference from its checked parent and compare the open file."""
+    if is_link(expected) or not stat.S_ISREG(expected.st_mode):
+        raise ValueError(f"reference is not a regular non-link file: {path}")
+    with _pinned_directory(path.parent) as parent:
+        if parent is None:
+            fd = protocol_json._open_regular(os.fspath(path), os.O_RDONLY)
+        else:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path.name, flags, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            if _state(os.fstat(fd)) != _state(expected):
+                raise ValueError(f"reference changed while opening: {path}")
+            data = protocol_json._read_bounded(stream, protocol_json.MAX_INPUT_BYTES)
+            if len(data) > protocol_json.MAX_INPUT_BYTES:
+                raise ValueError(f"reference is too large: {path}")
+            if _state(os.fstat(fd)) != _state(expected):
+                raise ValueError(f"reference changed while reading: {path}")
+        if not directory_chain(path.parent) or _state(path.lstat()) != _state(expected):
+            raise ValueError(f"reference moved during reading: {path}")
+    return data
+
+
+def _cleanup_tomb(root: Path, tomb: Path) -> None:
+    if tomb.parent != root or not snapshot.REMOVAL_TOMB.fullmatch(tomb.name):
+        raise ValueError(f"unsafe snapshot removal path: {tomb}")
+    with _pinned_directory(root) as root_fd:
+        path = tomb if root_fd is None else Path(tomb.name)
+        info = os.stat(path, dir_fd=root_fd, follow_symlinks=False)
+        if is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"snapshot removal leftover is not a real directory: {tomb}")
+        shutil.rmtree(path, dir_fd=root_fd)
+
+
+def _detach(root: Path, item: snapshot.SnapshotEntry,
+            expected: tuple[int, int, int, int, int]) -> Path:
+    tomb = root / f".snapshot-removed-v1-{uuid.uuid4().hex}.tmp"
+    with _pinned_directory(item.commit_dir) as src_fd, _pinned_directory(root) as dst_fd:
+        src = item.snapshot_dir if src_fd is None else Path(item.snapshot_dir.name)
+        dst = tomb if dst_fd is None else Path(tomb.name)
+        if _state(os.stat(src, dir_fd=src_fd, follow_symlinks=False)) != expected:
+            raise ValueError(f"snapshot changed before removal: {item.snapshot_dir}")
+        os.rename(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+    return tomb
+
+
+def _prune_empty(path: Path, root: Path) -> None:
+    while path != root:
+        with _pinned_directory(path.parent) as fd:
+            leaf = path if fd is None else Path(path.name)
+            try:
+                os.rmdir(leaf, dir_fd=fd)
+            except OSError:
+                # An active publisher or another retained entry owns this parent.
+                return
+        path = path.parent
+
+
+def _prune_metadata(directory: Path) -> None:
+    with _pinned_directory(directory) as fd:
+        name = (directory / ".DS_Store") if fd is None else Path(".DS_Store")
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISREG(info.st_mode) and not is_link(info):
+            os.unlink(name, dir_fd=fd)
+
+
+def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
+            uncertainties: list[str], *, guard: HomeLockWitness, policy: Policy, now_ns: int,
+            dry_run: bool) -> tuple[Report, bool]:
+    """Caller holds the home lock; read the full inventory before any removal."""
+    guard.assert_held()
+    root = home / snapshot.CACHE_DIRNAME
+    report = Report(dry_run, {
+        "keep_last": policy.keep_last,
+        "older_than_seconds": None if policy.older_than_ns is None else policy.older_than_ns // SECOND,
+        "grace_seconds": policy.grace_seconds,
+    }, warnings=list(uncertainties))
+    ok = not uncertainties
+    try:
+        if not directory_chain(root):
+            return report, ok
+        leftovers = sorted(p for p in root.iterdir() if snapshot.REMOVAL_TOMB.fullmatch(p.name))
+    except (OSError, ValueError) as exc:
+        report.warnings.append(str(exc))
+        return report, False
+    entries, warnings = snapshot.iter_snapshot_entries(home)
+    report.warnings.extend(warnings)
+    paths = [snapshot.snapshot_dir(home, src, commit) for src, commit in refs]
+    inventory: list[Entry] = []
+    locations: dict[Entry, tuple[snapshot.SnapshotEntry, tuple[int, int, int, int, int]]] = {}
+    for item in entries:
+        try:
+            if item.unexpected_siblings:
+                report.warnings.append(f"snapshot retained because commit directory contains unexpected entries: {item.commit_dir}")
+                continue
+            if any(p != item.snapshot_dir and p.is_relative_to(item.snapshot_dir) for p in paths):
+                report.warnings.append(f"snapshot retained because a referenced snapshot lies under it: {item.snapshot_dir}")
+                continue
+            if not directory_chain(item.snapshot_dir):
+                raise ValueError(f"snapshot disappeared: {item.snapshot_dir}")
+            info = item.snapshot_dir.lstat()
+            allocated, logical = _sizes(item.snapshot_dir)
+            if _state(item.snapshot_dir.lstat()) != _state(info):
+                raise ValueError(f"snapshot changed during inventory: {item.snapshot_dir}")
+            entry = Entry(item.source, item.commit, info.st_mtime_ns,
+                          item.commit in commits, allocated, logical)
+            locations[entry] = item, _state(info)
+            inventory.append(entry)
+        except (OSError, ValueError) as exc:
+            report.warnings.append(str(exc))
+            ok = False
+
+    certain = not uncertainties
+    for tomb in leftovers:
+        report.warnings.append(f"interrupted snapshot removal: {tomb}")
+        if certain and not dry_run:
+            try:
+                guard.assert_held()
+                _cleanup_tomb(root, tomb)
+            except (OSError, ValueError) as exc:
+                ok = False
+                report.warnings.append(str(exc))
+    for entry, reason in decisions(inventory, certain, now_ns, policy):
+        remove = reason == "unreachable"
+        removed = False
+        for prefix in ("", "remove_") if remove else ("",):
+            report.totals[prefix + "entries"] += 1
+            report.totals[prefix + "allocated_bytes"] += entry.allocated
+            report.totals[prefix + "logical_bytes"] += entry.logical
+        if remove and not dry_run:
+            item, expected = locations[entry]
+            try:
+                guard.assert_held()
+                tomb = _detach(root, item, expected)
+                removed = True
+                _cleanup_tomb(root, tomb)
+                _prune_metadata(item.commit_dir)
+                _prune_empty(item.commit_dir, root)
+            except (OSError, ValueError) as exc:
+                report.warnings.append(str(exc))
+                ok = False
+        seconds, nanos = divmod(entry.used_ns, SECOND)
+        iso = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        if nanos:
+            iso += ("." + f"{nanos:09}").rstrip("0")
+        report.entries.append({
+            "source": entry.source, "commit": entry.commit, "last_used_at": iso + "Z",
+            "allocated_bytes": entry.allocated, "logical_bytes": entry.logical,
+            "reachable": entry.reachable, "action": "remove" if remove else "retain",
+            "reason": reason, "removed": removed,
+        })
+    return report, ok

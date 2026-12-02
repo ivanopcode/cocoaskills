@@ -254,8 +254,10 @@ def test_snapshot_cache_gc_removes_unreferenced_keeps_referenced(tmp_path, skill
 
     stale = csk_home / "cache" / "skill-tool" / ("0" * 40) / "snapshot"
     stale.mkdir(parents=True)
+    os.utime(stale, (1, 1))  # Outside the snapshot publication grace period.
     nested_stale = csk_home / "cache" / "internal" / "skill-x" / ("1" * 40) / "snapshot"
     nested_stale.mkdir(parents=True)
+    os.utime(nested_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     stats = gc_mod.collect_runtime(cfg, csk_home)
 
@@ -287,6 +289,7 @@ def test_successful_install_runs_snapshot_and_remaining_orphan_gc(
         csk_home / "cache" / "stale-source" / ("0" * 40) / "snapshot"
     )
     stale_snapshot.mkdir(parents=True)
+    os.utime(stale_snapshot, (1, 1))  # Outside the snapshot publication grace period.
     process = subprocess.run(
         [sys.executable, "-c", "import os; print(os.getpid())"],
         check=True,
@@ -356,6 +359,7 @@ def test_collect_snapshots_preserves_live_snapshot_containing_snapshot_dirs(
     stale_snap = csk_home / "cache" / "src" / "c2" / "snapshot"
     stale_snap.mkdir(parents=True)
     (stale_snap / "SKILL.md").write_text("---\nname: src\n---\n", encoding="utf-8")
+    os.utime(stale_snap, (1, 1))
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, {("src", "c1")}, warnings=warnings)
@@ -414,6 +418,7 @@ def test_collect_snapshots_preserves_live_snapshot_containing_snapshot_dirs(
 
     extra_stale = csk_home / "cache" / "skill-snap" / ("0" * 40) / "snapshot"
     extra_stale.mkdir(parents=True)
+    os.utime(extra_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
     assert cli.main(["gc"]) == 0
@@ -438,6 +443,7 @@ def test_collect_snapshots_retains_shallow_snapshot_dirs_with_warnings(
 
     stale = csk_home / "cache" / "valid-source" / "deadbeef" / "snapshot"
     stale.mkdir(parents=True)
+    os.utime(stale, (1, 1))  # Outside the snapshot publication grace period.
 
     project = make_project(tmp_path, "shallow-proj")
     write_skillfile(project, {"schema_version": 1, "skills": []})
@@ -469,6 +475,7 @@ def test_collect_snapshots_retains_sources_with_snapshot_path_segment_with_warni
     (host_sibling_live / "SKILL.md").write_text("live-sibling", encoding="utf-8")
     host_sibling_stale = csk_home / "cache" / "host" / "stale-repo" / "c2stale" / "snapshot"
     host_sibling_stale.mkdir(parents=True)
+    os.utime(host_sibling_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     deep_live = csk_home / "cache" / "org" / "team" / "snapshot" / "c3" / "snapshot"
     deep_live.mkdir(parents=True)
@@ -482,9 +489,11 @@ def test_collect_snapshots_retains_sources_with_snapshot_path_segment_with_warni
     (deep_sibling_live / "SKILL.md").write_text("corp-live-sibling", encoding="utf-8")
     deep_sibling_stale = csk_home / "cache" / "corp" / "eng" / "stale-repo" / "c4stale" / "snapshot"
     deep_sibling_stale.mkdir(parents=True)
+    os.utime(deep_sibling_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     stale_normal = csk_home / "cache" / "normal-src" / "c5" / "snapshot"
     stale_normal.mkdir(parents=True)
+    os.utime(stale_normal, (1, 1))  # Outside the snapshot publication grace period.
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(
@@ -519,6 +528,7 @@ def test_collect_snapshots_never_touches_or_prunes_registry_cache(csk_home):
 
     stale = csk_home / "cache" / "stale-src" / "c2" / "snapshot"
     stale.mkdir(parents=True)
+    os.utime(stale, (1, 1))  # Outside the snapshot publication grace period.
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, set(), warnings=warnings)
@@ -599,6 +609,7 @@ def test_collect_snapshots_retains_symlinked_snapshot_and_warns(tmp_path, csk_ho
 
     real_stale = csk_home / "cache" / "real-src" / "c2" / "snapshot"
     real_stale.mkdir(parents=True)
+    os.utime(real_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, set(), warnings=warnings)
@@ -618,6 +629,7 @@ def test_collect_snapshots_does_not_descend_into_staging_tmp_dirs(csk_home):
 
     real_stale = csk_home / "cache" / "src" / "c2" / "snapshot"
     real_stale.mkdir(parents=True)
+    os.utime(real_stale, (1, 1))  # Outside the snapshot publication grace period.
 
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, set(), warnings=warnings)
@@ -710,6 +722,7 @@ def test_validate_legacy_runtime_and_install_succeed_with_ds_store_registry_skil
 
     stale_ds = csk_home / "cache" / "stale-ds" / ("6" * 40) / "snapshot"
     stale_ds.mkdir(parents=True)
+    os.utime(stale_ds, (1, 1))  # Outside the snapshot publication grace period.
     (stale_ds.parent / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
 
     # Second install runs validate_legacy_store over every runtime generation AND post-install GC.
@@ -721,6 +734,7 @@ def test_validate_legacy_runtime_and_install_succeed_with_ds_store_registry_skil
     # Direct GC positive control: stale snapshot with .DS_Store is removed with zero warnings.
     stale_ds2 = csk_home / "cache" / "stale-ds-2" / ("7" * 40) / "snapshot"
     stale_ds2.mkdir(parents=True)
+    os.utime(stale_ds2, (1, 1))  # Outside the snapshot publication grace period.
     (stale_ds2.parent / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
     warnings: list[str] = []
     removed = gc._collect_snapshots(csk_home, {("skill-ds", live_commit_dir.name)}, warnings=warnings)

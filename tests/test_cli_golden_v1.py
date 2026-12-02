@@ -256,6 +256,14 @@ def test_cli_v1_golden_byte_identical(
                 skill_help,
                 b"    ignore-mode         Show or migrate project-local ignore placement.\n" + skill_help,
             )
+            # The cache command adds exactly one choice and help line.
+            assert expected_stdout.count(b"status,gc,add") == 2
+            expected_stdout = expected_stdout.replace(b"status,gc,add", b"status,gc,cache,add")
+            add_line = b"    add                 "
+            assert expected_stdout.count(add_line) == 1
+            expected_stdout = expected_stdout.replace(
+                add_line, b"    cache               Manage cached snapshots.\n" + add_line,
+            )
         released = CLIOutput(
             exit_code=released.exit_code, stdout=expected_stdout,
             stderr=released.stderr, version=released.version,

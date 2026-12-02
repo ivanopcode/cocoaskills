@@ -20,7 +20,7 @@
 
 ```bash
 usage: csk [-h] [--version]
-           {bootstrap,init,skill,install,update,upgrade,global,audit,status,gc,add,remove,hybrid,list,project,config,shell-init} ...
+           {bootstrap,init,skill,install,update,upgrade,global,audit,status,gc,cache,add,remove,hybrid,list,project,config,shell-init} ...
 ```
 
 **Аргументы и флаги:**
@@ -923,6 +923,24 @@ csk audit --all --json
 ```
 
 Команда сканирует декларации и выводит отчет безопасности в формате JSON.
+
+### csk cache prune
+
+`csk cache prune [--keep-last N] [--older-than D] [--dry-run] [--json]`
+plans removal of commit-keyed snapshots. Reachable commits and snapshots published
+within the last 24 hours are retained. The optional windows additionally retain
+the N newest commits per source (including reachable commits) and snapshots whose
+age is at most D. Use a duration such as `72h30m`, whole days such as `14`, or
+`14d`. Age comparisons preserve nanoseconds. JSON reports the whole-second
+portion of the age window. csk uses publication time for last use.
+
+Snapshots referenced by registered consumers, global or hybrid installations,
+source locks, or an in-flight transaction remain protected. Unreadable reference
+sources retain everything and produce exit 1. A dry run refuses pending transaction
+recovery and preserves all state. A real invocation completes recovery before
+pruning. Interrupted snapshot removals are cleaned only after reference discovery
+succeeds. JSON includes each entry’s reason and both allocated and logical sizes.
+Hard links count once per entry. Filesystem clones may share their storage.
 
 ### csk gc
 
