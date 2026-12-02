@@ -168,6 +168,39 @@ def test_cli_v1_golden_byte_identical(
             terminal_width=released.terminal_width,
         )
 
+    if slug in {"shell-init-zsh", "shell-init-powershell"}:
+        # Bind only the new activation block to its reviewed bytes. The rest of
+        # each emitted hook, including its prompt and global behavior, stays frozen.
+        from dataclasses import replace
+        from csk.terminal import shell_word
+
+        shell = "posix" if slug == "shell-init-zsh" else "powershell"
+        helper = (PROJECT_ROOT / "src/csk/shell_hook_reader.py").resolve()
+        python = Path(sys.executable).absolute()
+        if shell == "powershell":
+            reader = "'" + str(python).replace("'", "''") + "' -I '" + str(helper).replace("'", "''") + "'"
+            old_start, old_end = b"    $env:CSK_OLD_PATH = $env:PATH", b"    $env:CSK_ACTIVE_ENV = $envFile\n"
+            old_test = b"    if (Test-Path $candidate) { $envFile = $candidate; break }"
+            assert released.stdout.count(old_test) == 1
+            released = replace(released, stdout=released.stdout.replace(old_test, old_test.replace(
+                b"Test-Path $candidate", b"Test-Path -LiteralPath $candidate -PathType Leaf")))
+        else:
+            shell_test = b'case "$SHELL" in\n  *zsh*)\n'
+            assert released.stdout.count(shell_test) == 1
+            released = replace(released, stdout=released.stdout.replace(shell_test, b'case "${ZSH_VERSION:+zsh}" in\n  zsh)\n'))
+            registration = b"    add-zsh-hook chpwd _csk_auto_env 2>/dev/null || true\n"
+            assert released.stdout.count(registration) == 1
+            released = replace(released, stdout=released.stdout.replace(registration, registration +
+                b"    add-zsh-hook -d precmd _csk_auto_env 2>/dev/null || true\n"
+                b"    add-zsh-hook precmd _csk_auto_env 2>/dev/null || true\n"))
+            reader = f"{shell_word(python.as_posix())} -I {shell_word(helper.as_posix())}"
+            old_start, old_end = b'    CSK_OLD_PATH="$PATH"', b'    . "$env_file"\n'
+        start = released.stdout.index(old_start)
+        end = released.stdout.index(old_end, start) + len(old_end)
+        addition = (PROJECT_ROOT / "tests/fixtures/shell-hook-activation" / f"{shell}.txt").read_bytes()
+        addition = addition.replace(b"@READER@", os.fsencode(reader)).replace(b"@REVISION@", b"A-warning")
+        released = replace(released, stdout=released.stdout[:start] + addition + released.stdout[end:])
+
     if slug == "status-help":
         # Only the attestation flag's compatibility note changes; the complete surrounding help stays exact.
         old = b"  --attest    re-check installed skills against trusted audit registries\n"
