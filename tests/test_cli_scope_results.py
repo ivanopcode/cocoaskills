@@ -274,6 +274,13 @@ def test_hybrid_add_resolves_bare_relative_targets_in_calling_directory(tmp_path
             moved.chdir(other)
             assert hybrid.applies_to_project(decl, aliases=(), project_path=project)
             assert not hybrid.applies_to_project(decl, aliases=(), project_path=other)
+    for spelling in ("My Project", ".hidden"):
+        local = tmp_path / spelling
+        local.mkdir()
+        assert cli.main(["hybrid", "add", "demo", "--tag", "v1", "--target", spelling]) == 0
+        decl, = hybrid.load_hybrid_decls(home)
+        assert decl.targets == (str(local.resolve()),)
+        assert hybrid.applies_to_project(decl, aliases=(), project_path=local)
     assert cli.main(["hybrid", "add", "demo", "--tag", "v1", "--target", "app", "--target", "*/one"]) == 0
     decl, = hybrid.load_hybrid_decls(home)
     assert decl.targets == ("app", "*/one")
@@ -292,4 +299,7 @@ def test_hybrid_add_resolves_bare_relative_targets_in_calling_directory(tmp_path
     with monkeypatch.context() as denied_target:
         denied_target.setattr(Path, "resolve", denied)
         assert cli.main(["hybrid", "add", "demo", "--tag", "v2", "--target", "blocked/target"]) == cli.EXIT_CONFIG
+    assert manifest_path.read_bytes() == before
+
+    assert cli.main(["hybrid", "add", "demo", "--tag", "v2", "--target", ""]) == cli.EXIT_CONFIG
     assert manifest_path.read_bytes() == before

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .identifiers import is_valid_identifier
 from .terminal import terminal_text
 
 from . import manifest, protocol_json, skillfile_deprecations
@@ -90,12 +91,10 @@ def applies_to_project(hybrid_decl: HybridDecl, *, aliases: tuple[str, ...], pro
 
 def _normalize_target(target: str) -> str:
     # Globs match the full project path; a single component can name a project alias.
-    if glob.has_magic(target):
+    if not target or glob.has_magic(target) or is_valid_identifier(target):
         return target
     spelling = target.replace("\\", "/")
     path = Path(spelling)
-    if "/" not in spelling and spelling not in {".", "..", "~"} and not path.is_absolute():
-        return target
     try:
         return str(path.expanduser().resolve())
     except (OSError, RuntimeError, ValueError) as exc:
