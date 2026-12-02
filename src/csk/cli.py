@@ -1693,7 +1693,12 @@ def _cmd_project_add(alias: str, path: Path) -> int:
 
     cfg = config.load_config()
     home = cfg.path.parent
-    project_root = path.expanduser().resolve()
+    try:
+        project_root = path.expanduser().resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise manifest.ManifestError(f"project path does not exist: {path}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise manifest.ManifestError(f"Cannot access project path {path}: {exc}") from exc
     if dispatch.manager_home_inside_root(home, project_root):
         print(
             f"error: cannot register project {terminal_text(alias)}: the manager home "

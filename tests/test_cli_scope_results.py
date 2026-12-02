@@ -39,6 +39,29 @@ def test_relative_registered_project_survives_cwd_change(tmp_path, monkeypatch):
     assert cli.main(["status", "app"]) == 0
 
 
+def test_project_registration_refuses_unresolvable_path(tmp_path, monkeypatch, capsys):
+    # A project link loop refuses before changing either the machine schema or the worktree.
+    project = make_project(tmp_path)
+    cfg = replace(make_config(tmp_path / "home", tmp_path / "skills", project), projects={})
+    config.save_config(cfg)
+    before = cfg.path.read_bytes()
+    loop = tmp_path / "loop"
+    try:
+        loop.symlink_to(loop.name, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink creation requires host support")
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    assert cli.main(["project", "add", "app", str(loop)]) == cli.EXIT_CONFIG
+    error = capsys.readouterr().err
+    assert "Cannot access project path" in error and str(loop) in error
+    assert cfg.path.read_bytes() == before and loop.readlink() == Path(loop.name)
+    assert not (project / "Skillfile.json").exists()
+    loop.unlink()
+    loop.symlink_to(project, target_is_directory=True)
+    assert cli.main(["project", "add", "app", str(loop)]) == cli.EXIT_OK
+    assert config.load_config().projects["app"].path == project.resolve()
+
+
 @pytest.mark.parametrize("schema", [1, 2, 3])
 def test_source_manifest_decl_refusal_is_atomic(tmp_path, schema):
     # A legacy add edits schema 1; source schemas keep every authored byte and explain selectors.
