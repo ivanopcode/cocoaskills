@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import errno
 import json
+import os
+import stat
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import make_config, make_project, make_skill_repo, write_skillfile
@@ -118,3 +122,58 @@ def test_linked_cache_runtime_lookup_and_gc_boundaries(tmp_path, csk_home, skill
     assert gc._collect_snapshots(csk_home, set(), warnings=warnings) == 0
     assert any("not a real directory" in warning for warning in warnings)
     assert cache.is_symlink() and fallback.is_dir() and decoy.is_dir()
+
+
+# A junction presents as a directory. Every child walker and acquisition must still refuse it.
+@pytest.mark.parametrize("source", ["org/skill", "org/snapshot/skill"])
+@pytest.mark.parametrize("boundary", ["root", "source", "commit", "leaf"])
+def test_snapshot_reparse_boundaries(tmp_path, monkeypatch, source, boundary):
+    commit = "1" * 40
+    cache = tmp_path / "cache"
+    target = snapshot.snapshot_dir(tmp_path, source, commit)
+    target.mkdir(parents=True)
+    sentinel = target / "file"
+    sentinel.write_bytes(b"complete")
+    assert snapshot.find_snapshot_for_commit(tmp_path, commit) == target
+    marked = {"root": cache, "source": cache / source, "commit": target.parent, "leaf": target}[boundary]
+    native_lstat = Path.lstat
+    def junction_lstat(path):
+        info = native_lstat(path)
+        if path == marked:
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", junction_lstat)
+    entries, warnings = snapshot.iter_snapshot_entries(tmp_path)
+    assert not entries
+    if source == "org/skill" or boundary == "root":
+        assert warnings
+    if boundary == "root":
+        # Read-only root lookup follows to its real directory; the default sweep refused above.
+        assert snapshot.find_snapshot_for_commit(tmp_path, commit) == target
+    else:
+        assert snapshot.find_snapshot_for_commit(tmp_path, commit) is None
+        with pytest.raises(NotADirectoryError, match="not a real directory"):
+            snapshot.get_snapshot(tmp_path, source, tmp_path, commit)
+    assert sentinel.read_bytes() == b"complete"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows directory junction")
+def test_native_junction_at_snapshot_leaf_is_never_adopted(tmp_path):
+    # Exercise the native lstat representation without any network or administrator operation.
+    target = snapshot.snapshot_dir(tmp_path, "source", "1" * 40)
+    target.parent.mkdir(parents=True)
+    external = tmp_path / "external"
+    external.mkdir()
+    sentinel = external / "sentinel"
+    sentinel.write_bytes(b"preserved")
+    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(target), str(external)],
+                   cwd=tmp_path, check=True, capture_output=True, timeout=10)
+    try:
+        assert snapshot.find_snapshot_for_commit(tmp_path, "1" * 40) is None
+        with pytest.raises(NotADirectoryError, match="not a real directory"):
+            snapshot.get_snapshot(tmp_path, "source", tmp_path, "1" * 40)
+        assert not snapshot.iter_snapshot_entries(tmp_path)[0]
+        assert sentinel.read_bytes() == b"preserved"
+    finally:
+        target.rmdir()

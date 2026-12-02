@@ -687,6 +687,7 @@ def _snapshot_for(
                 commit,
             )
             try:
+                snapshot.check_snapshot_parent(config.path.parent, candidate)
                 info = candidate.lstat()
             except FileNotFoundError:
                 if stack is None:
@@ -709,7 +710,7 @@ def _snapshot_for(
                     f"Raw snapshot cannot be inspected for {source} at "
                     f"{commit}: {candidate}"
                 ) from exc
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            if not snapshot.is_real_directory(info):
                 raise ClosureError(
                     f"Raw snapshot is not a real directory for {source} at "
                     f"{commit}: {candidate}"

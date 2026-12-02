@@ -22,6 +22,16 @@ REMOVAL_TOMB = re.compile(r"\.snapshot-removed-v1-[0-9a-f]{32}\.tmp\Z")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
+def is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def is_real_directory(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and not is_link(info)
+
+
 def _snapshot_tmp_name(commit: str) -> str:
     return f"{SNAPSHOT_TMP_PREFIX}{commit}{SNAPSHOT_TMP_SUFFIX}"
 
@@ -47,7 +57,7 @@ def _looks_like_snapshot_content_root(snap_path: Path, parent_name: str) -> bool
             info = (snap_path / marker_name).lstat()
         except OSError:
             continue
-        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        if stat.S_ISREG(info.st_mode) and not is_link(info):
             return True
     return False
 
@@ -67,6 +77,30 @@ class SnapshotEntry:
 
 def snapshot_dir(csk_home: Path, source: str, commit: str) -> Path:
     return csk_home / CACHE_DIRNAME / source / commit / SNAPSHOT_DIRNAME
+
+
+def check_snapshot_parent(csk_home: Path, target: Path, *, create: bool = False) -> None:
+    """Allow the operator's cache root, then require real source and commit directories."""
+    root = csk_home / CACHE_DIRNAME
+    relative = target.parent.relative_to(root)
+    if ".." in relative.parts:
+        raise ValueError(f"Snapshot path escapes the cache root: {target}")
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    if not is_real_directory(root.stat()):
+        raise NotADirectoryError(f"Snapshot cache is not a directory: {root}")
+    current = root
+    for part in relative.parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if not create:
+                raise
+            current.mkdir(exist_ok=True)
+            info = current.lstat()
+        if not is_real_directory(info):
+            raise NotADirectoryError(f"Snapshot path is not a real directory: {current}")
 
 
 def iter_snapshot_entries(
@@ -94,7 +128,7 @@ def iter_snapshot_entries(
         return [], []
     except OSError as exc:
         return [], [f"snapshot cache retained: {exc}"]
-    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+    if not is_real_directory(root_info):
         return [], [
             f"snapshot cache retained because it is not a real directory: {cache_root}"
         ]
@@ -133,7 +167,7 @@ def iter_snapshot_entries(
             if child.name == SNAPSHOT_DIRNAME:
                 snapshot_child = (child, info)
                 continue
-            if stat.S_ISLNK(info.st_mode):
+            if is_link(info):
                 warnings.append(
                     f"snapshot cache entry retained because it is a symbolic link: {child}"
                 )
@@ -153,7 +187,7 @@ def iter_snapshot_entries(
         allowed_tmp: str | None = None
         if snapshot_child is not None:
             snap_path, snap_info = snapshot_child
-            if stat.S_ISLNK(snap_info.st_mode) or not stat.S_ISDIR(snap_info.st_mode):
+            if not is_real_directory(snap_info):
                 warnings.append(
                     f"snapshot entry retained because it is not a real directory: {snap_path}"
                 )
@@ -225,7 +259,7 @@ def find_snapshot_for_commit(
         root_info = cache_root.stat()
     except OSError:
         return None
-    if not stat.S_ISDIR(root_info.st_mode):
+    if not is_real_directory(root_info):
         return None
 
     # Fallback for source paths containing a `snapshot` segment (e.g.
@@ -250,7 +284,7 @@ def find_snapshot_for_commit(
                 info = child.lstat()
             except OSError:
                 continue
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            if not is_real_directory(info):
                 continue
             if _is_snapshot_tmp_name(child.name):
                 continue
@@ -275,9 +309,9 @@ def find_snapshot_for_commit(
 
 def get_snapshot(csk_home: Path, source: str, repo: Path, commit: str) -> Path:
     target = snapshot_dir(csk_home, source, commit)
+    check_snapshot_parent(csk_home, target, create=True)
     if _published_snapshot(target):
         return target
-    target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix=SNAPSHOT_TMP_PREFIX, suffix=SNAPSHOT_TMP_SUFFIX, dir=target.parent,
     ) as staging:
@@ -285,6 +319,7 @@ def get_snapshot(csk_home: Path, source: str, repo: Path, commit: str) -> Path:
         git_ops.archive(repo, commit, tmp)
         # Retention uses publication time even when archive metadata is older.
         os.utime(tmp, None, follow_symlinks=False)
+        check_snapshot_parent(csk_home, target)
         try:
             tmp.rename(target)
         except OSError as exc:
@@ -299,6 +334,6 @@ def _published_snapshot(target: Path) -> bool:
         info = target.lstat()
     except FileNotFoundError:
         return False
-    if not stat.S_ISDIR(info.st_mode):
+    if not is_real_directory(info):
         raise NotADirectoryError(f"Snapshot is not a real directory: {target}")
     return True

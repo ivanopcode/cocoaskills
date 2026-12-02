@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import protocol_json, snapshot
+from .snapshot import is_link as is_link
 from .transactions import HomeLockWitness
 
 SECOND = 1_000_000_000
@@ -95,12 +96,6 @@ def decisions(entries: list[Entry], certain: bool, now_ns: int,
             reason = "unreachable"
         rows.append((entry, reason))
     return sorted(rows, key=lambda row: (row[0].source.encode(), row[0].commit.encode()))
-
-
-def is_link(info: os.stat_result) -> bool:
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
 
 
 def directory_chain(path: Path) -> bool:
