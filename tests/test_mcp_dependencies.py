@@ -334,3 +334,31 @@ def test_codex_enabled_required_for_dependency(tmp_path, skills_root, csk_home, 
         assert any("not configured" in error for error in result.errors)
         assert not list((root / ".agents/skills").glob("*/.csk-install.json"))
     assert config_path.read_text() == contents
+
+
+@pytest.mark.parametrize("required_in", ["all", "any"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_user_codex_toggle_and_other_agent_membership(
+    tmp_path, skills_root, csk_home, required_in, enabled,
+):
+    # A disabled home-level Codex entry grants no coverage; an independently configured agent can satisfy any.
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text('{"mcpServers":{"sheets":{"url":"https://example.invalid"}}}')
+    settings = Path.home() / ".codex/config.toml"
+    settings.parent.mkdir(parents=True)
+    native = f'[mcp_servers.sheets]\nurl = "https://example.invalid"\nenabled = {str(enabled).lower()}\n'
+    settings.write_text(native)
+    _, result = _install(
+        tmp_path, skills_root, csk_home, agents=["codex_cli", "claude_code"], required_in=required_in,
+    )
+    marker = project / ".agents/skills/skill-sheets/.csk-install.json"
+    if required_in == "all" and not enabled:
+        assert any("not configured for agent(s): codex_cli" in message for message in result.errors)
+        assert not marker.exists()
+    else:
+        assert not result.errors
+        assert json.loads(marker.read_bytes())["mcp_servers"]["sheets"] == (
+            ["claude_code", "codex_cli"] if enabled else ["claude_code"]
+        )
+    assert settings.read_text() == native

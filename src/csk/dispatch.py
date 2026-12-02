@@ -478,7 +478,7 @@ def _installed_consumer_roots(
     from . import consumers
 
     try:
-        history = consumers.load_consumers(Path(home), legacy_history=True)
+        history = consumers.load_consumers(Path(home))
         roots = {os.path.realpath(path) for path in history}
     except (OSError, ValueError) as exc:
         return set(), [

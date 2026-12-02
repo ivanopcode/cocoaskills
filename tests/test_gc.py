@@ -791,3 +791,72 @@ def test_install_preserves_context_when_consumer_registry_is_corrupt(tmp_path, s
     registry.write_bytes(good)
     assert not installer.install(config)[0].errors
     assert not marker.exists()
+
+
+def test_project_install_upgrades_legacy_consumer_registry(tmp_path, skills_root, csk_home):
+    # A project install preserves complete pre-schema membership and republishes canonical v1.
+    from csk import consumers
+
+    other = make_project(tmp_path, "other")
+    current = make_project(tmp_path, "current")
+    make_skill_repo(skills_root, "one", tag="v1")
+    for project in (other, current):
+        write_skillfile(project, {"schema_version": 1, "skills": [{"name": "one", "tag": "v1"}]})
+    assert not installer.install(make_config(csk_home, skills_root, other))[0].errors
+    marker = other / ".agents/skills/one/.csk-install.json"
+    original_marker = marker.read_bytes()
+    registry = consumers.registry_path(csk_home)
+    legacy = json.dumps({"consumers": [str(other.resolve()), str(other.resolve())]}).encode()
+    registry.write_bytes(legacy)
+    assert set(consumers.load_consumers(csk_home)) == {other.resolve()}
+    assert registry.read_bytes() == legacy
+    assert not installer.install(make_config(csk_home, skills_root, current))[0].errors
+    assert json.loads(registry.read_bytes()) == {
+        "schema_version": 1, "consumers": sorted(map(str, (other.resolve(), current.resolve()))),
+    }
+    assert marker.read_bytes() == original_marker
+
+
+@pytest.mark.parametrize("value", [
+    {"consumers": ["relative"]}, {"consumers": [""]}, {"consumers": [3]},
+    {"consumers": [], "extra": 1}, {"consumers": [], "schema_version": True},
+    {"consumers": [], "schema_version": 2},
+])
+def test_invalid_legacy_consumer_membership_is_repairable(tmp_path, value):
+    # Old files still require complete absolute membership, and new schema versions stay closed.
+    from csk import consumers
+
+    registry = consumers.registry_path(tmp_path)
+    original = json.dumps(value).encode()
+    registry.write_bytes(original)
+    with pytest.raises(ValueError, match="restore the complete registry from backup"):
+        consumers.record_consumer(tmp_path, tmp_path / "new")
+    assert registry.read_bytes() == original
+    registry.write_bytes(b'{"consumers":[]}')
+    consumers.record_consumer(tmp_path, tmp_path / "new")
+    assert consumers.load_consumers(tmp_path) == [(tmp_path / "new").resolve()]
+
+
+def test_replaced_registry_is_preserved_until_retry(tmp_path, monkeypatch):
+    # An atomic replacement during the read cannot drop the winning writer's membership.
+    from csk import consumers, snapshot_retention
+
+    registry = consumers.registry_path(tmp_path)
+    first, second, third = (tmp_path / name for name in ("a", "b", "c"))
+    consumers.record_consumer(tmp_path, first)
+    winning_bytes = consumers.encode_consumers([first, second])
+    replacement = tmp_path / "next-registry"
+    replacement.write_bytes(winning_bytes)
+    original_reader = snapshot_retention.read_reference
+
+    def replace_then_read(path, info):
+        replacement.replace(path)
+        return original_reader(path, info)
+
+    with monkeypatch.context() as race:
+        race.setattr(snapshot_retention, "read_reference", replace_then_read)
+        with pytest.raises(ValueError, match="Retry after concurrent writes"):
+            consumers.record_consumer(tmp_path, third)
+    assert registry.read_bytes() == winning_bytes
+    consumers.record_consumer(tmp_path, third)
+    assert registry.read_bytes() == consumers.encode_consumers([first, second, third])

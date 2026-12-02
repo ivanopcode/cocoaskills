@@ -454,8 +454,9 @@ def validate_context(path: Path, *, home: Path) -> None:
         marker = _read_context_marker(path, recover_v2_inventory=True)
     except (OSError, ValueError, install_marker.InstallMarkerError) as exc:
         raise RuntimeInventoryUnavailable(
-            f"runtime_inventory_unavailable: cannot verify the install marker in {path}; "
-            "restore the marker before retrying. The context has been preserved"
+            f"runtime_inventory_unavailable: cannot verify {path / '.csk-install.json'}; "
+            "check access and restore the original install marker from backup before retrying. "
+            "The context has been preserved"
         ) from exc
     if marker is None:
         return

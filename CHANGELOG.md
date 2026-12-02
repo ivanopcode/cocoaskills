@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Read legacy consumer registries and give repair guidance when verification fails.
+
 - Report blocked snapshot removals and retain the ordering of complete snapshots with unexpected neighbors.
 
 - Report configuration read errors consistently and preserve inherited settings across writes.
