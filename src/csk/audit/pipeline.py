@@ -574,7 +574,7 @@ def revocation_reason_for(
     normalized = trust.normalize_content_sha256(content_sha256) if content_sha256 is not None else None
     for item in revocations:
         if item.startswith("source:"):
-            pattern = item.removeprefix("source:")
+            pattern = item.removeprefix("source:").strip()
             if _source_revocation_matches(pattern, source, git):
                 return f"source {pattern}"
             continue

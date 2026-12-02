@@ -204,12 +204,13 @@ def _normalize_revocation(item: object) -> str:
             "source audit policy revocations must be strings",
         )
     if item.startswith("source:"):
-        if not item.removeprefix("source:").strip():
+        pattern = item.removeprefix("source:").strip()
+        if not pattern:
             raise SourceAuditError(
                 CODE_INVALID,
                 "source audit policy has an empty source revocation pattern",
             )
-        return item
+        return "source:" + pattern
     try:
         return audit_trust.normalize_content_sha256(item)
     except ValueError as exc:

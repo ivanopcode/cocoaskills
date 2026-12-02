@@ -3010,3 +3010,16 @@ def test_stored_report_real_filesystem_refusal(tmp_path: Path, defect: str) -> N
     else:
         assert target.read_bytes() == before
         assert validate() is not None
+
+
+# Matching and policy identity normalize whitespace around accepted source patterns.
+def test_spaced_source_revocation_matches_and_has_one_policy_digest():
+    from csk.audit.pipeline import revocation_reason_for
+
+    spaced, plain = "source:  sample-* ", "source:sample-*"
+    assert _policy(revocations=[spaced]).digest() == _policy(revocations=[plain]).digest()
+    for item in (spaced, plain):
+        assert revocation_reason_for(revocations=[item], content_sha256=None,
+                                     source="sample-one", git=None) == "source sample-*"
+        assert revocation_reason_for(revocations=[item], content_sha256=None,
+                                     source="other", git=None) is None
