@@ -22,6 +22,25 @@ class ProtocolJSONSizeError(ProtocolJSONError, OSError):
     """A document exceeds the read budget; also fits existing I/O refusals."""
 
 
+def require_missing_file_parent(path: Path) -> None:
+    """Confirm that an ENOENT leaf is below an existing directory.
+
+    Windows can return ENOENT for a file blocking an intermediate component.
+    Inspecting that component also distinguishes a dangling directory alias.
+    """
+    for parent in path.absolute().parents:
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            info = parent.stat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, "expected a directory", str(parent))
+        return
+    raise FileNotFoundError(errno.ENOENT, "cannot establish the containing directory", str(path))
+
+
 def _open_regular(path: str, flags: int, *, follow_symlinks: bool = True) -> int:
     if os.name != "nt":
         return os.open(path, flags | os.O_NONBLOCK | (0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0)))

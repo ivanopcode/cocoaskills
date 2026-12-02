@@ -137,10 +137,11 @@ def test_enumeration_pins_known_seams():
     assert ("csk.audit.trust", "pin_content_hash", "write_text") in groups
     assert ("csk.manifest", "load_manifest", "read_bytes") in groups
     assert ("csk.manifest", "_require_project_dir", "stat") in groups
-    assert ("csk.manifest", "_write_skillfile_text", "write_text") in groups
+    assert ("csk.manifest", "_write_skillfile_text", "os.replace") in groups
+    assert ("csk.manifest", "_write_skillfile_text", "os.link") in groups
     assert ("csk.cli", "_cmd_audit_publish", "read_bytes") in groups
     assert ("csk.cli", "_nearest_parent_manifest", "stat") in groups
-    assert len(groups) == 20, sorted(groups)
+    assert len(groups) == 27, sorted(groups)
 
 
 def test_checker_flags_synthetic_unguarded_seam():
@@ -595,19 +596,28 @@ def test_read_payload_missing_keeps_not_found_message(tmp_path):
 
 
 @pytest.mark.parametrize("err", ERRNO_CASES)
-def test_write_payload_write_refuses(monkeypatch, tmp_path, err):
-    project = make_project(tmp_path)
-    write_skillfile(project, {"schema_version": 1, "skills": []})
-    path = project / manifest.MANIFEST_NAME
+@pytest.mark.parametrize("op", ["read_bytes", "stat", "chmod", "os.replace", "os.link", "os.fsync", "unlink", "open"])
+def test_write_payload_write_refuses(monkeypatch, tmp_path, err, op):
+    # A failed replacement leaves its original intact. A failed cleanup follows a complete exclusive creation.
+    path = tmp_path / manifest.MANIFEST_NAME
+    raw = b'{"schema_version":1,"skills":[]}'
+    creating = op in {"os.link", "unlink", "open"}
+    if not creating:
+        path.write_bytes(raw)
     with (
-        fault_at(
-            monkeypatch, module="csk.manifest", func="_write_skillfile_text", op="write_text",
-            target=path, err=err,
-        ) as firings,
-        pytest.raises(manifest.ManifestError, match="Cannot write Skillfile at"),
+        monkeypatch.context() as patch,
+        fault_at(patch, module="csk.manifest", func="_write_skillfile_text",
+                 op=op, target=path, err=err) as firings,
+        pytest.raises(manifest.ManifestError, match="Cannot (write|clean temporary) Skillfile"),
     ):
-        manifest.add_skill_decl(project, name="skill-a", ref_kind="tag", ref="v1")
+        manifest._write_skillfile_text(path, raw.decode() + "\n", expected=None if creating else raw)
     assert firings == [err]
+    if op in {"os.link", "open"}:
+        assert not path.exists()
+    elif op == "unlink":
+        assert path.read_bytes() == raw + b"\n"
+    else:
+        assert path.read_bytes() == raw
 
 
 @pytest.mark.parametrize("err", ERRNO_CASES)

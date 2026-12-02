@@ -240,3 +240,218 @@ def test_selective_install_preserves_state_after_marker_error(monkeypatch, tmp_p
     assert marker.read_bytes() == b"{" and runtime.is_dir() and shim.read_bytes() == original_shim
     marker.write_bytes(original_marker)
     assert cli.main(["global", "install", "--only", "selected"]) == 0
+
+
+# Directory reparse points remain outside retained state and publication on Windows.
+@pytest.mark.parametrize("site", ["retained-root", "retained-child", "publication-parent"])
+def test_directory_reparse_refuses_without_writes(tmp_path, monkeypatch, site):
+    from types import SimpleNamespace
+    import stat
+
+    scope = tmp_path / "global/skills"
+    child = scope / "kept"
+    child.mkdir(parents=True)
+    flagged = scope if site == "retained-root" else child
+    real_stat = Path.lstat
+    def directory_reparse(path):
+        info = real_stat(path)
+        if path == flagged:
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", directory_reparse)
+        if site == "publication-parent":
+            with pytest.raises(SourceError, match="without links") as failure:
+                publish.preflight_live_parents((child / "target",), roots=(scope,))
+            assert failure.value.code == "source_output_overlap"
+        else:
+            with pytest.raises(global_install.GlobalInstallError, match="Cannot inspect retained"):
+                global_install._collect_retained(tmp_path, ["selected"])
+    assert list(child.iterdir()) == []
+    assert global_install._collect_retained(tmp_path, ["selected"]).names == {"kept"}
+
+
+# U7-p10: a new project ignore file honors the caller's umask, and edits retain the old mode.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode contract")
+@pytest.mark.parametrize("mask", [0o077, 0o002])
+def test_ignore_create_mode_and_edit_mode(tmp_path, mask):
+    import stat
+    import subprocess
+    import sys
+
+    script = """
+import os
+from pathlib import Path
+import sys
+from csk import gitignore_gate
+os.umask(int(sys.argv[2], 8))
+gitignore_gate.append_entries(Path(sys.argv[1]), [sys.argv[3]])
+"""
+    path = tmp_path / ".gitignore"
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    def append(entry):
+        subprocess.run([sys.executable, "-c", script, str(path), oct(mask), entry],
+                       cwd=tmp_path, env=env, check=True, timeout=20)
+    append(".agents/")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o666 & ~mask
+    path.chmod(0o640)
+    append(".other/")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert path.read_bytes() == b"# CocoaSkill\n.agents/\n.other/\n"
+
+
+# U7-p11: a file blocking a parent path refuses discovery and repair, even for ambiguous ENOENT.
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_ignore_non_directory_ancestor_is_not_absence(tmp_path, monkeypatch, ambiguous):
+    parent = tmp_path / "project"
+    parent.write_bytes(b"occupied")
+    root = parent / "nested"
+    path = root / ".gitignore"
+    original = Path.lstat
+
+    def lstat(entry):
+        if ambiguous and entry in (path, root):
+            raise FileNotFoundError(errno.ENOENT, "path not found", str(entry))
+        return original(entry)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", lstat)
+        with pytest.raises(gitignore_gate.GitignoreError, match="Cannot read"):
+            gitignore_gate.effective_mode(root, None)
+        with pytest.raises(gitignore_gate.GitignoreError, match="Cannot read"):
+            gitignore_gate.append_entries(path, [".agents/"])
+    assert parent.read_bytes() == b"occupied"
+    parent.unlink()
+    assert gitignore_gate.effective_mode(root, None) == "exclude"
+    root.mkdir(parents=True)
+    gitignore_gate.append_entries(path, [".agents/"])
+    assert gitignore_gate.effective_mode(root, None) == "gitignore"
+
+
+# A concurrent initializer wins exclusive publication; both the winner and its permissions survive.
+def test_skillfile_create_preserves_winner_and_permissions(tmp_path, monkeypatch):
+    import stat
+    from csk import manifest
+
+    path = tmp_path / manifest.MANIFEST_NAME
+    winner = b'{"schema_version":1,"skills":[{"name":"winner","tag":"v1"}]}\n'
+    link = os.link
+
+    def publish_first_then_link(source, target):
+        path.write_bytes(winner)
+        return link(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", publish_first_then_link)
+        with pytest.raises(manifest.ManifestError, match="Cannot write Skillfile"):
+            manifest.ensure_empty_manifest(tmp_path)
+    assert path.read_bytes() == winner and not list(tmp_path.glob(".Skillfile.json.*"))
+    mode = stat.S_IMODE(path.stat().st_mode)
+    path.unlink()
+    manifest.ensure_empty_manifest(tmp_path)
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+    path.chmod(0o640)
+    before = stat.S_IMODE(path.stat().st_mode)
+    manifest.add_skill_decl(tmp_path, name="demo", ref_kind="tag", ref="v1")
+    assert stat.S_IMODE(path.stat().st_mode) == before
+
+
+# Both manager scopes refuse dangling and live Skillfile links and leave outside bytes unchanged.
+@pytest.mark.parametrize("scope", ["global", "hybrid"])
+@pytest.mark.parametrize("dangling", [True, False])
+def test_scoped_declaration_links_refuse(tmp_path, scope, dangling):
+    from csk import hybrid, manifest
+
+    outside = tmp_path / "outside"
+    expected = b'{"schema_version":1,"skills":[]}\n'
+    if not dangling:
+        outside.write_bytes(expected)
+    home = tmp_path / "home"
+    path = (global_install.global_skillfile(home) if scope == "global"
+            else hybrid.hybrid_manifest_path(home))
+    path.parent.mkdir(parents=True)
+    _link(path, outside)
+    if scope == "global":
+        def edit():
+            global_install.remove_decl(home, "demo")
+    else:
+        def edit():
+            hybrid.add_hybrid_decl(home, name="demo", ref_kind="tag", ref="v1", git=None, targets=["app"])
+    with pytest.raises(manifest.ManifestError, match="Cannot read Skillfile"):
+        edit()
+    assert path.is_symlink()
+    if dangling:
+        assert not outside.exists()
+    else:
+        assert outside.read_bytes() == expected
+    path.unlink()
+    if scope == "global":
+        global_install.add_decl(home, name="demo", ref_kind="tag", ref="v1")
+        edit()
+        assert global_install.load_manifest(home).skills == []
+    else:
+        edit()
+        assert [d.decl.name for d in hybrid.load_hybrid_decls(home)] == ["demo"]
+
+
+# Overlapping CLI edits serialize the read/validate/replace sequence and publish both declarations.
+def test_concurrent_project_edits_keep_both_declarations(tmp_path, csk_home, skills_root, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from conftest import make_config
+    from csk import cli, config, manifest
+
+    project = make_project(tmp_path)
+    cfg = make_config(csk_home, skills_root, project, agents=["codex_cli"])
+    config.save_config(cfg)
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    manifest.ensure_empty_manifest(project)
+    first_edit, contended = Event(), Event()
+    write_payload, try_lock = manifest._write_payload, locking._try_file_lock
+
+    def pause_before_publish(path, data, expected):
+        if [item["name"] for item in data["skills"]] == ["first"]:
+            first_edit.set()
+            assert contended.wait(10)
+        return write_payload(path, data, expected)
+
+    def observe_lock(fd):
+        granted = try_lock(fd)
+        if not granted:
+            contended.set()
+        return granted
+
+    def add(name):
+        return cli.main(["add", name, "--tag", "v1", "--project", "app"])
+
+    monkeypatch.setattr(manifest, "_write_payload", pause_before_publish)
+    monkeypatch.setattr(locking, "_try_file_lock", observe_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(add, "first")
+        assert first_edit.wait(10)
+        second = pool.submit(add, "second")
+        assert first.result() == cli.EXIT_OK and second.result() == cli.EXIT_OK
+    assert [d.name for d in manifest.load_manifest(project).skills] == ["first", "second"]
+
+
+# A blocked ancestor, including Windows-style ENOENT, cannot turn a managed declaration into an empty list.
+@pytest.mark.parametrize("windows_enoent", [True, False])
+def test_skillfile_blocking_ancestor_refuses(tmp_path, monkeypatch, windows_enoent):
+    from csk import hybrid, manifest
+    path = tmp_path / "manager" / "hybrid" / "Skillfile.json"
+    blocked = tmp_path / "manager"
+    blocked.write_bytes(b"owner")
+    original = Path.stat
+    def platform_stat(entry, *args, **kwargs):
+        if windows_enoent and blocked in entry.parents:
+            raise FileNotFoundError(errno.ENOENT, "path not found", str(entry))
+        return original(entry, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", platform_stat)
+        with pytest.raises(manifest.ManifestError, match="Cannot read Skillfile"):
+            manifest._skillfile_present(path)
+        with pytest.raises(manifest.ManifestError, match="Cannot read Skillfile"):
+            hybrid.load_hybrid_decls(blocked)
+    assert blocked.read_bytes() == b"owner"
+    blocked.unlink()
+    assert not manifest._skillfile_present(path) and hybrid.load_hybrid_decls(blocked) == []

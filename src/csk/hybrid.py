@@ -50,6 +50,8 @@ def load_hybrid_decls(csk_home: Path) -> list[HybridDecl]:
         return []
     try:
         data = protocol_json.loads(protocol_json.read_bytes(path, follow_symlinks=False))
+    except OSError as exc:
+        raise HybridError(f"Cannot read hybrid Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     except protocol_json.ProtocolJSONError as exc:
         raise HybridError(f"Malformed JSON in {terminal_text(path)}: {terminal_text(exc)}") from exc
     if not isinstance(data, dict):
@@ -167,6 +169,8 @@ def _read_or_init(path: Path) -> tuple[bytes | None, dict[str, Any]]:
     try:
         raw = protocol_json.read_bytes(path, follow_symlinks=False)
         data = protocol_json.loads(raw)
+    except OSError as exc:
+        raise HybridError(f"Cannot read hybrid Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     except protocol_json.ProtocolJSONError as exc:
         raise HybridError(f"Malformed JSON in {terminal_text(path)}: {terminal_text(exc)}") from exc
     if not isinstance(data, dict):

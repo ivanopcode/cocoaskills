@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from ..dev_substitutions import DevManifest
     from ..git_admission import OperatorSSHCredentials
     from ..installer import OperatorHTTPSToken
+from ..snapshot import is_link
 from ..transactions import (
     ABSENT_DIGEST,
     JournalTarget,
@@ -3003,7 +3004,7 @@ def preflight_live_parents(paths: tuple[Path, ...], *, roots: tuple[Path, ...]) 
                 continue
             except _FS_ERRORS as exc:
                 raise SourceError(CODE_OUTPUT_OVERLAP, f"Publication parent {parent} cannot be inspected: {exc}") from exc
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            if is_link(info) or not stat.S_ISDIR(info.st_mode):
                 raise SourceError(CODE_OUTPUT_OVERLAP, f"Publication parent {parent} must be a directory without links")
             access = os.X_OK | (os.W_OK if needs_write else 0)
             if not os.access(parent, access) or (needs_write and not info.st_mode & 0o222):

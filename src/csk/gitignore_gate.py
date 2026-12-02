@@ -6,6 +6,7 @@ import stat
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -154,7 +155,8 @@ def _gitignore_state(path: Path) -> tuple[bytes, int] | None:
     try:
         try:
             before = path.lstat()
-        except (FileNotFoundError, NotADirectoryError):
+        except FileNotFoundError:
+            protocol_json.require_missing_file_parent(path)
             return None
         if stat.S_ISLNK(before.st_mode):
             raise GitignoreError("Cannot repair a linked .gitignore")
@@ -333,12 +335,20 @@ def append_entries(path: Path, entries: list[str]) -> None:
     block = prefix + header + "\n".join(to_add) + "\n"
     temporary: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".csk-gitignore-", delete=False) as stream:
+        # New project files use the caller's creation mask. Edits are staged
+        # privately before restoring the existing file's mode.
+        stage = (
+            path.with_name(f".csk-gitignore-{uuid.uuid4().hex}").open("xb")
+            if state is None
+            else tempfile.NamedTemporaryFile(dir=path.parent, prefix=".csk-gitignore-", delete=False)
+        )
+        with stage as stream:
             temporary = Path(stream.name)
             stream.write((existing + block).encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.chmod(state[1] if state is not None else 0o644)
+        if state is not None:
+            temporary.chmod(state[1])
         if _gitignore_state(path) != state:
             raise GitignoreError(f"Cannot repair {path}: file changed during planning")
         if state is None:

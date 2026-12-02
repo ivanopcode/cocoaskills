@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import stat
+import tempfile
+import uuid
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,11 +90,13 @@ def _skillfile_present(path: Path) -> bool:
     """
 
     try:
-        info = path.stat(follow_symlinks=False)
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            protocol_json.require_missing_file_parent(path)
+            return False
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ManifestError(f"Cannot read Skillfile at {path}: expected a regular file without links")
-    except (FileNotFoundError, NotADirectoryError):
-        return False
     except OSError as exc:
         raise ManifestError(f"Cannot read Skillfile at {path}: {exc}") from exc
     return True
@@ -106,7 +109,13 @@ def _write_skillfile_text(path: Path, text: str, *, expected: bytes | None) -> N
         skillfile_deprecations.require_writable(protocol_json.loads(expected))
     temporary: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        # A new project declaration keeps ordinary file permissions under the process umask.
+        # An edit remains private until the admitted file's original mode is restored.
+        with (
+            path.with_name(f".{path.name}.{uuid.uuid4().hex}").open("xb")
+            if expected is None else
+            tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+        ) as stream:
             temporary = Path(stream.name)
             stream.write(text.encode("utf-8"))
             stream.flush()
@@ -118,13 +127,20 @@ def _write_skillfile_text(path: Path, text: str, *, expected: bytes | None) -> N
             current = protocol_json.read_bytes(path, follow_symlinks=False)
             if current != expected:
                 raise ManifestError(f"Cannot write Skillfile at {path}: file changed during editing")
-            temporary.chmod(stat.S_IMODE(path.stat(follow_symlinks=False).st_mode))
+            info = path.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ManifestError(f"Cannot write Skillfile at {path}: linked or non-regular file")
+            temporary.chmod(stat.S_IMODE(info.st_mode))
             os.replace(temporary, path)
+            temporary = None
     except OSError as exc:
         raise ManifestError(f"Cannot write Skillfile at {path}: {exc}") from exc
     finally:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                raise ManifestError(f"Cannot clean temporary Skillfile at {temporary}: {exc}") from exc
 
 
 def ensure_empty_manifest(project_root: Path) -> Path:

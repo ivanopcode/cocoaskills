@@ -47,6 +47,7 @@ from .builds import source as build_source
 from .builds import toolchain as build_toolchain
 from .config import DEFAULT_AGENTS, GlobalConfig
 from .source_identity import SourceIdentityError, canonical_source_identity
+from .snapshot import is_link
 from .sources import publish as source_publish
 
 
@@ -131,25 +132,32 @@ def _collect_retained(
 
     skills_root = global_skills_root(csk_home)
     try:
-        root_mode = skills_root.lstat().st_mode
+        root_info = skills_root.lstat()
     except FileNotFoundError:
         return RetainedGlobalSkills()
     except OSError as exc:
         raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: {exc}") from exc
-    if not stat.S_ISDIR(root_mode):
+    if is_link(root_info) or not stat.S_ISDIR(root_info.st_mode):
         raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: expected a directory")
     selected = set(selected_names)
     names: set[str] = set()
     context_names: list[str] = []
     commands: dict[str, str] = {}
     references: set[tuple[str, str]] = set()
-    for child in sorted(skills_root.iterdir()):
+    try:
+        children = sorted(skills_root.iterdir())
+    except OSError as exc:
+        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: {exc}") from exc
+    for child in children:
         if child.name.startswith(".") or child.name in selected:
             continue
-        child_mode = child.lstat().st_mode
-        if stat.S_ISLNK(child_mode):
+        try:
+            child_info = child.lstat()
+        except OSError as exc:
+            raise GlobalInstallError(f"Cannot inspect retained global skill at {child}: {exc}") from exc
+        if is_link(child_info):
             raise GlobalInstallError(f"Cannot inspect retained global skill through a link: {child}")
-        if not stat.S_ISDIR(child_mode):
+        if not stat.S_ISDIR(child_info.st_mode):
             continue
         names.add(child.name)
         marker_path = child / ".csk-install.json"
@@ -367,7 +375,7 @@ def add_decl(
 
 def remove_decl(csk_home: Path, name: str) -> None:
     path = global_skillfile(csk_home)
-    if not path.exists():
+    if not manifest._skillfile_present(path):
         raise GlobalInstallError(f"Global Skillfile not found: {terminal_text(path)}\n  Run 'csk global init' first.")
     original, data = _read_global_payload(path)
     skillfile_deprecations.require_writable(data)
@@ -384,7 +392,7 @@ def remove_decl(csk_home: Path, name: str) -> None:
 
 def load_manifest(csk_home: Path) -> manifest.ProjectManifest:
     path = global_skillfile(csk_home)
-    if not path.exists():
+    if not manifest._skillfile_present(path):
         raise GlobalInstallError(f"Global Skillfile not found: {terminal_text(path)}\n  Run 'csk global init' first.")
     loaded = manifest.load_manifest(global_root(csk_home), scope="global")
     if loaded is None:
@@ -1641,6 +1649,8 @@ def _read_global_payload(path: Path) -> tuple[bytes, dict[str, Any]]:
     try:
         raw = protocol_json.read_bytes(path, follow_symlinks=False)
         data = protocol_json.loads(raw)
+    except OSError as exc:
+        raise GlobalInstallError(f"Cannot read global Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     except protocol_json.ProtocolJSONError as exc:
         raise GlobalInstallError(f"Malformed JSON in global Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     if not isinstance(data, dict):
