@@ -2210,3 +2210,51 @@ def test_global_install_succeeds_with_symlinked_user_claude_dir_preserving_unman
     assert cli.main(["global", "install"]) == 0
     assert not (dotfiles_claude / "skills" / "skill-a").exists()
     assert unmanaged.read_text(encoding="utf-8") == "keep-me\n"
+
+
+@pytest.mark.parametrize("obstacle", ["leaf-file", "parent-file", "inspect", "not-writable", "ready"])
+def test_skipped_preferred_bin_explains_obstruction(csk_home, tmp_path, monkeypatch, obstacle):
+    # A preferred path on PATH identifies its obstruction even when the next preference is used.
+    preferred = tmp_path / ".local/bin"
+    fallback = tmp_path / "bin"
+    fallback.mkdir()
+    if obstacle == "parent-file":
+        preferred.parent.write_bytes(b"keep")
+    else:
+        preferred.parent.mkdir()
+        if obstacle == "leaf-file":
+            preferred.write_bytes(b"keep")
+        else:
+            preferred.mkdir()
+    if obstacle == "inspect":
+        lstat = Path.lstat
+
+        def denied(path, *args, **kwargs):
+            if path == preferred:
+                raise PermissionError("fixture inspection denied")
+            return lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", denied)
+    if obstacle == "not-writable":
+        access = os.access
+
+        def writable(path, mode, *args, **kwargs):
+            return path != preferred and access(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(os, "access", writable)
+    env = {"PATH": os.pathsep.join(map(str, (preferred, fallback)))}
+    targets, plan = global_bins.plan_user_bin_targets(csk_home, set(), env=env, home=tmp_path)
+    refreshed = global_bins.refresh_user_bin_shims(csk_home, set(), env=env, home=tmp_path)
+    chosen = preferred if obstacle == "ready" else fallback
+    assert targets and all(target.live_path.parent == chosen for target in targets)
+    assert (chosen / global_bins.MANAGED_FILE).is_file()
+    for messages in (plan, refreshed):
+        if obstacle == "ready":
+            assert messages == []
+        else:
+            assert len(messages) == 1
+            assert str(preferred) in messages[0] and "CSK_GLOBAL_USER_BIN" in messages[0]
+            reason = {"inspect": "could not be inspected", "not-writable": "not writable"}.get(obstacle, "not a directory")
+            assert reason in messages[0]
+    if obstacle.endswith("-file"):
+        assert (preferred.parent if obstacle == "parent-file" else preferred).read_bytes() == b"keep"

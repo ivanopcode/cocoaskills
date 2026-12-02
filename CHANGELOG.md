@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report obstructed user command directories when selecting a fallback.
+
 - Resolve relative hybrid project paths at registration.
 
 - Read legacy consumer registries and give repair guidance when verification fails.

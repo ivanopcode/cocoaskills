@@ -338,14 +338,15 @@ def select_user_bin_with_warning(
     warning: str | None = None
     for candidate, rel_parts in preferred:
         if _path_contains(path_dirs, candidate):
-            if _is_real_or_creatable_under(home, rel_parts):
+            reason = _preferred_bin_obstruction(home, rel_parts)
+            if reason is None:
                 return UserBinSelection(candidate, warning)
-            if warning is None and _has_link_under(home, rel_parts):
-                warning = (
-                    f"global: {candidate} is a symbolic link and was skipped; "
-                    f"set {USER_BIN_ENV} to a real writable directory, add "
-                    "~/.cocoaskills/global/bin to PATH, or run csk shell-init"
-                )
+            message = (
+                f"global: {candidate} was skipped because {reason}; "
+                f"set {USER_BIN_ENV} to a real writable directory, add "
+                "~/.cocoaskills/global/bin to PATH, or run csk shell-init"
+            )
+            warning = f"{warning}\n{message}" if warning else message
 
     csk_executable = shutil.which("csk", path=env.get("PATH"))
     if csk_executable:
@@ -375,7 +376,7 @@ def _path_contains(paths: list[Path], candidate: Path) -> bool:
 def _resolve_for_compare(path: Path) -> Path:
     try:
         return path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return path.absolute()
 
 
@@ -384,7 +385,7 @@ def _is_link_entry(path: Path) -> bool:
         info = path.lstat()
     except OSError:
         return False
-    return stat.S_ISLNK(info.st_mode)
+    return bool(stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _has_link_under(base: Path, rel_parts: tuple[str, ...]) -> bool:
@@ -396,19 +397,25 @@ def _has_link_under(base: Path, rel_parts: tuple[str, ...]) -> bool:
     return False
 
 
-def _is_real_or_creatable_under(base: Path, rel_parts: tuple[str, ...]) -> bool:
+def _preferred_bin_obstruction(base: Path, rel_parts: tuple[str, ...]) -> str | None:
     current = base
     for part in rel_parts:
         current = current / part
         try:
             info = current.lstat()
         except FileNotFoundError:
-            return True
-        except OSError:
-            return False
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            return False
-    return True
+            if _is_writable_or_creatable(current):
+                return None
+            return f"{current} cannot be created"
+        except OSError as exc:
+            return f"{current} could not be inspected ({exc.strerror or exc})"
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return f"{current} is a symbolic link or reparse point"
+        if not stat.S_ISDIR(info.st_mode):
+            return f"{current} is not a directory"
+    if not os.access(current, os.W_OK | os.X_OK):
+        return f"{current} is not writable or searchable"
+    return None
 
 
 def _is_safe_home_bin(path: Path, *, home: Path, csk_home: Path) -> bool:
@@ -426,7 +433,7 @@ def _is_safe_home_bin(path: Path, *, home: Path, csk_home: Path) -> bool:
         path.resolve().relative_to(home.resolve())
     except ValueError:
         return False
-    return os.access(path, os.W_OK)
+    return os.access(path, os.W_OK | os.X_OK)
 
 
 def _is_writable_or_creatable(path: Path) -> bool:
