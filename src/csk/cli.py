@@ -492,8 +492,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
         help="known_hosts override for this scope",
     )
     build_ssh_doctor = build_ssh_sub.add_parser(
-        "doctor", help="Inspect local SSH metadata and print operator setup steps (read-only).",
-        description="Inspect local SSH metadata using the effective configuration. The machine config file is optional.",
+        "doctor", help="Inspect local SSH metadata and print operator setup steps (read-only)."
     )
     build_ssh_doctor.add_argument("scope", nargs="?", help="scope or canonical repository identity")
     build_ssh_doctor.add_argument("--all-os", action="store_true", help="include macOS, Linux and Windows steps")
