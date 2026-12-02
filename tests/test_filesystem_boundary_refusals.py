@@ -1511,8 +1511,8 @@ def test_sweep_parent_manifest_stat_reached(monkeypatch, tmp_path, capsys):
 def test_sweep_bootstrap_create_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
     """The bootstrap create path: guard stat then save.
 
-    K=2. The guarded stat refuses; the trailing non-named
-    ``config._write_json_atomic`` (``os.replace``) produces the guarded
+    K=3. The guarded stat refuses; the trailing non-named
+    ``config._write_json_atomic`` (``os.link``) produces the guarded
     unexpected-error traceback, not a domain refusal.
     """
     monkeypatch.delenv(csk_config.SKILLFILE_SOURCES_ENV_VAR, raising=False)
@@ -1532,11 +1532,13 @@ def test_sweep_bootstrap_create_each_ordinal_refuses(monkeypatch, tmp_path, caps
         setup=setup,
         sites=[
             ("os.stat", "csk.cli", "_cmd_bootstrap"),
-            ("os.replace", "csk.config", "_write_json_atomic"),
+            ("os.stat", "csk.config", "config_file_missing"),
+            ("os.link", "csk.config", "_write_json_atomic"),
         ],
         expect={
             1: ("refuse", "cannot inspect config"),
             2: ("reported-oserror", ""),
+            3: ("reported-oserror", ""),
         },
         dry=(cli.EXIT_OK, "Wrote", ""),
         kp1=(cli.EXIT_OK, "Wrote", ""),
@@ -2615,15 +2617,18 @@ def test_enotdir_read_payload_keeps_not_found_message(tmp_path):
     )
 
 
-def test_enotdir_config_show_reports_does_not_exist(monkeypatch, tmp_path, capsys):
+def test_enotdir_config_show_refuses_non_directory_parent(monkeypatch, tmp_path, capsys):
+    # A wrong-type parent refuses without printing or materializing first-run defaults.
     afile = tmp_path / "afile"
     afile.write_text("x", encoding="utf-8")
     cfg_path = afile / "config.json"
     monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
-    assert cli.main(["config", "show"]) == cli.EXIT_OK
+    assert cli.main(["config", "show"]) == cli.EXIT_CONFIG
     captured = capsys.readouterr()
     assert f"Config path: {cfg_path}" in captured.out
-    assert "Config does not exist" in captured.out
+    assert str(cfg_path) in captured.err
+    assert "using in-memory defaults" not in captured.out
+    assert afile.read_text(encoding="utf-8") == "x"
 
 
 def test_enotdir_hybrid_marker_is_missing(monkeypatch, tmp_path, skills_root, csk_home, capsys):

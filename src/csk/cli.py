@@ -1398,10 +1398,16 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
     if args.default_agents is not None:
         agents = [item.strip() for item in args.default_agents.split(",") if item.strip()]
         cfg = replace(cfg, default_agents=agents or list(config.DEFAULT_AGENTS))
-    if args.if_missing:
-        config.ensure_config_file(cfg)
-    else:
+    if args.force:
         config.save_config(cfg)
+    else:
+        try:
+            config.create_config_file(cfg)
+        except FileExistsError:
+            if args.if_missing:
+                print(f"Kept existing config: {terminal_text(path)}")
+                return EXIT_OK
+            raise config.ConfigError(f"Config exists at {path}; pass --force to overwrite") from None
     print(f"Wrote {terminal_text(path)}")
     print("Shell profile changes are not required: agent skills resolve project and global command shims directly.")
     print("Optional bare project commands for humans: csk shell-init --install")

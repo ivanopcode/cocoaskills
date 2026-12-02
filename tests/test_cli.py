@@ -3717,3 +3717,23 @@ def test_cli_launch_installed_state_needs_no_live_inputs(
         if path.is_file() and not path.is_symlink()
     }
     assert after == before
+
+
+@pytest.mark.parametrize("flags, code", [([], cli.EXIT_CONFIG), (["--if-missing"], cli.EXIT_OK)])
+def test_bootstrap_racing_a_first_writer_preserves_its_bytes(tmp_path, monkeypatch, flags, code):
+    # A concurrent publication is opaque to --if-missing and requires --force to replace otherwise.
+    path = tmp_path / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(path))
+    original = config.default_config
+
+    def winner_before_publish(*args, **kwargs):
+        defaults = original(*args, **kwargs)
+        path.write_bytes(b"concurrent writer")
+        return defaults
+
+    with monkeypatch.context() as racing:
+        racing.setattr(config, "default_config", winner_before_publish)
+        assert cli.main(["bootstrap", *flags]) == code
+    assert path.read_bytes() == b"concurrent writer" and list(tmp_path.iterdir()) == [path]
+    assert cli.main(["bootstrap", "--force"]) == cli.EXIT_OK
+    assert config.load_config(path).skills_root == tmp_path / "skills"

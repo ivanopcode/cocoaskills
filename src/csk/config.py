@@ -595,9 +595,17 @@ def _user_config_data(config: GlobalConfig) -> dict[str, Any]:
     return data
 
 
+def create_config_file(config: GlobalConfig) -> None:
+    """Publish the validated config only if the destination is still vacant."""
+    _write_json_atomic(config.path, _user_config_data(config), only_if_missing=True)
+
+
 def save_config(config: GlobalConfig) -> None:
     try:
-        _write_json_atomic(config.path, _user_config_data(config), only_if_missing=config._read_as_missing)
+        if config._read_as_missing:
+            create_config_file(config)
+        else:
+            _write_json_atomic(config.path, _user_config_data(config))
     except FileExistsError as exc:
         if not config._read_as_missing:
             raise
@@ -608,7 +616,7 @@ def ensure_config_file(config: GlobalConfig) -> None:
     """A registration creates one complete config without replacing an existing one."""
     if config_file_missing(config.path):
         try:
-            _write_json_atomic(config.path, _user_config_data(config), only_if_missing=True)
+            create_config_file(config)
         except FileExistsError:
             load_config(config.path, quiet=True)
         except OSError as exc:
