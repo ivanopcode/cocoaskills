@@ -96,7 +96,7 @@ def collect_status(
         _collect_project_status(config, project)
         for project in _selected_projects(config, alias)
     ]
-    approvals = hook_trust.records(config.path.parent)
+    approvals = hook_trust.status_records(config.path.parent)
     return _attach_capability_evidence([
         replace(project, shell_hook_files=hook_trust.status_files(config.path.parent, project.path, approvals))
         for project in statuses

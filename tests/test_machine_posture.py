@@ -339,3 +339,60 @@ def test_install_refuses_checkout_before_reading_project_approvals(tmp_path, mon
     assert state.read_bytes() == b"invalid project-controlled approval bytes"
     assert not (project / ".agents" / "env.sh").exists()
     assert not (dispatch.dispatch_dir(home) / "current").exists()
+
+# U11-p8: a stable alias can prove an empty ledger without reading grants through the link.
+def test_status_via_home_alias(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    alias = tmp_path / "machine-alias"
+    try:
+        alias.symlink_to(home, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    monkeypatch.setenv("CSK_CONFIG", str(alias / "config.json"))
+    before = {p.name for p in home.iterdir()}
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    assert "shell_hook_files" not in json.loads(capsys.readouterr().out)[0]
+    assert {p.name for p in home.iterdir()} == before
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert "verified physical manager home" in capsys.readouterr().err
+    assert not (home / hook_trust.STATE_FILE).exists()
+
+    # The verified physical spelling admits the actual grant. Its alias cannot transfer it.
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    capsys.readouterr()
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "approved"
+    state = home / hook_trust.STATE_FILE
+    saved = state.read_bytes()
+    monkeypatch.setenv("CSK_CONFIG", str(alias / "config.json"))
+    assert cli.main(["status", "demo", "--check"]) == 2
+    assert "unsafe shell-hook approval directory" in capsys.readouterr().err
+    assert state.read_bytes() == saved
+
+
+# U11-p9: retargeting the alias during absence inspection must never manufacture an empty ledger.
+def test_status_home_alias_must_stay_bound(tmp_path, monkeypatch):
+    home, _ = machine(tmp_path, monkeypatch, {})
+    other = tmp_path / "another-home"
+    other.mkdir(mode=0o700)
+    (other / hook_trust.STATE_FILE).write_bytes(b"do not read")
+    alias = tmp_path / "machine-alias"
+    try:
+        alias.symlink_to(home, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    state = home / hook_trust.STATE_FILE
+    original = hook_trust._ledger_present_in_alias_target
+
+    def retarget_after_lookup(physical, target):
+        present = original(physical, target)
+        alias.unlink()
+        alias.symlink_to(other, target_is_directory=True)
+        return present
+
+    monkeypatch.setattr(hook_trust, "_ledger_present_in_alias_target", retarget_after_lookup)
+    with pytest.raises(ValueError, match="directory changed during status"):
+        hook_trust.status_records(alias)
+    assert not state.exists() and (other / hook_trust.STATE_FILE).read_bytes() == b"do not read"

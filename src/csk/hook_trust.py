@@ -57,6 +57,13 @@ def _linked(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
 
 
+def _linked_home_error(home: Path) -> ValueError:
+    return ValueError(
+        f"unsafe shell-hook approval directory: {home}. "
+        "Set CSK_CONFIG to the config path in the verified physical manager home."
+    )
+
+
 def _state_path(home: Path, project_env: Path | None = None) -> Path:
     if project_env is not None and home.resolve().is_relative_to(project_env.parent.parent):
         raise ValueError("shell-hook approvals must be stored outside the project")
@@ -64,7 +71,9 @@ def _state_path(home: Path, project_env: Path | None = None) -> Path:
         info = home.lstat()
     except FileNotFoundError:
         return home / STATE_FILE
-    if _linked(info) or not stat.S_ISDIR(info.st_mode):
+    if _linked(info):
+        raise _linked_home_error(home)
+    if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"unsafe shell-hook approval directory: {home}")
     if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
         raise ValueError(f"shell-hook approval directory permits untrusted mutation: {home}")
@@ -133,6 +142,61 @@ def _stored_root(root: Path) -> Path:
     except (FileNotFoundError, NotADirectoryError):
         return root
     return Path(canonical_project_identity(root))
+
+
+def _ledger_present_in_alias_target(physical: Path, target: os.stat_result) -> bool:
+    if os.name == "nt":
+        from .builds import cache_windows as native
+        from .sources import _selection_fs_windows as fs
+
+        try:
+            with native._open_manager_home(physical) as directory:
+                if not os.path.samestat(target, physical.lstat()):
+                    raise ValueError(f"shell-hook approval directory changed during status: {physical}")
+                try:
+                    child = fs.open_relative(
+                        directory.value, STATE_FILE, directory=None, nofollow=True,
+                        case_sensitive=fs.directory_case_sensitive(directory.value), allow_reparse=True,
+                    )
+                except FileNotFoundError:
+                    return False
+                fs.close_handle(child)
+                return True
+        except (native._MissingState, native._UntrustedState, native._CorruptState) as exc:
+            raise ValueError(f"cannot establish trusted shell-hook approval directory: {physical}") from exc
+    directory_fd = os.open(physical, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory_fd)
+        if not os.path.samestat(target, info) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError(f"unsafe shell-hook approval directory: {physical}")
+        try:
+            os.stat(STATE_FILE, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+    finally:
+        os.close(directory_fd)
+
+
+def status_records(home: Path) -> dict[str, Record]:
+    """A stable home alias may prove there is no ledger; it cannot supply a grant."""
+    try:
+        alias = home.lstat()
+    except FileNotFoundError:
+        return records(home)
+    if not _linked(alias):
+        return records(home)
+    try:
+        physical = home.resolve(strict=True)
+        target = physical.lstat()
+        present = _ledger_present_in_alias_target(physical, target)
+        if not os.path.samestat(alias, home.lstat()) or not os.path.samestat(target, home.stat()):
+            raise ValueError(f"shell-hook approval directory changed during status: {home}")
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot verify shell-hook approval directory: {home}") from exc
+    if present:
+        raise _linked_home_error(home)
+    return {}
 
 
 def records(home: Path) -> dict[str, Record]:
