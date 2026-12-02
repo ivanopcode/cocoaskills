@@ -254,3 +254,42 @@ def test_all_retains_success_for_a_later_invalid_git_ref(tmp_path, monkeypatch, 
     assert cli.main(["audit", *flags, "--json"]) == cli.EXIT_CONFIG
     direct = capsys.readouterr()
     assert direct.out == "" and "absent" in direct.err
+
+
+def test_hybrid_add_resolves_bare_relative_targets_in_calling_directory(tmp_path, monkeypatch):
+    # The add-time directory binds exact relative targets; aliases and globs retain their own scopes.
+    home = tmp_path / "home"
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "absent-system.json"))
+    project = tmp_path / "team/app"
+    project.mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    for target in ("team/app", "./team/app", "team\\app", "team/app/"):
+        assert cli.main(["hybrid", "add", "demo", "--tag", "v1", "--target", target]) == 0
+        decl, = hybrid.load_hybrid_decls(home)
+        assert decl.targets == (str(project.resolve()),)
+        with monkeypatch.context() as moved:
+            moved.chdir(other)
+            assert hybrid.applies_to_project(decl, aliases=(), project_path=project)
+            assert not hybrid.applies_to_project(decl, aliases=(), project_path=other)
+    assert cli.main(["hybrid", "add", "demo", "--tag", "v1", "--target", "app", "--target", "*/one"]) == 0
+    decl, = hybrid.load_hybrid_decls(home)
+    assert decl.targets == ("app", "*/one")
+    assert hybrid.applies_to_project(decl, aliases=("app",), project_path=other)
+    assert not hybrid.applies_to_project(decl, aliases=(), project_path=project)
+
+    manifest_path = hybrid.hybrid_manifest_path(home)
+    before = manifest_path.read_bytes()
+    resolve = Path.resolve
+
+    def denied(path, *args, **kwargs):
+        if path == Path("blocked/target"):
+            raise PermissionError("target path is inaccessible")
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as denied_target:
+        denied_target.setattr(Path, "resolve", denied)
+        assert cli.main(["hybrid", "add", "demo", "--tag", "v2", "--target", "blocked/target"]) == cli.EXIT_CONFIG
+    assert manifest_path.read_bytes() == before

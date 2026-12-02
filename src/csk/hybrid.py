@@ -88,6 +88,20 @@ def applies_to_project(hybrid_decl: HybridDecl, *, aliases: tuple[str, ...], pro
     return False
 
 
+def _normalize_target(target: str) -> str:
+    # Globs match the full project path; a single component can name a project alias.
+    if glob.has_magic(target):
+        return target
+    spelling = target.replace("\\", "/")
+    path = Path(spelling)
+    if "/" not in spelling and spelling not in {".", "..", "~"} and not path.is_absolute():
+        return target
+    try:
+        return str(path.expanduser().resolve())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HybridError(f"Cannot resolve hybrid target {terminal_text(target)!r}: {terminal_text(exc)}") from exc
+
+
 def add_hybrid_decl(
     csk_home: Path,
     *,
@@ -102,12 +116,7 @@ def add_hybrid_decl(
     skills = data.setdefault("skills", [])
     if not isinstance(skills, list):
         raise HybridError("Hybrid Skillfile field 'skills' must be a list")
-    normalized = [
-        str(Path(target).expanduser().resolve())
-        if not glob.has_magic(target) and (Path(target).expanduser().is_absolute() or target.startswith(("./", "../")))
-        else target
-        for target in targets
-    ]
+    normalized = [_normalize_target(target) for target in targets]
     entry: dict[str, Any] = {"name": name, ref_kind: ref, "targets": normalized}
     if git:
         entry["git"] = git
