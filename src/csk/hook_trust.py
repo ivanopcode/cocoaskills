@@ -6,6 +6,8 @@ import json
 import os
 import re
 import stat
+import sys
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -144,26 +146,43 @@ def _stored_root(root: Path) -> Path:
     return Path(canonical_project_identity(root))
 
 
-def _ledger_present_in_alias_target(physical: Path, target: os.stat_result) -> bool:
-    if os.name == "nt":
-        from .builds import cache_windows as native
-        from .sources import _selection_fs_windows as fs
+def _windows_alias_has_ledger(home: Path, physical: Path) -> bool:
+    from .builds import cache_windows as native
+    from .sources import _selection_fs_windows as fs
 
-        try:
-            with native._open_manager_home(physical) as directory:
-                if not os.path.samestat(target, physical.lstat()):
-                    raise ValueError(f"shell-hook approval directory changed during status: {physical}")
-                try:
-                    child = fs.open_relative(
-                        directory.value, STATE_FILE, directory=None, nofollow=True,
-                        case_sensitive=fs.directory_case_sensitive(directory.value), allow_reparse=True,
-                    )
-                except FileNotFoundError:
-                    return False
-                fs.close_handle(child)
-                return True
-        except (native._MissingState, native._UntrustedState, native._CorruptState) as exc:
-            raise ValueError(f"cannot establish trusted shell-hook approval directory: {physical}") from exc
+    # Compare native file IDs throughout: older Python releases expose a
+    # different Windows identity format in os.stat. Hold the original alias
+    # target while checking the protected physical directory and the final alias.
+    try:
+        with ExitStack() as stack:
+            selected = fs.open_path(os.fspath(home), directory=True, nofollow=False)
+            stack.callback(fs.close_handle, selected)
+            expected = fs.identity_from_handle(selected)
+            protected = stack.enter_context(native._open_manager_home(physical))
+            if fs.identity_from_handle(protected.value) != expected:
+                raise ValueError(f"shell-hook approval directory changed during status: {home}")
+            try:
+                child = fs.open_relative(
+                    protected.value, STATE_FILE, directory=None, nofollow=True,
+                    case_sensitive=fs.directory_case_sensitive(protected.value), allow_reparse=True,
+                )
+            except FileNotFoundError:
+                present = False
+            else:
+                stack.callback(fs.close_handle, child)
+                present = True
+            current = fs.open_path(os.fspath(home), directory=True, nofollow=False)
+            stack.callback(fs.close_handle, current)
+            if fs.identity_from_handle(current) != expected:
+                raise ValueError(f"shell-hook approval directory changed during status: {home}")
+            return present
+    except (native._MissingState, native._UntrustedState, native._CorruptState) as exc:
+        raise ValueError(f"cannot establish trusted shell-hook approval directory: {physical}") from exc
+
+
+def _ledger_present_in_alias_target(home: Path, physical: Path, target: os.stat_result) -> bool:
+    if sys.platform == "win32":
+        return _windows_alias_has_ledger(home, physical)
     directory_fd = os.open(physical, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(directory_fd)
@@ -189,7 +208,7 @@ def status_records(home: Path) -> dict[str, Record]:
     try:
         physical = home.resolve(strict=True)
         target = physical.lstat()
-        present = _ledger_present_in_alias_target(physical, target)
+        present = _ledger_present_in_alias_target(home, physical, target)
         if not os.path.samestat(alias, home.lstat()) or not os.path.samestat(target, home.stat()):
             raise ValueError(f"shell-hook approval directory changed during status: {home}")
     except (OSError, RuntimeError) as exc:

@@ -441,8 +441,8 @@ def test_status_home_alias_must_stay_bound(tmp_path, monkeypatch):
     state = home / hook_trust.STATE_FILE
     original = hook_trust._ledger_present_in_alias_target
 
-    def retarget_after_lookup(physical, target):
-        present = original(physical, target)
+    def retarget_after_lookup(home, physical, target):
+        present = original(home, physical, target)
         alias.unlink()
         alias.symlink_to(other, target_is_directory=True)
         return present
@@ -451,3 +451,66 @@ def test_status_home_alias_must_stay_bound(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="directory changed during status"):
         hook_trust.status_records(alias)
     assert not state.exists() and (other / hook_trust.STATE_FILE).read_bytes() == b"do not read"
+
+# U11-p10: a Windows absence observation belongs to the configured alias's pinned native object.
+@pytest.mark.parametrize(("protected_id", "final_id", "has_ledger"), [
+    (1, 1, False), (1, 1, True), (2, 1, False), (1, 2, False),
+])
+def test_windows_status_alias_binds_native_handles(tmp_path, monkeypatch, protected_id, final_id, has_ledger):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from csk.builds import cache_windows as native
+    from csk.sources import _selection_fs_windows as fs
+
+    alias, physical = tmp_path / "alias", tmp_path / "physical"
+    opened = []
+    live = set()
+    probes = []
+
+    def open_alias(path, *, directory, nofollow):
+        assert path == str(alias) and directory and not nofollow
+        handle = ("alias", len(opened))
+        opened.append(handle)
+        live.add(handle)
+        return handle
+
+    @contextmanager
+    def open_protected(path):
+        assert path == physical and opened[0] in live
+        handle = ("protected", 0)
+        live.add(handle)
+        try:
+            yield SimpleNamespace(value=handle)
+        finally:
+            live.remove(handle)
+
+    def identity(handle):
+        assert handle in live
+        if handle[0] == "protected":
+            return (7, protected_id)
+        return (7, 1 if handle[1] == 0 else final_id)
+
+    def open_child(parent, name, **kwargs):
+        assert parent == ("protected", 0) and parent in live and opened[0] in live
+        assert name == hook_trust.STATE_FILE and kwargs["nofollow"]
+        probes.append(name)
+        if not has_ledger:
+            raise FileNotFoundError(name)
+        live.add(("child", 0))
+        return ("child", 0)
+
+    monkeypatch.setattr(fs, "open_path", open_alias)
+    monkeypatch.setattr(fs, "close_handle", live.remove)
+    monkeypatch.setattr(fs, "identity_from_handle", identity)
+    monkeypatch.setattr(fs, "directory_case_sensitive", lambda handle: False)
+    monkeypatch.setattr(fs, "open_relative", open_child)
+    monkeypatch.setattr(native, "_open_manager_home", open_protected)
+    if protected_id != 1 or final_id != 1:
+        with pytest.raises(ValueError, match="directory changed during status"):
+            hook_trust._windows_alias_has_ledger(alias, physical)
+    else:
+        assert hook_trust._windows_alias_has_ledger(alias, physical) is has_ledger
+    assert probes == ([] if protected_id != 1 else [hook_trust.STATE_FILE])
+    assert len(opened) == (1 if protected_id != 1 else 2)
+    assert not live
