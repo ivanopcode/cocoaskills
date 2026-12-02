@@ -477,21 +477,32 @@ class TransactionEngine:
         lock.assert_held()
         with self._mutex, self._witness_scope(lock):
             failures: list[TransactionError] = []
-            pending_ids = self._journal_ids(failures=failures)
-            unknown_targets = bool(failures)
-            blocked_paths: list[tuple[str, ...]] = []
-            for transaction_id in pending_ids:
+            records: list[tuple[Journal, bool]] = []
+            for transaction_id in self._journal_ids(failures=failures):
                 try:
-                    journal, deleting = self._load_journal_record(transaction_id)
+                    records.append(self._load_journal_record(transaction_id))
                 except TransactionError as exc:
                     failures.append(exc)
-                    unknown_targets = True
-                    continue
-                if unknown_targets:
-                    failures.append(TransactionError(
-                        f"Retained journal {transaction_id}: an unreadable journal has unknown targets"
-                    ))
-                    continue
+            if failures:
+                # A malformed record may name any destination. Establish the
+                # full set of write claims before recovering even the first ID.
+                failures.extend(TransactionError(
+                    f"Retained journal {journal.transaction_id}: an unreadable journal has unknown targets"
+                ) for journal, _ in records)
+                self._raise_recovery_failures(failures)
+            blocked_paths: list[tuple[str, ...]] = []
+            for journal, deleting in records:
+                transaction_id = journal.transaction_id
+                if len(records) > 1:
+                    # A later record must still be the one that owned the paths
+                    # inventoried before an earlier journal was replayed.
+                    try:
+                        current, current_deleting = self._load_journal_record(transaction_id)
+                        if current != journal or current_deleting != deleting:
+                            raise TransactionCorruptionError(f"Journal changed during recovery: {transaction_id}")
+                    except TransactionError as exc:
+                        failures.append(exc)
+                        break
                 try:
                     if blocked_paths and any(
                         path[:len(blocked)] == blocked or blocked[:len(path)] == path
@@ -521,10 +532,14 @@ class TransactionEngine:
                     failure.__cause__ = exc
                     failures.append(failure)
                 blocked_paths.extend(self._recovery_target_paths(journal))
-            if len(failures) == 1:
-                raise failures[0]
-            if failures:
-                raise TransactionError("Unresolved recovery journals:\n" + "\n".join(map(str, failures)))
+            self._raise_recovery_failures(failures)
+
+    @staticmethod
+    def _raise_recovery_failures(failures: list[TransactionError]) -> None:
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise TransactionError("Unresolved recovery journals:\n" + "\n".join(map(str, failures)))
 
     @staticmethod
     def _recovery_target_paths(journal: Journal) -> Iterator[tuple[str, ...]]:

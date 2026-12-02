@@ -216,3 +216,56 @@ def test_blocked_journal_preserves_overlapping_publication(tmp_path, record):
             engine.recover(guard)
     assert outside.read_bytes() == b"external preimage"
     assert {path.name for path in engine.journal_root.iterdir()} == {"aaa.json", "bbb.json"}
+
+# U7-p20: an opaque journal prevents every other publication, regardless of name ordering or target overlap.
+@pytest.mark.parametrize(("broken_id", "healthy_id"), [("aaa", "zzz"), ("zzz", "aaa")])
+def test_foreign_opaque_journal_precedes_all_replay(tmp_path, broken_id, healthy_id):
+    home, desired, live = tmp_path / "manager", tmp_path / "desired", tmp_path / "live"
+    desired.write_bytes(b"new")
+    live.write_bytes(b"old")
+    engine = transactions.TransactionEngine(home)
+    journal = engine.journal_root / f"{healthy_id}.json"
+    corrupt = engine.journal_root / f"{broken_id}.json"
+    target = transactions.MutableTarget("file", "live", live, desired, transactions.digest_path(live))
+    with locking.ManagerHomeLock(home) as guard:
+        plan = engine.prepare(guard, transactions.TransactionPlan(healthy_id, "other-project", (target,)))
+        stage = Path(plan.targets[0].staged_path)
+        original = journal.read_bytes()
+        corrupt.write_bytes(b"{")
+        with pytest.raises(transactions.TransactionError, match="unknown targets"):
+            engine.recover(guard)
+        assert journal.read_bytes() == original and live.read_bytes() == b"old"
+        assert corrupt.read_bytes() == b"{" and stage.read_bytes() == b"new"
+        corrupt.unlink()
+        engine.recover(guard)
+        assert live.read_bytes() == b"new" and not list(engine.journal_root.iterdir())
+
+
+# A later record changed during replay is retained, including its staged bytes.
+def test_changed_inventory_record_is_not_replayed(tmp_path):
+    home, desired = tmp_path / "manager", tmp_path / "desired"
+    desired.write_bytes(b"new")
+    engine = transactions.TransactionEngine(home)
+    first, later = tmp_path / "first", tmp_path / "later"
+    with locking.ManagerHomeLock(home) as guard:
+        for name, live in (("aaa", first), ("zzz", later)):
+            plan = engine.prepare(guard, transactions.TransactionPlan(name, name, (
+                transactions.MutableTarget("file", name, live, desired, transactions.ABSENT_DIGEST),
+            )))
+        later_journal = engine.journal_root / "zzz.json"
+        later_bytes = later_journal.read_bytes()
+        stage = Path(plan.targets[0].staged_path)
+
+        def changed(point, target):
+            if point == "before_journal_unlink":
+                later_journal.write_bytes(b"{")
+
+        engine._fault_hook = changed
+        with pytest.raises(transactions.TransactionError, match="invalid journal zzz"):
+            engine.recover(guard)
+        assert first.read_bytes() == b"new" and not later.exists()
+        assert stage.read_bytes() == b"new" and later_journal.read_bytes() == b"{"
+        later_journal.write_bytes(later_bytes)
+        engine._fault_hook = None
+        engine.recover(guard)
+        assert later.read_bytes() == b"new" and not list(engine.journal_root.iterdir())
