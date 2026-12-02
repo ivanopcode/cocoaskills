@@ -317,3 +317,20 @@ def test_malformed_agent_config_counts_as_no_servers(tmp_path, skills_root, csk_
     _, result = _install(tmp_path, skills_root, csk_home, agents=["claude_code"])
     assert result.errors
     assert "not configured" in result.errors[0]
+
+
+# Only enabled Codex entries satisfy required MCP dependencies; refusal leaves the context absent.
+@pytest.mark.parametrize("enabled", [True, False])
+def test_codex_enabled_required_for_dependency(tmp_path, skills_root, csk_home, enabled):
+    root = tmp_path / "project"
+    config_path = root / ".codex/config.toml"
+    config_path.parent.mkdir(parents=True)
+    contents = f'[mcp_servers.sheets]\ncommand = "sheets-mcp"\nenabled = {str(enabled).lower()}\n'
+    config_path.write_text(contents)
+    _, result = _install(tmp_path, skills_root, csk_home, agents=["codex_cli"])
+    if enabled:
+        assert not result.errors
+    else:
+        assert any("not configured" in error for error in result.errors)
+        assert not list((root / ".agents/skills").glob("*/.csk-install.json"))
+    assert config_path.read_text() == contents
