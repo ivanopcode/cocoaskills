@@ -928,7 +928,7 @@ def test_boundary_project_resolve_refuses(
 
 @pytest.mark.parametrize("err", ERRNO_CASES)
 def test_boundary_project_add_refuses(monkeypatch, tmp_path, csk_home, skills_root, capsys, err):
-    # The new Skillfile preflight refuses I/O failures before config or project writes; the sweep below supplies unfaulted controls.
+    # Registration refuses at the first observable path check, before changing the config or project.
     project = make_project(tmp_path)
     cfg = make_config(csk_home, skills_root, project)
     csk_config.save_config(cfg)
@@ -941,7 +941,9 @@ def test_boundary_project_add_refuses(monkeypatch, tmp_path, csk_home, skills_ro
             code = cli.main(["project", "add", "fresh", str(fresh)])
     assert firings, "broad fault never fired; test is vacuous"
     assert code == cli.EXIT_CONFIG
-    assert "Cannot read Skillfile at" in capsys.readouterr().err
+    # Windows resolves paths through a native operation outside the syscall injector.
+    diagnostic = "Cannot read Skillfile at" if os.name == "nt" else "Cannot access project path"
+    assert diagnostic in capsys.readouterr().err
     assert cfg.path.read_bytes() == before
     assert list(fresh.iterdir()) == []
 
@@ -1915,6 +1917,7 @@ def test_sweep_project_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         label="project add",
         setup=setup,
         sites=[
+            ("os.lstat", "csk.cli", "_cmd_project_add"),
             ("os.stat", "csk.dispatch", "manager_home_inside_root"),
             ("os.lstat", "csk.dispatch", "manager_home_inside_root"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
@@ -1937,22 +1940,23 @@ def test_sweep_project_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
             ("os.stat", "csk._dispatch_runtime", "classify_record"),
         ],
         expect={
-            1: ("ok", "Added project"),
+            1: ("refuse", "Cannot access project path"),
             2: ("ok", "Added project"),
-            3: ("refuse", "Cannot read Skillfile at"),
-            4: ("refuse", "Cannot access project path"),
-            5: ("refuse", "Cannot read Skillfile at"),
+            3: ("ok", "Added project"),
+            4: ("refuse", "Cannot read Skillfile at"),
+            5: ("refuse", "Cannot access project path"),
             6: ("refuse", "Cannot read Skillfile at"),
-            7: ("refuse", "Cannot write Skillfile at"),
+            7: ("refuse", "Cannot read Skillfile at"),
             8: ("refuse", "Cannot write Skillfile at"),
-            9: ("refuse", "Cannot clean temporary Skillfile"),
-            10: ("ok", "Added project"),
-            11: ("refuse", "dispatch scope failed"),
+            9: ("refuse", "Cannot write Skillfile at"),
+            10: ("refuse", "Cannot clean temporary Skillfile"),
+            11: ("ok", "Added project"),
             12: ("refuse", "dispatch scope failed"),
-            13: ("ok", "Added project"),
+            13: ("refuse", "dispatch scope failed"),
             14: ("ok", "Added project"),
             15: ("ok", "Added project"),
             16: ("ok", "Added project"),
+            17: ("ok", "Added project"),
         },
         dry=(cli.EXIT_OK, "Added project", ""),
         kp1=(cli.EXIT_OK, "Added project", ""),

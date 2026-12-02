@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ("fs_seam_support",)
+
 from csk import deprecation, git_trust, locking
 from csk.config import GlobalConfig, ProjectConfig
 

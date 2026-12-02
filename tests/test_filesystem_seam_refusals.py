@@ -13,9 +13,9 @@ Completeness is derived, not hand-listed:
   guarded and multiplicity-singleton per (module, function, op);
 * each driver fault-injects its seam through the fault helper, which
   records every firing;
-* the linkage test at the end of this module (it must stay last: the
-  suite runs single-process in file order) requires every enumerated
-  (module, function, op) to have been faulted with all four errnos.
+* the linkage test requests a session-wide comparison of the actual
+  firings from all workers against every enumerated (module, function, op)
+  and all four errnos.
 
 A seam added later fails either the guard test, the multiplicity test,
 or the linkage test instead of going unguarded.
@@ -36,6 +36,8 @@ from conftest import make_config, make_project, make_skill_repo, write_skillfile
 from fs_seam_support import (
     FAULT_ERRNOS,
     FIRED,
+    LINKAGE_REQUESTED,
+    record_worker_firings,
     IN_SCOPE_MODULES,
     enumerate_all_seams,
     enumerate_source_snippet,
@@ -993,32 +995,30 @@ def test_gate_plans_trust_refusal_blocks_without_warning(
 # ---------------------------------------------------------------------------
 
 
-def test_linkage_every_enumerated_seam_faulted():
-    """The derived enumeration and the fired faults cover each other.
+@pytest.fixture(autouse=True, scope="module")
+def _collect_this_run_firings(pytestconfig):
+    FIRED.clear()
+    try:
+        yield
+    finally:
+        record_worker_firings(pytestconfig, FIRED)
+        FIRED.clear()
 
-    Every (module, function, op) found by inspection must have been
-    fault-injected with all four errnos by its driver, and every firing
-    must name a real enumerated seam, so neither a new seam nor a stale
-    driver passes silently.
-    """
 
+def test_worker_revisiting_seam_module_retains_earlier_observations():
+    # Revisiting this module on one worker retains observations and its earlier linkage request.
+    from types import SimpleNamespace
+    config = SimpleNamespace(workeroutput={}, stash=pytest.Stash())
+    config.stash[LINKAGE_REQUESTED] = True
+    first = ("csk.manifest", "_require_project_dir", "stat", errno.EACCES)
+    second = ("csk.manifest", "_require_project_dir", "stat", errno.EIO)
+    record_worker_firings(config, [first])
+    config.stash[LINKAGE_REQUESTED] = False
+    record_worker_firings(config, [second])
+    assert tuple(config.workeroutput.values()) == ((True, sorted([first, second])),)
+
+
+def test_linkage_every_enumerated_seam_faulted(pytestconfig):
+    """Require this pytest session's complete dynamic seam and errno coverage."""
     assert set(IN_SCOPE_MODULES) == {"csk.audit.trust", "csk.manifest", "csk.cli"}
-    enumerated = {(seam.module, seam.func, seam.op) for seam in enumerate_all_seams()}
-    assert enumerated, "empty enumeration proves nothing"
-    fired = {(module, func, op, err) for module, func, op, err in FIRED}
-    assert fired, "no fault fired; drivers did not run before the linkage test"
-
-    missing = [
-        (module, func, op, name)
-        for module, func, op in sorted(enumerated)
-        for err, name in FAULT_ERRNOS
-        if (module, func, op, err) not in fired
-    ]
-    assert not missing, missing
-
-    stale = [
-        (module, func, op)
-        for module, func, op, _ in sorted(fired)
-        if (module, func, op) not in enumerated
-    ]
-    assert not stale, stale
+    pytestconfig.stash[LINKAGE_REQUESTED] = True

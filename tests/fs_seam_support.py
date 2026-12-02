@@ -235,6 +235,60 @@ def enumerate_source_snippet(source: str) -> list[Seam]:
 FIRED: list[tuple[str, str, str, int]] = []
 
 
+# Workers send their own observations once, after their share of this module.
+# The controller checks only this invocation's evidence after every worker exits.
+Firing = tuple[str, str, str, int]
+LINKAGE_REQUESTED = pytest.StashKey[bool]()
+_SESSION_FIRINGS = pytest.StashKey[set[Firing]]()
+_WORKER_DATA = "csk_filesystem_seam_firings"
+
+
+def record_worker_firings(config: pytest.Config, firings: list[Firing]) -> None:
+    output = getattr(config, "workeroutput", None)
+    if output is None:
+        config.stash.setdefault(_SESSION_FIRINGS, set()).update(firings)
+    else:
+        requested, previous = output.get(_WORKER_DATA, (False, []))
+        observed = {tuple(item) for item in previous}
+        observed.update(firings)
+        output[_WORKER_DATA] = (requested or config.stash.get(LINKAGE_REQUESTED, False),
+                                sorted(observed))
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any, error: object) -> None:
+    report = getattr(node, "workeroutput", {}).get(_WORKER_DATA)
+    if report is None:
+        return
+    requested, firings = report
+    config = node.config
+    if requested:
+        config.stash[LINKAGE_REQUESTED] = True
+    config.stash.setdefault(_SESSION_FIRINGS, set()).update(tuple(item) for item in firings)
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    config = session.config
+    if hasattr(config, "workerinput") or not config.stash.get(LINKAGE_REQUESTED, False):
+        return
+    enumerated = {(seam.module, seam.func, seam.op) for seam in enumerate_all_seams()}
+    expected = {(module, func, op, err) for module, func, op in enumerated for err, _ in FAULT_ERRNOS}
+    fired = config.stash.get(_SESSION_FIRINGS, set())
+    if expected and expected == fired:
+        return
+    filename = "tests/test_filesystem_seam_refusals.py"
+    test = "test_linkage_every_enumerated_seam_faulted"
+    report = pytest.TestReport(
+        nodeid=f"{filename}::{test}", location=(filename, 0, test), keywords={},
+        outcome="failed", when="teardown",
+        longrepr=(f"Missing firings: {sorted(expected - fired)}\n"
+                  f"Unrecognized firings: {sorted(fired - expected)}"),
+    )
+    config.hook.pytest_runtest_logreport(report=report)
+    if not exitstatus:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
 def _matches(candidate: object, target: str) -> bool:
     """Lexical path equality with no I/O (safe inside patched wrappers)."""
 
