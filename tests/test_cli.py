@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import io
 import json
 import os
@@ -812,11 +813,19 @@ def test_cli_list_paths_marks_missing_project_paths(monkeypatch, tmp_path, csk_h
     assert f"path={missing} (missing)" in out
 
 
-@pytest.mark.parametrize("argv", [["list"], ["config", "show"], ["hybrid", "list"], ["--help"]])
+@pytest.mark.parametrize("argv", [
+    ["status"], ["status", "--json"], ["status", "--check"], ["list"], ["config", "show"],
+    ["config", "build-ssh", "list"], ["config", "build-ssh", "doctor"],
+    ["config", "build-https", "list"], ["hybrid", "list"], ["--help"],
+])
 def test_read_only_first_run_leaves_machine_config_absent(monkeypatch, tmp_path, argv):
     # Each read resolves defaults without creating the machine configuration.
     path = tmp_path / "manager" / "config.json"
     monkeypatch.setenv("CSK_CONFIG", str(path))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "absent-system.json"))
+    project = make_project(tmp_path)
+    write_skillfile(project, {"schema_version": 1, "skills": []})
+    monkeypatch.chdir(project)
     assert cli.main(argv) == cli.EXIT_OK
     assert not path.exists()
 
@@ -1658,36 +1667,23 @@ def test_cli_commands_parse_before_reporting_unloadable_config(
     monkeypatch.delenv("CSK_SYSTEM_CONFIG", raising=False)
     _break_registered_config(monkeypatch, tmp_path, project, kind, cfg_path)
 
-    trunk_lane = {
-        "is-directory": IsADirectoryError,
-        "unreadable": PermissionError,
-        "enotdir-parent": NotADirectoryError,
-    }
-    # Windows lane (named platform bound): CPython's _wopen reports a
-    # directory as EACCES (PermissionError, not IsADirectoryError) and a
-    # file-as-parent as ENOENT (FileNotFoundError, which load_config
-    # turns into ConfigError and exit 2, not NotADirectoryError).
-    if os.name == "nt" and kind == "is-directory":
-        assert cli.main(["status", "app"]) == 1
-        err = capsys.readouterr().err
-        assert "PermissionError" in err and "config.json" in err, kind
-    elif os.name == "nt" and kind == "enotdir-parent":
-        assert cli.main(["status", "app"]) == 2, kind
-        err = capsys.readouterr().err
-        assert "config" in err.lower(), (kind, err)
-        assert "invalid choice" not in err, (kind, err)
-    elif kind in trunk_lane:
-        # Unexpected I/O failures are reported inside the guard, with the same
-        # process failure status and useful traceback, rather than escaping main.
-        assert cli.main(["status", "app"]) == 1
-        err = capsys.readouterr().err
-        assert "Traceback (most recent call last):" in err
-        assert trunk_lane[kind].__name__ in err and "config.json" in err, kind
-    else:
-        assert cli.main(["status", "app"]) == 2, kind
-        err = capsys.readouterr().err
-        assert "config" in err.lower(), (kind, err)
-        assert "invalid choice" not in err, (kind, err)
+    # Even native permission and component errors use the configuration exit and retain their cause.
+    assert cli.main(["status", "app"]) == cli.EXIT_CONFIG, kind
+    err = capsys.readouterr().err
+    assert "config" in err.lower() and "invalid choice" not in err, (kind, err)
+    assert "Traceback" not in err, (kind, err)
+    if kind in {"unreadable", "is-directory", "enotdir-parent"}:
+        if os.name == "nt" and kind == "enotdir-parent":
+            # Windows reports ENOENT when a non-directory blocks an ancestor.
+            assert "Config parent must be a directory" in err or "Cannot read global config" in err
+        else:
+            assert "Cannot read global config" in err and "config.json" in err
+            native_errno = {
+                "unreadable": errno.EACCES,
+                "is-directory": errno.EACCES if os.name == "nt" else errno.EISDIR,
+                "enotdir-parent": errno.ENOTDIR,
+            }
+            assert f"[Errno {native_errno[kind]}]" in err
 
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "missing-check-config.json"))
     assert cli.main(["check", "app"]) == 2, kind
@@ -3720,8 +3716,8 @@ def test_cli_launch_installed_state_needs_no_live_inputs(
 
 
 @pytest.mark.parametrize("flags, code", [([], cli.EXIT_CONFIG), (["--if-missing"], cli.EXIT_OK)])
-def test_bootstrap_racing_a_first_writer_preserves_its_bytes(tmp_path, monkeypatch, flags, code):
-    # A concurrent publication is opaque to --if-missing and requires --force to replace otherwise.
+def test_bootstrap_racing_a_first_writer_preserves_its_bytes(tmp_path, monkeypatch, capsys, flags, code):
+    # A competing writer is kept intact; the race diagnostic recommends inspecting the winner.
     path = tmp_path / "config.json"
     monkeypatch.setenv("CSK_CONFIG", str(path))
     original = config.default_config
@@ -3734,6 +3730,11 @@ def test_bootstrap_racing_a_first_writer_preserves_its_bytes(tmp_path, monkeypat
     with monkeypatch.context() as racing:
         racing.setattr(config, "default_config", winner_before_publish)
         assert cli.main(["bootstrap", *flags]) == code
+        err = capsys.readouterr().err
+        if flags:
+            assert err == ""
+        else:
+            assert "inspect it with csk config show" in err and "--force" not in err
     assert path.read_bytes() == b"concurrent writer" and list(tmp_path.iterdir()) == [path]
     assert cli.main(["bootstrap", "--force"]) == cli.EXIT_OK
     assert config.load_config(path).skills_root == tmp_path / "skills"

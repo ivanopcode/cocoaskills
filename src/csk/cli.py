@@ -1427,7 +1427,7 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
             if args.if_missing:
                 print(f"Kept existing config: {terminal_text(path)}")
                 return EXIT_OK
-            raise config.ConfigError(f"Config exists at {path}; pass --force to overwrite") from None
+            raise config.ConfigError(f"Another command created {path}; inspect it with csk config show") from None
     print(f"Wrote {terminal_text(path)}")
     print("Shell profile changes are not required: agent skills resolve project and global command shims directly.")
     print("Optional bare project commands for humans: csk shell-init --install")

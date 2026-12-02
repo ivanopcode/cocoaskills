@@ -182,8 +182,7 @@ class GlobalConfig:
     git: GitConfig = field(default_factory=GitConfig)
     # Legacy feature switches. They are parsed for configuration compatibility.
     experimental: ExperimentalConfig = field(default_factory=ExperimentalConfig)
-    # First-run reads remember which optional values belong to the system file.
-    # A later lazy write must not promote them into permanent user overrides.
+    # Optional values supplied only by the system file stay there on later writes.
     user_file_was_missing: bool = field(default=False, compare=False, repr=False)
     _inherited_values: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
@@ -253,6 +252,13 @@ def system_config_path() -> Path:
 def config_file_missing(path: Path) -> bool:
     """Distinguish an absent file from a broken link, wrong type or I/O failure."""
     try:
+        return _config_file_missing(path)
+    except OSError as exc:
+        raise ConfigError(f"Cannot inspect config path {path}: {exc}") from exc
+
+
+def _config_file_missing(path: Path) -> bool:
+    try:
         info = path.lstat()
     except FileNotFoundError:
         # ENOENT can also be a dangling link in an ancestor. Inspect the
@@ -279,19 +285,40 @@ def config_file_missing(path: Path) -> bool:
     return False
 
 
-def _with_system_config(user_data: dict[str, Any], *, quiet: bool) -> dict[str, Any]:
-    path = system_config_path()
+def _read_config_object(path: Path, label: str) -> dict[str, Any] | None:
     try:
         data = protocol_json.loads(protocol_json.read_bytes(path))
     except FileNotFoundError:
         if config_file_missing(path):
-            return user_data
-        raise ConfigError(f"System config changed during read: {path}")
+            return None
+        raise ConfigError(f"{label.capitalize()} config changed during read: {path}")
     except protocol_json.ProtocolJSONError as exc:
-        raise ConfigError(f"Malformed JSON in system config {path}: {exc}") from exc
+        raise ConfigError(f"Malformed JSON in {label} config {path}: {exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"Cannot read {label} config {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ConfigError(f"System config {path} must be a JSON object")
+        raise ConfigError(f"{label.capitalize()} config must be a JSON object: {path}")
+    return data
+
+
+def _with_system_config(user_data: dict[str, Any], *, quiet: bool) -> dict[str, Any]:
+    path = system_config_path()
+    data = _read_config_object(path, "system")
+    if data is None:
+        return user_data
     return _apply_system_config(data, user_data, path, quiet=quiet)
+
+
+def _remember_system_defaults(
+    config: GlobalConfig, system_only: set[str],
+) -> GlobalConfig:
+    # The frozen file format requires all three of these keys on disk.
+    optional = system_only - {"schema_version", "skills_root", "projects"}
+    if not optional:
+        return config
+    serialized = _serialize_config(config)
+    inherited = {key: serialized[key] for key in optional if key in serialized}
+    return dataclasses.replace(config, _inherited_values=inherited)
 
 
 def default_config(
@@ -299,34 +326,22 @@ def default_config(
 ) -> GlobalConfig:
     """Effective first-run configuration, without creating any machine state."""
     data = _with_system_config({"schema_version": SCHEMA_VERSION}, quiet=quiet)
-    optional = data.keys() - {"schema_version", "skills_root", "projects"} - explicit_fields
+    system_only = data.keys() - explicit_fields
     data.setdefault("skills_root", str(path.absolute().parent / "skills"))
     data.setdefault("projects", {})
-    config = parse_config(data, path)
-    if optional:
-        serialized = _serialize_config(config)
-        inherited = {key: serialized[key] for key in optional if key in serialized}
-        config = dataclasses.replace(config, _inherited_values=inherited)
-    return config
+    return _remember_system_defaults(parse_config(data, path), system_only)
 
 
 def load_config(path: Path | None = None, *, quiet: bool = False) -> GlobalConfig:
     resolved = path or config_path()
-    try:
-        user_data = protocol_json.loads(protocol_json.read_bytes(resolved))
-    except FileNotFoundError:
-        if config_file_missing(resolved):
-            return dataclasses.replace(default_config(resolved, quiet=quiet), user_file_was_missing=True)
-        raise ConfigError(f"Global config changed during read: {resolved}")
-    except protocol_json.ProtocolJSONError as exc:
-        raise ConfigError(f"Malformed JSON in global config {resolved}: {exc}") from exc
-    if not isinstance(user_data, dict):
-        raise ConfigError("Global config must be a JSON object")
+    user_data = _read_config_object(resolved, "global")
+    if user_data is None:
+        return dataclasses.replace(default_config(resolved, quiet=quiet), user_file_was_missing=True)
     merged = _with_system_config(user_data, quiet=quiet)
     if "skills_root" not in user_data:
         # The on-disk schema still requires this field in the user file.
         merged.pop("skills_root", None)
-    return parse_config(merged, resolved)
+    return _remember_system_defaults(parse_config(merged, resolved), merged.keys() - user_data.keys())
 
 
 def _apply_system_config(
@@ -637,14 +652,9 @@ def repair_remove_build_scope(
     config has an invalid field outside ``section``.
     """
     resolved = path or config_path()
-    try:
-        user_data = protocol_json.loads(protocol_json.read_bytes(resolved))
-    except FileNotFoundError as exc:
-        raise ConfigError(f"Global config not found: {resolved}") from exc
-    except protocol_json.ProtocolJSONError as exc:
-        raise ConfigError(f"Malformed JSON in global config {resolved}: {exc}") from exc
-    if not isinstance(user_data, dict):
-        raise ConfigError("Global config must be a JSON object")
+    user_data = _read_config_object(resolved, "global")
+    if user_data is None:
+        raise ConfigError(f"Global config not found: {resolved}")
 
     raw_section = user_data.get(section)
     if not isinstance(raw_section, dict) or scope not in raw_section:
@@ -756,6 +766,14 @@ def _write_json_atomic(
         if descriptor >= 0:
             os.close(descriptor)
         temporary.unlink(missing_ok=True)
+
+    # Commit the published name and removal of its temporary name together.
+    from .transactions import _sync_directory
+
+    try:
+        _sync_directory(path.parent)
+    except OSError as exc:
+        raise ConfigError(f"Config published at {path}, but directory sync failed: {exc}") from exc
 
 
 def add_project(

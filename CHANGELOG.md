@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report configuration read errors consistently and preserve inherited settings across writes.
+
 - The read-only build SSH doctor identifies effective defaults when the optional
   machine file is absent and reports configuration read failures separately.
 

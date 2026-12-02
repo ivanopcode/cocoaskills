@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 
@@ -214,8 +215,9 @@ def test_unreadable_user_file_never_enters_first_run(tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(csk_config.protocol_json, "read_bytes", deny_user)
-        with pytest.raises(PermissionError, match="injected read denial"):
+        with pytest.raises(csk_config.ConfigError, match="Cannot read global config.*injected read denial") as caught:
             csk_config.load_config(user)
+        assert isinstance(caught.value.__cause__, PermissionError)
     assert csk_config.load_config(user).skills_root == tmp_path / "skills"
     assert user.read_bytes() == original
 
@@ -364,3 +366,116 @@ def test_competing_first_mutations_preserve_the_winning_registration(tmp_path, m
     assert path.read_bytes() == winner and list(path.parent.iterdir()) == [path]
     csk_config.save_config(csk_config.add_project(csk_config.load_config(path), "second", second))
     assert set(csk_config.load_config(path).projects) == {"first", "second"}
+
+
+@pytest.mark.parametrize("side", ["global", "system"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOTDIR, errno.EISDIR, errno.ELOOP, errno.EIO])
+def test_config_read_errors_are_typed_and_leave_both_files_intact(tmp_path, monkeypatch, capsys, side, error):
+    # Each fault is an exit-2 config refusal; the same valid files load once the fault clears.
+    from csk import cli
+
+    user = _user_config(tmp_path, {})
+    system = tmp_path / "managed.json"
+    _write(system, {"schema_version": 1, "preferred_locale": "ru"})
+    monkeypatch.setenv("CSK_CONFIG", str(user))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(system))
+    fault_path = user if side == "global" else system
+    before = (user.read_bytes(), system.read_bytes())
+    read = csk_config.protocol_json.read_bytes
+
+    def fail(path):
+        if path == fault_path:
+            raise OSError(error, "injected read failure", str(path))
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(csk_config.protocol_json, "read_bytes", fail)
+        assert cli.main(["list"]) == cli.EXIT_CONFIG
+        err = capsys.readouterr().err
+        assert f"Cannot read {side} config {fault_path}" in err and "injected read failure" in err
+        assert "Traceback" not in err
+    assert cli.main(["list"]) == cli.EXIT_OK and csk_config.load_config().preferred_locale == "ru"
+    assert (user.read_bytes(), system.read_bytes()) == before
+
+
+def test_default_probe_refuses_unknown_ancestor_after_enoent(tmp_path, monkeypatch):
+    # ENOENT followed by an uninspectable ancestor is not proof of a missing optional file.
+    user = tmp_path / "unreadable" / "config.json"
+    system = tmp_path / "system.json"
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(system))
+    lstat = Path.lstat
+
+    def deny_parent(path):
+        if path == user.parent:
+            raise PermissionError("cannot examine parent")
+        return lstat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", deny_parent)
+        with pytest.raises(csk_config.ConfigError, match="Cannot inspect config path.*cannot examine parent"):
+            csk_config.load_config(user)
+    assert csk_config.load_config(user).skills_root == user.parent / "skills"
+    assert not user.parent.exists()
+
+
+@pytest.mark.parametrize("first_write", ["bootstrap", "registration"])
+def test_required_root_and_optional_system_defaults_after_multiple_writes(tmp_path, monkeypatch, first_write):
+    # Required root is materialized once; optional system defaults still follow policy after a second write.
+    from csk import cli
+
+    user = tmp_path / "new" / "config.json"
+    system = tmp_path / "managed.json"
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CSK_CONFIG", str(user))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(system))
+
+    def system_config(version):
+        return {
+            "schema_version": 1,
+            "skills_root": str(tmp_path / f"skills-{version}"),
+            "preferred_locale": version,
+            "allowed_sources": [f"{version}.example.test"],
+        }
+
+    _write(system, system_config("en"))
+    if first_write == "bootstrap":
+        assert cli.main(["bootstrap"]) == cli.EXIT_OK
+    else:
+        assert cli.main(["project", "add", "app", str(project)]) == cli.EXIT_OK
+    raw = json.loads(user.read_bytes())
+    assert csk_config.parse_config(raw, user).skills_root == tmp_path / "skills-en"
+    assert "preferred_locale" not in raw and "allowed_sources" not in raw
+
+    _write(system, system_config("ru"))
+    assert cli.main(["config", "build-ssh", "add", "example.test/team", "--agent", "auto"]) == cli.EXIT_OK
+    raw = json.loads(user.read_bytes())
+    assert "build_ssh" in raw and "preferred_locale" not in raw and "allowed_sources" not in raw
+    _write(system, system_config("pl"))
+    reloaded = csk_config.load_config(user)
+    assert reloaded.skills_root == tmp_path / "skills-en"
+    assert reloaded.preferred_locale == "pl" and reloaded.allowed_sources == ("pl.example.test",)
+
+
+def test_published_config_flushes_parent_after_removing_staging_name(tmp_path, monkeypatch):
+    # Both exclusive create and replace expose only a complete file before syncing its parent.
+    from dataclasses import replace
+    from csk import transactions
+
+    user = tmp_path / "new" / "config.json"
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "system.json"))
+    seen = []
+
+    def flush(directory):
+        assert directory == user.parent and list(directory.iterdir()) == [user]
+        seen.append(csk_config.load_config(user).preferred_locale)
+        if seen[-1] == "ru":
+            raise OSError("injected sync failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transactions, "_sync_directory", flush)
+        csk_config.save_config(csk_config.load_config(user))
+        with pytest.raises(csk_config.ConfigError, match="Config published.*directory sync failed"):
+            csk_config.save_config(replace(csk_config.load_config(user), preferred_locale="ru"))
+    assert seen == [None, "ru"] and csk_config.load_config(user).preferred_locale == "ru"
+    assert list(user.parent.iterdir()) == [user]
