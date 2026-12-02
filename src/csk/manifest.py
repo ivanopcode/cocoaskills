@@ -123,6 +123,7 @@ def _write_skillfile_text(path: Path, text: str, *, expected: bytes | None) -> N
                 info = path.stat(follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                     raise ManifestError(f"Cannot write Skillfile at {path}: linked or non-regular file")
+                revision = transactions.FileRevision.from_stat(info)
                 transactions.preserve_replacement_owner(stream.fileno(), info.st_uid, info.st_gid)
                 temporary.chmod(stat.S_IMODE(info.st_mode))
             os.fsync(stream.fileno())
@@ -131,7 +132,7 @@ def _write_skillfile_text(path: Path, text: str, *, expected: bytes | None) -> N
             os.link(temporary, path)
         else:
             current = protocol_json.read_bytes(path, follow_symlinks=False)
-            if current != expected:
+            if current != expected or not revision.still_at(path):
                 raise ManifestError(f"Cannot write Skillfile at {path}: file changed during editing")
             os.replace(temporary, path)
             temporary = None

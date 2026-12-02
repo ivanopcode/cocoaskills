@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, NamedTuple, Protocol, cast
 
 from csk.locking import canonical_manager_home_identity, canonical_project_identity
 
@@ -1031,9 +1031,11 @@ class TransactionEngine:
                     block = staged.read_bytes()
                 self._assert_mutation_witness()
                 self._run_pre_write_hook(target)
-                gitignore_gate.write_exclude(live, gitignore_gate.replace_project_block(
-                    gitignore_gate._exclude_bytes(live), key, block,
-                ))
+                current_bytes = gitignore_gate._exclude_bytes(live)
+                gitignore_gate.write_exclude(
+                    live, gitignore_gate.replace_project_block(current_bytes, key, block),
+                    expected=current_bytes,
+                )
                 _sync_tree(live)
                 self._assert_mutation_witness()
             # A crash after replacement may leave staging; replay consumes it.
@@ -1067,7 +1069,8 @@ class TransactionEngine:
         if current not in {target.expected_preimage_digest, target.desired_digest}:
             raise TransactionCorruptionError("Shared project block changed before rollback")
         if current != target.expected_preimage_digest:
-            data = gitignore_gate.replace_project_block(gitignore_gate._exclude_bytes(live), key, old)
+            current_bytes = gitignore_gate._exclude_bytes(live)
+            data = gitignore_gate.replace_project_block(current_bytes, key, old)
             # Undo our joining newline only if the entire original file remains;
             # a subsequent writer's separator is never removed.
             if data.endswith(b"\n") and hashlib.sha256(data[:-1]).hexdigest() == payload["original_sha256"]:
@@ -1075,10 +1078,12 @@ class TransactionEngine:
             self._assert_mutation_witness()
             self._run_pre_write_hook(target)
             if not data and not payload["file_existed"]:
+                if gitignore_gate._exclude_bytes(live) != current_bytes:
+                    raise TransactionCorruptionError("Git info/exclude changed before rollback")
                 live.unlink(missing_ok=True)
                 _sync_directory(live.parent)
             else:
-                gitignore_gate.write_exclude(live, data)
+                gitignore_gate.write_exclude(live, data, expected=current_bytes)
                 _sync_tree(live)
             self._assert_mutation_witness()
         self._emit("after_restore", target)
@@ -2859,9 +2864,31 @@ def _sync_regular(path: Path) -> None:
         os.fsync(handle.fileno())
 
 
+class FileRevision(NamedTuple):
+    device: int
+    inode: int
+    mode: int
+    uid: int
+    gid: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result) -> FileRevision:
+        return cls(info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                   info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def still_at(self, path: Path) -> bool:
+        try:
+            return self == self.from_stat(path.lstat())
+        except FileNotFoundError:
+            return False
+
+
 def preserve_replacement_owner(fd: int, uid: int, gid: int) -> None:
     """Keep POSIX ownership on a private stage, or refuse before publication."""
-    if os.name == "posix":
+    if sys.platform != "win32" and os.name == "posix":
         staged = os.fstat(fd)
         if (staged.st_uid, staged.st_gid) != (uid, gid):
             os.fchown(fd, uid if staged.st_uid != uid else -1, gid if staged.st_gid != gid else -1)

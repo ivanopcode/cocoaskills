@@ -74,14 +74,14 @@ def observed_lock(path):
     with (nullcontext() if disabled else original_lock(path)):
         yield
 gate.exclude_file_lock = observed_lock
-def paused_write(path, data):
+def paused_write(path, data, **kwargs):
     (barrier / ('write-' + label)).touch()
     if label == '0':
         deadline = time.monotonic() + 30
         while not (barrier / 'release').exists():
             if time.monotonic() > deadline: raise RuntimeError('publication barrier timed out')
             time.sleep(0.01)
-    return original_write(path, data)
+    return original_write(path, data, **kwargs)
 gate.write_exclude = paused_write
 args = (['init', '.', '--no-interactive'] if operation == 'init' else
         ['ignore-mode', 'set', 'exclude'] if operation == 'ignore-mode' else ['install', 'app'])
@@ -179,10 +179,10 @@ def pause():
             raise RuntimeError('rollback barrier timed out')
         time.sleep(.01)
 original_write = gitignore_gate.write_exclude
-def write(path, data):
+def write(path, data, **kwargs):
     if point == 'write':
         pause()
-    return original_write(path, data)
+    return original_write(path, data, **kwargs)
 gitignore_gate.write_exclude = write
 original_engine = transactions.TransactionEngine
 def engine(home, **kwargs):

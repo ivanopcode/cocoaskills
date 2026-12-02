@@ -135,9 +135,11 @@ def replace_project_block(data: bytes, key: str, block: bytes | None) -> bytes:
     return data + block
 
 
-def write_exclude(path: Path, data: bytes) -> None:
+def write_exclude(path: Path, data: bytes, *, expected: bytes | None = None) -> None:
     """Atomically publish under the common lock, preserving target mode."""
-    _exclude_bytes(path)
+    original = _exclude_bytes(path)
+    if expected is not None and original != expected:
+        raise ExcludeError("Git info/exclude changed during planning")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         previous = path.lstat()
@@ -150,6 +152,9 @@ def write_exclude(path: Path, data: bytes) -> None:
         or getattr(previous, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     ):
         raise ExcludeError("Git info/exclude must be a regular file without links")
+    revision = transactions.FileRevision.from_stat(previous) if previous is not None else None
+    if revision is None and original:
+        raise ExcludeError("Git info/exclude changed during planning")
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".csk-exclude-", delete=False) as stream:
@@ -160,7 +165,12 @@ def write_exclude(path: Path, data: bytes) -> None:
                 transactions.preserve_replacement_owner(stream.fileno(), previous.st_uid, previous.st_gid)
             temporary_path.chmod(stat.S_IMODE(previous.st_mode) if previous is not None else 0o644)
             os.fsync(stream.fileno())
-        os.replace(temporary_path, path)
+        if revision is None:
+            os.link(temporary_path, path)
+        else:
+            if _exclude_bytes(path) != original or not revision.still_at(path):
+                raise ExcludeError("Git info/exclude changed during planning")
+            os.replace(temporary_path, path)
     except OSError as exc:
         raise ExcludeError(f"Cannot publish Git info/exclude at {path}: {exc}") from exc
     finally:
@@ -174,9 +184,7 @@ def write_exclude(path: Path, data: bytes) -> None:
 
 class _GitignoreState(NamedTuple):
     data: bytes
-    mode: int
-    uid: int
-    gid: int
+    revision: transactions.FileRevision
 
 
 def _gitignore_state(path: Path) -> _GitignoreState | None:
@@ -197,7 +205,7 @@ def _gitignore_state(path: Path) -> _GitignoreState | None:
             if not os.path.samestat(before, opened) or not stat.S_ISREG(opened.st_mode):
                 raise GitignoreError(f"Cannot read {path}: entry changed during inspection")
             content = stream.read()
-        return _GitignoreState(content, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_gid)
+        return _GitignoreState(content, transactions.FileRevision.from_stat(opened))
     except OSError as exc:
         raise GitignoreError(f"Cannot read {path}: {exc}") from exc
 
@@ -333,9 +341,7 @@ def ensure_ignored(project_root: Path, entries: list[str], *, fix: bool | None =
             with tempfile.TemporaryDirectory(prefix=".csk-ignore-") as temporary:
                 verify_planned_ignored(project_root, entries, proposed, Path(temporary), mode=mode)
             if proposed is not None:
-                if _exclude_bytes(path) != original:
-                    raise ExcludeError("Git info/exclude changed during planning")
-                write_exclude(path, proposed)
+                write_exclude(path, proposed, expected=original)
         return
     missing = missing_entries(project_root, entries)
     if not missing:
@@ -375,10 +381,10 @@ def append_entries(path: Path, entries: list[str]) -> None:
             stream.write((existing + block).encode("utf-8"))
             stream.flush()
             if state is not None:
-                transactions.preserve_replacement_owner(stream.fileno(), state.uid, state.gid)
-                temporary.chmod(state.mode)
+                transactions.preserve_replacement_owner(stream.fileno(), state.revision.uid, state.revision.gid)
+                temporary.chmod(stat.S_IMODE(state.revision.mode))
             os.fsync(stream.fileno())
-        if _gitignore_state(path) != state:
+        if _gitignore_state(path) != state or (state is not None and not state.revision.still_at(path)):
             raise GitignoreError(f"Cannot repair {path}: file changed during planning")
         if state is None:
             os.link(temporary, path)

@@ -611,3 +611,88 @@ def test_init_serializes_project_writes_before_exclude_lock(tmp_path, monkeypatc
         assert first.result(timeout=10) == second.result(timeout=10) == cli.EXIT_OK
     assert not machine.exists()
     assert json.loads((project / manifest.MANIFEST_NAME).read_bytes())["project"]["alias"] == "first"
+
+
+@pytest.mark.parametrize("kind", ["manifest", "gitignore", "exclude"])
+@pytest.mark.parametrize("change", [
+    pytest.param("mode", marks=pytest.mark.skipif(os.name != "posix", reason="0644 to 0600 is a POSIX mode change")),
+    "inode", "timestamps", "bytes",
+])
+def test_concurrent_project_file_revision_wins(tmp_path, monkeypatch, kind, change):
+    # An external editor can change bytes or metadata during staging; the winning inode must survive intact.
+    path, publish, error = _publication_case(tmp_path, kind)
+    path.chmod(0o644)
+    before = path.read_bytes()
+    observations = []
+    sync = os.fsync
+
+    def update_live_during_stage(fd):
+        if not observations and stat.S_ISREG(os.fstat(fd).st_mode):
+            if change == "mode":
+                path.chmod(0o600)
+            elif change == "inode":
+                other = path.with_name("external-edit")
+                other.write_bytes(before)
+                other.chmod(0o644)
+                os.replace(other, path)
+            elif change == "timestamps":
+                metadata = path.stat()
+                os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns - 2_000_000_000))
+            else:
+                if kind == "manifest":
+                    path.write_bytes(before.replace(b'"skills": []', b'"skills": [ ]'))
+                else:
+                    path.write_bytes(before + b"external rule\n")
+                assert path.read_bytes() != before
+            observations.append((path.stat(), path.read_bytes()))
+        sync(fd)
+
+    siblings = set(path.parent.iterdir())
+    with monkeypatch.context() as window:
+        window.setattr(os, "fsync", update_live_during_stage)
+        with pytest.raises(error, match="changed during"):
+            publish()
+    observed, winner = observations[0]
+    saved = path.stat()
+    assert os.path.samestat(saved, observed)
+    assert saved.st_mode == observed.st_mode and saved.st_mtime_ns == observed.st_mtime_ns
+    assert (saved.st_uid, saved.st_gid) == (observed.st_uid, observed.st_gid)
+    assert path.read_bytes() == winner and set(path.parent.iterdir()) == siblings
+    publish()
+    assert path.read_bytes() != winner and stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(observed.st_mode)
+
+
+def test_exclude_refuses_obsolete_plan_and_exclusive_creation_conflict(tmp_path, monkeypatch):
+    # Neither stale plan bytes nor a newly appeared exclude gives authority to overwrite an external rule.
+    path = tmp_path / ".git/info/exclude"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"new user rule\n")
+    with pytest.raises(gitignore_gate.ExcludeError, match="changed during planning"):
+        gitignore_gate.write_exclude(path, b"old\nmanaged\n", expected=b"old\n")
+    assert path.read_bytes() == b"new user rule\n"
+    path.unlink()
+    link = os.link
+
+    def winner_first(source, target):
+        path.write_bytes(b"first writer\n")
+        return link(source, target)
+
+    with monkeypatch.context() as race:
+        race.setattr(os, "link", winner_first)
+        with pytest.raises(gitignore_gate.ExcludeError, match="Cannot publish Git info/exclude"):
+            gitignore_gate.write_exclude(path, b"managed\n", expected=b"")
+    assert path.read_bytes() == b"first writer\n" and set(path.parent.iterdir()) == {path}
+    gitignore_gate.write_exclude(path, b"first writer\nmanaged\n", expected=b"first writer\n")
+    assert path.read_bytes() == b"first writer\nmanaged\n"
+
+
+@pytest.mark.parametrize("field", ["device", "inode", "mode", "uid", "gid", "size", "mtime_ns", "ctime_ns"])
+def test_project_replacement_witness_checks_every_attribute(tmp_path, field):
+    # An independently differing ownership, mode, identity or timestamp is enough to refuse the prior generation.
+    path = tmp_path / "current"
+    path.write_bytes(b"same bytes")
+    current = transactions.FileRevision.from_stat(path.stat())
+    assert current.still_at(path)
+    stale = current._replace(**{field: getattr(current, field) + 1})
+    assert not stale.still_at(path)
+    assert path.read_bytes() == b"same bytes"

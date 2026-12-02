@@ -1472,6 +1472,7 @@ def test_sweep_add_decl_each_ordinal_refuses(monkeypatch, tmp_path):
             ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
+            ("os.stat", "csk.transactions", "still_at"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -1481,6 +1482,7 @@ def test_sweep_add_decl_each_ordinal_refuses(monkeypatch, tmp_path):
             4: (manifest.ManifestError, "Cannot write Skillfile at"),
             5: (manifest.ManifestError, "Cannot write Skillfile at"),
             6: (manifest.ManifestError, "Cannot write Skillfile at"),
+            7: (manifest.ManifestError, "Cannot write Skillfile at"),
         },
     )
 
@@ -1602,6 +1604,7 @@ def test_sweep_init_target_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         ("os.chmod", "csk.gitignore_gate", "append_entries"),
         ("os.stat", "csk.gitignore_gate", "_gitignore_state"),
         ("os.open", "csk.protocol_json", "_open_regular"),
+        ("os.stat", "csk.transactions", "still_at"),
         ("os.replace", "csk.gitignore_gate", "append_entries"),
         ("os.unlink", "csk.gitignore_gate", "append_entries"),
         ("os.open", "csk.transactions", "_sync_directory"),
@@ -1623,7 +1626,7 @@ def test_sweep_init_target_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         ("refuse", "Cannot read"), ("refuse", "Cannot read"),
         ("refuse", "Cannot"), ("refuse", "Cannot"),
         ("refuse", "Cannot read"), ("refuse", "Cannot read"),
-        ("refuse", "Cannot"), ("reported-oserror", ""),
+        ("refuse", "Cannot"), ("refuse", "Cannot"), ("reported-oserror", ""),
         ("refuse", "directory sync failed"),
         ("refuse", "Cannot access project path"),
         ("refuse", "Cannot read Skillfile at"),
@@ -2017,6 +2020,7 @@ def test_sweep_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
             ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
+            ("os.stat", "csk.transactions", "still_at"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2026,6 +2030,7 @@ def test_sweep_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
             4: ("refuse", "Cannot write Skillfile at"),
             5: ("refuse", "Cannot write Skillfile at"),
             6: ("refuse", "Cannot write Skillfile at"),
+            7: ("refuse", "Cannot write Skillfile at"),
         },
         dry=(cli.EXIT_OK, "Added skill", ""),
         kp1=(cli.EXIT_OK, "Added skill", ""),
@@ -2061,6 +2066,7 @@ def test_sweep_remove_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
             ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
+            ("os.stat", "csk.transactions", "still_at"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2070,6 +2076,7 @@ def test_sweep_remove_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
             4: ("refuse", "Cannot write Skillfile at"),
             5: ("refuse", "Cannot write Skillfile at"),
             6: ("refuse", "Cannot write Skillfile at"),
+            7: ("refuse", "Cannot write Skillfile at"),
         },
         dry=(cli.EXIT_OK, "Removed skill", ""),
         kp1=(cli.EXIT_OK, "Removed skill", ""),
@@ -2301,6 +2308,7 @@ def test_sweep_remove_decl_each_ordinal_refuses(monkeypatch, tmp_path):
             ("os.stat", "csk.manifest", "_write_skillfile_text"),
             ('os.stat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
+            ("os.stat", "csk.transactions", "still_at"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2310,6 +2318,7 @@ def test_sweep_remove_decl_each_ordinal_refuses(monkeypatch, tmp_path):
             4: (manifest.ManifestError, "Cannot write Skillfile at"),
             5: (manifest.ManifestError, "Cannot write Skillfile at"),
             6: (manifest.ManifestError, "Cannot write Skillfile at"),
+            7: (manifest.ManifestError, "Cannot write Skillfile at"),
         },
     )
 
