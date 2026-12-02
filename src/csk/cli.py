@@ -2237,7 +2237,6 @@ def _cmd_global_install(cfg: config.GlobalConfig, args: argparse.Namespace) -> i
 
 def _cmd_audit(args: argparse.Namespace) -> int:
     cfg = config.load_config()
-    _warn_permissive_posture()
     if args.publish:
         return _cmd_audit_publish(args)
     if args.allow:
@@ -2249,6 +2248,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             reason=args.reason or "",
             pinned_by=getpass.getuser(),
         )
+        _warn_permissive_posture()
         print(f"Pinned audit trust for {terminal_text(args.allow.lower())}: {terminal_text(path)}")
         return EXIT_OK
     errors: list[str] = []
@@ -2264,6 +2264,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         cfg, alias = _cfg_and_alias_for_target(cfg, args)
         reports = audit_runner.audit_projects(cfg, alias=alias, errors=errors)
 
+    _warn_permissive_posture()
     if args.json:
         payload = audit_pipeline.reports_to_payload(reports)
         if errors:
@@ -2287,6 +2288,7 @@ def _cmd_audit_publish(args: argparse.Namespace) -> int:
     except OSError as exc:
         raise ValueError(f"cannot read audit record file {args.publish}: {exc}") from exc
     registry_url = config.canonical_registry_url(args.registry, field="--registry")
+    _warn_permissive_posture()
     try:
         response = audit_registry.http_publish_record(registry_url, token, record_json)
     except Exception:

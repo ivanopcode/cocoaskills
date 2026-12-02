@@ -50,6 +50,11 @@ MATRIX_ROWS: list[dict[str, object]] = json.loads(FIXTURE.read_text(encoding="ut
 
 ROOT = Path(__file__).resolve().parents[1]
 
+_EXPECTED_POSTURE_WARNING = (
+    "warning: security_posture_permissive: set security_posture: hardened in the machine "
+    "configuration to adopt the hardened defaults (requires a newer configuration schema).\n"
+)
+
 
 @pytest.fixture
 def redaction_config(tmp_path, monkeypatch):
@@ -689,5 +694,31 @@ def test_scope_nonzero_result_keeps_output_and_exit_code(redaction_config, capsy
         assert cli.main(["audit", "--global", "--token-file", "tok"]) == cli.EXIT_PARTIAL_FAIL
         guarded = capsys.readouterr()
     assert plain.out == guarded.out == "REPORT: BLOCK foo\n"
-    assert plain.err == guarded.err == ""
+    assert plain.err == guarded.err == _EXPECTED_POSTURE_WARNING
     assert "suppressed" not in guarded.out + guarded.err
+
+
+# U11-p8: terminals and pipes preserve the entire audit result and the help/alias boundary.
+@pytest.mark.parametrize("tty", [False, True])
+def test_audit_warning_after_scope_selection(redaction_config, monkeypatch, capsys, tty):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: tty)
+    assert cli.main(["global", "init"]) == cli.EXIT_OK
+    capsys.readouterr()
+
+    argv = ["audit", "--token-file", "synthetic-credential-option"]
+    assert cli.main([*argv, "--global", "--json"]) == cli.EXIT_OK
+    out, err = capsys.readouterr()
+    assert out == '{\n  "reports": [],\n  "schema_version": 1\n}\n'
+    assert err == _EXPECTED_POSTURE_WARNING
+
+    assert cli.main([*argv, "unknown", "--json"]) == cli.EXIT_CONFIG
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "error: Unknown project alias: unknown\n"
+
+    assert cli.main([*argv, "--help"]) == cli.EXIT_OK
+    out, err = capsys.readouterr()
+    assert "usage: csk audit " in out
+    assert "synthetic-credential-option" not in out
+    assert err == ""
