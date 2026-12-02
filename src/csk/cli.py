@@ -270,7 +270,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     del draft
     epilog = (
         "Local documentation index:\n"
-        "  csk bootstrap          create ~/.cocoaskills/config.json\n"
+        "  csk bootstrap          optionally create ~/.cocoaskills/config.json\n"
         "  csk init [path]        create project Skillfile.json and local exclude block\n"
         "  csk install [target]   apply Skillfile.json; clone missing URL sources\n"
         "  csk update             fetch local skill repositories\n"
@@ -583,12 +583,12 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
 def _add_bootstrap(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = sub.add_parser(
         "bootstrap",
-        help="Create global config (interactive, or scripted with flags).",
+        help="Create the optional machine config.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Asks for machine-level settings: skills_root, preferred_locale, "
-            "and default_agents. Shell profile changes are not required. Flags override the prompts; "
-            "--non-interactive disables prompting entirely."
+            "csk runs with in-memory defaults until a command writes machine settings. "
+            "Use bootstrap to save them explicitly. The default skills root is the "
+            "skills directory beside config.json."
         ),
         epilog=(
             "Files written:\n  ~/.cocoaskills/config.json.\n\n"
@@ -606,7 +606,7 @@ def _add_bootstrap(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
             "(known: claude_code, codex_cli, cursor, gemini, opencode, windsurf)"
         ),
     )
-    parser.add_argument("--non-interactive", action="store_true", help="never prompt; fail instead")
+    parser.add_argument("--non-interactive", action="store_true", help="accepted for compatibility; bootstrap never prompts")
     existing = parser.add_mutually_exclusive_group()
     existing.add_argument("--force", action="store_true", help="overwrite an existing config without asking")
     existing.add_argument(
@@ -1051,7 +1051,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print("Deprecated ignore_mode: " + result["deprecated_ignore_mode"])
         return EXIT_OK
     if args.command == "bootstrap":
-        return _cmd_bootstrap_refusing_eof(args)
+        return _cmd_bootstrap(args)
     if args.command == "init":
         return _cmd_init(args)
     if args.command == "config" and args.config_command == "show":
@@ -1194,14 +1194,17 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 
 def _dispatch_global(args: argparse.Namespace) -> int:
-    csk_home = config.config_path().parent
+    cfg = config.load_config()
+    csk_home = cfg.path.parent
     if args.global_command == "init":
-        default_agents = _global_default_agents()
+        config.ensure_config_file(cfg)
+        default_agents = cfg.default_agents
         path = global_install.init(csk_home, default_agents=default_agents)
         print(f"Initialized global CocoaSkills at {terminal_text(path.parent)}")
         return EXIT_OK
     if args.global_command == "add":
         ref_kind, ref = _global_ref_from_args(args)
+        config.ensure_config_file(cfg)
         global_install.add_decl(
             csk_home,
             name=args.name,
@@ -1209,19 +1212,19 @@ def _dispatch_global(args: argparse.Namespace) -> int:
             ref=ref,
             git=args.git,
             source=args.source,
-            default_agents=_global_default_agents(),
+            default_agents=cfg.default_agents,
         )
         print(f"Added global skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)}")
         return EXIT_OK
     if args.global_command == "remove":
         global_install.remove_decl(csk_home, args.name)
+        config.ensure_config_file(cfg)
         print(f"Removed global skill {terminal_text(args.name)}")
         return EXIT_OK
     if args.global_command == "list":
         print(global_install.list_declared(csk_home))
         return EXIT_OK
 
-    cfg = config.load_config()
     if args.global_command == "status":
         collected = status.collect_global_status(cfg)
         if args.json:
@@ -1261,14 +1264,6 @@ def _dispatch_global(args: argparse.Namespace) -> int:
     raise ValueError(f"Unknown global command: {args.global_command}")
 
 
-def _global_default_agents() -> list[str]:
-    try:
-        cfg = config.load_config()
-    except config.ConfigError:
-        return list(config.DEFAULT_AGENTS)
-    return list(cfg.default_agents or config.DEFAULT_AGENTS)
-
-
 def _global_ref_from_args(args: argparse.Namespace) -> tuple[str, str]:
     for ref_kind in ("tag", "branch", "revision"):
         value = getattr(args, ref_kind, None)
@@ -1281,6 +1276,7 @@ def _cmd_hybrid(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     csk_home = cfg.path.parent
     if args.hybrid_command == "add":
         ref_kind, ref = _global_ref_from_args(args)
+        config.ensure_config_file(cfg)
         hybrid.add_hybrid_decl(
             csk_home,
             name=args.name,
@@ -1294,6 +1290,7 @@ def _cmd_hybrid(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
         return EXIT_OK
     if args.hybrid_command == "remove":
         hybrid.remove_hybrid_decl(csk_home, args.name)
+        config.ensure_config_file(cfg)
         print(f"Removed hybrid skill {terminal_text(args.name)}")
         print("Run 'csk install' in previously targeted projects to clean up.")
         return EXIT_OK
@@ -1328,29 +1325,7 @@ def _cmd_hybrid(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _cmd_bootstrap_refusing_eof(args: argparse.Namespace) -> int:
-    """Run bootstrap; an interactive prompt that hits end of input refuses cleanly.
-
-    ``sys.stdin.isatty()`` is not a reliable interactivity check on every
-    platform: on Windows the ``NUL`` device reports as a character device, so a
-    redirected stdin passes the TTY gate and the first ``input()`` raises
-    ``EOFError``. Treat that exactly like the missing-terminal refusal. The
-    command body stays in ``_cmd_bootstrap`` so its filesystem call sites keep
-    their pinned function.
-    """
-    try:
-        return _cmd_bootstrap(args)
-    except EOFError:
-        print(
-            "error: csk bootstrap requires an interactive terminal; "
-            "pass --non-interactive with the required options",
-            file=sys.stderr,
-        )
-        return EXIT_CONFIG
-
-
 def _cmd_bootstrap(args: argparse.Namespace) -> int:
-    non_interactive = getattr(args, "non_interactive", False)
     path = config.config_path()
     try:
         path.stat()
@@ -1364,79 +1339,29 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
     if config_present and getattr(args, "if_missing", False):
         print(f"Kept existing config: {terminal_text(path)}")
         return EXIT_OK
-    if not non_interactive and (sys.stdin is None or not sys.stdin.isatty()):
-        print(
-            "error: csk bootstrap requires an interactive terminal; "
-            "pass --non-interactive with the required options",
-            file=sys.stderr,
-        )
+    if config_present and not args.force:
+        print(f"error: config exists at {terminal_text(path)}; pass --force to overwrite", file=sys.stderr)
         return EXIT_CONFIG
-
-    if config_present:
-        if non_interactive:
-            if not getattr(args, "force", False):
-                print(f"error: config exists at {terminal_text(path)}; pass --force to overwrite", file=sys.stderr)
-                return EXIT_CONFIG
-        elif not getattr(args, "force", False):
-            answer = input(f"Config exists at {terminal_text(path)}. Overwrite? [y/N] ").strip().lower()
-            if answer != "y":
-                print(f"Kept existing config: {terminal_text(path)}")
-                return EXIT_OK
-    skills_root = (getattr(args, "skills_root", None) or "").strip()
-    if not skills_root and not non_interactive:
-        skills_root = input("skills_root: ").strip()
-    if not skills_root:
-        print("error: skills_root must not be empty", file=sys.stderr)
-        return EXIT_CONFIG
-    preferred_locale = getattr(args, "preferred_locale", None)
-    if preferred_locale is None and not non_interactive:
-        preferred_locale = input("preferred_locale [none]: ").strip() or None
-    default_agents_raw = getattr(args, "default_agents", None)
-    if default_agents_raw is None and not non_interactive:
-        default_agents_raw = input("default_agents comma-separated [codex_cli]: ").strip()
-    default_agents = [item.strip() for item in (default_agents_raw or "").split(",") if item.strip()] or ["codex_cli"]
-    build_ssh_rules: tuple[build_ssh.BuildSSHRule, ...] = ()
-    if not non_interactive:
-        wants_ssh = input(
-            "Configure SSH credentials for private build repositories now? [y/N] "
-        ).strip().lower()
-        if wants_ssh in {"y", "yes"}:
-            scope_raw = input("Scope (host or host/namespace): ").strip()
-            agent_answer = input(("Use your ssh-agent (standard Windows pipe)? [Y/n] " if sys.platform == "win32" else "Use your ssh-agent (SSH_AUTH_SOCK)? [Y/n] ")).strip().lower()
-            agent = "auto" if agent_answer in {"", "y", "yes"} else None
-            identity_raw = input(
-                "Identity file (a .pub pins which agent key is offered; empty for none): "
-            ).strip()
-            try:
-                build_ssh.validate_scope(scope_raw)
-                if agent is None and not identity_raw:
-                    raise build_ssh.BuildSSHError(
-                        "select at least one of agent or identity"
-                    )
-                build_ssh_rules = (
-                    build_ssh.BuildSSHRule(
-                        scope=scope_raw,
-                        agent=agent,
-                        identity=identity_raw or None,
-                        known_hosts=None,
-                    ),
-                )
-                build_ssh.parse_rules(build_ssh.serialize_rules(build_ssh_rules))
-            except build_ssh.BuildSSHError as exc:
-                build_ssh_rules = ()
-                print(f"Skipping build-ssh setup: {terminal_text(exc)}")
-                print("You can configure it later with: csk config build-ssh add")
-    cfg = config.GlobalConfig(
-        path=path,
-        skills_root=Path(skills_root).expanduser(),
-        preferred_locale=preferred_locale,
-        default_agents=default_agents,
-        adapter_mode="auto",
-        worktree_alias_pattern=config.DEFAULT_WORKTREE_ALIAS_PATTERN,
-        projects={},
-        build_ssh=build_ssh_rules,
+    if not config_present:
+        config.config_file_missing(path)
+    requested_fields = frozenset(
+        key for key in ("skills_root", "preferred_locale", "default_agents")
+        if getattr(args, key) is not None
     )
-    config.save_config(cfg)
+    cfg = config.default_config(path, explicit_fields=requested_fields)
+    if args.skills_root is not None:
+        if not args.skills_root.strip():
+            raise config.ConfigError("skills_root must not be empty")
+        cfg = replace(cfg, skills_root=Path(args.skills_root.strip()).expanduser())
+    if args.preferred_locale is not None:
+        cfg = replace(cfg, preferred_locale=args.preferred_locale)
+    if args.default_agents is not None:
+        agents = [item.strip() for item in args.default_agents.split(",") if item.strip()]
+        cfg = replace(cfg, default_agents=agents or list(config.DEFAULT_AGENTS))
+    if args.if_missing:
+        config.ensure_config_file(cfg)
+    else:
+        config.save_config(cfg)
     print(f"Wrote {terminal_text(path)}")
     print("Shell profile changes are not required: agent skills resolve project and global command shims directly.")
     print("Optional bare project commands for humans: csk shell-init --install")
@@ -1498,8 +1423,10 @@ def _cmd_config_show() -> int:
     try:
         content = protocol_json.read_bytes(path).decode("utf-8")
         content = content.replace("\r\n", "\n").replace("\r", "\n")
-    except (FileNotFoundError, NotADirectoryError):
-        print("Config does not exist")
+    except FileNotFoundError:
+        cfg = config.load_config(path)
+        print("Config does not exist; using in-memory defaults")
+        print(terminal_document(json.dumps(config.validate_config(cfg), indent=2)))
     except OSError as exc:
         print(f"error: cannot read config at {terminal_text(path)}: {terminal_text(exc)}", file=sys.stderr)
         return EXIT_CONFIG
@@ -2367,15 +2294,12 @@ def _missing_current_project_message(command: str, start: Path, cfg: config.Glob
 
 
 def _init_agents(args: argparse.Namespace) -> list[str]:
+    cfg = config.load_config()
     if args.agents is not None:
         agents = [item.strip() for item in args.agents.split(",") if item.strip()]
         if not agents:
             raise manifest.ManifestError("--agents must contain at least one agent")
         return agents
-    try:
-        cfg = config.load_config()
-    except config.ConfigError:
-        return list(config.DEFAULT_AGENTS)
     return list(cfg.default_agents or config.DEFAULT_AGENTS)
 
 

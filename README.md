@@ -146,13 +146,13 @@ AArch64 (glibc 2.43): `bootstrap`, `init`, `install`, повторный `instal
 
    Результат: команда `csk --version` выводит версию CocoaSkills.
 
-2. Создайте глобальную конфигурацию и настройте учётные данные до установки скиллов:
+2. При необходимости задайте каталог скиллов и учётные данные для приватных репозиториев:
 
    ```bash
-   csk bootstrap --if-missing --non-interactive --skills-root ~/skills --default-agents codex_cli
+   csk bootstrap --if-missing --skills-root ~/skills
    ```
 
-   Укажите каталог репозиториев скиллов в `--skills-root`; в PowerShell используйте `"$HOME\skills"`. Без глобального config команды `config build-ssh` и `config build-https` (`add`, `list`) завершаются с `Global config not found`. Флаг `--if-missing` сохраняет существующий config.
+   Шаг с `bootstrap` необязателен. При первом запуске csk ищет скиллы в `~/.cocoaskills/skills`. Если задан `CSK_CONFIG`, каталог `skills` находится рядом с указанным файлом. Команды чтения используют настройки в памяти. Первая запись настроек создаёт `config.json` схемы 1. Системные настройки и заблокированные ключи действуют с первого запуска. Флаг `--if-missing` сохраняет существующий файл.
 
    SSH остаётся транспортом по умолчанию. Если соответствующий ключ уже загружен в ваш ssh-agent, выполните:
 
@@ -209,7 +209,7 @@ AArch64 (glibc 2.43): `bootstrap`, `init`, `install`, повторный `instal
 
 ### Учётные данные приватных репозиториев сборки
 
-После `csk bootstrap` настройте учётные данные до первой установки по
+Настройте учётные данные до первой установки по
 [руководству по SSH](docs/ssh-key-setup.md). Оно описывает ssh-agent,
 ssh-agent с закреплённым публичным ключом и файловый режим. Содержимым
 ssh-agent и сроком ключей управляет оператор. csk не запускает, не наполняет
@@ -493,7 +493,7 @@ the [runtime authoring contract](docs/skill-authoring.md#installed-runtime-is-im
 <summary>Сервисные</summary>
 
 ```bash
-csk bootstrap                       # Создаёт глобальную конфигурацию ~/.cocoaskills/config.json
+csk bootstrap                       # При необходимости создаёт глобальную конфигурацию ~/.cocoaskills/config.json
 csk config show                     # Выводит путь и содержимое текущей конфигурации
 csk shell-init                      # Генерирует или устанавливает код хука shell для PATH
 ```

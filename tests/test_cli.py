@@ -812,9 +812,50 @@ def test_cli_list_paths_marks_missing_project_paths(monkeypatch, tmp_path, csk_h
     assert f"path={missing} (missing)" in out
 
 
-def test_cli_missing_config_returns_config_exit(monkeypatch, tmp_path):
-    monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "missing.json"))
-    assert cli.main(["list"]) == cli.EXIT_CONFIG
+@pytest.mark.parametrize("argv", [["list"], ["config", "show"], ["hybrid", "list"], ["--help"]])
+def test_read_only_first_run_leaves_machine_config_absent(monkeypatch, tmp_path, argv):
+    # Each read resolves defaults without creating the machine configuration.
+    path = tmp_path / "manager" / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(path))
+    assert cli.main(argv) == cli.EXIT_OK
+    assert not path.exists()
+
+
+def test_project_lifecycle_without_bootstrap(monkeypatch, tmp_path):
+    # A checkout installs its declared skill without ever writing machine configuration.
+    home = tmp_path / "home"
+    machine = home / ".cocoaskills" / "config.json"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("CSK_CONFIG", str(machine))
+    project = make_project(tmp_path)
+    monkeypatch.chdir(project)
+    assert cli.main(["init"]) == cli.EXIT_OK
+    make_skill_repo(machine.parent / "skills", "first", tag="v1")
+    assert cli.main(["add", "first", "--tag", "v1"]) == cli.EXIT_OK
+    assert cli.main(["install"]) == cli.EXIT_OK
+    assert cli.main(["status", "--check"]) == cli.EXIT_OK
+    assert (project / ".agents" / "skills" / "first" / "SKILL.md").is_file()
+    assert not machine.exists()
+
+
+@pytest.mark.parametrize("argv", [
+    ["global", "init"], ["global", "add", "demo", "--tag", "v1"],
+    ["hybrid", "add", "demo", "--tag", "v1", "--target", "app"],
+    ["config", "build-ssh", "add", "example.org/team", "--agent", "auto"],
+    ["project", "add", "app", "PROJECT"],
+])
+def test_first_registration_creates_a_schema_one_config(monkeypatch, tmp_path, argv):
+    # The first registration publishes a complete configuration from the same defaults as reads.
+    machine = tmp_path / "manager" / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(machine))
+    project = make_project(tmp_path)
+    argv = [str(project) if arg == "PROJECT" else arg for arg in argv]
+    assert cli.main(argv) == cli.EXIT_OK
+    assert json.loads(machine.read_bytes())["schema_version"] == 1
+    assert config.load_config(machine).skills_root == machine.parent / "skills"
+    assert sorted(machine.parent.glob("*.json")) == [machine]
+
 
 
 def test_cli_unknown_install_alias_returns_clean_config_error(monkeypatch, tmp_path, csk_home, skills_root):
@@ -1070,59 +1111,20 @@ def test_cli_bootstrap_non_interactive(monkeypatch, tmp_path, capsys):
 
     # Empty skills_root is rejected.
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "cfg2" / "config.json"))
-    assert cli.main(["bootstrap", "--non-interactive"]) == 2
+    assert cli.main(["bootstrap", "--non-interactive", "--skills-root", " "]) == 2
     assert "skills_root" in capsys.readouterr().err
 
 
-def test_cli_bootstrap_without_tty_requires_non_interactive(tmp_path):
-    repo_root = Path(__file__).resolve().parents[1]
-    config_path = tmp_path / "config.json"
-    env = os.environ.copy()
-    env["CSK_CONFIG"] = str(config_path)
-    source_path = str(repo_root / "src")
-    env["PYTHONPATH"] = os.pathsep.join(
-        part for part in (source_path, env.get("PYTHONPATH")) if part
-    )
-
-    result = subprocess.run(
-        [sys.executable, "-m", "csk", "bootstrap"],
-        cwd=repo_root,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == cli.EXIT_CONFIG, result.stderr
-    assert result.stderr.startswith("error:")
-    assert "--non-interactive" in result.stderr
-    assert "Traceback" not in result.stderr
-    assert not config_path.exists()
-
-
-def test_cli_bootstrap_eof_on_tty_like_stdin_is_structured(monkeypatch, tmp_path, capsys):
-    """A stdin that claims to be a TTY but is at end of input refuses cleanly.
-
-    On Windows ``subprocess.DEVNULL`` is the ``NUL`` character device, so
-    ``sys.stdin.isatty()`` is true and the TTY gate passes; the first prompt
-    then reads end of input. Reproduce that shape on every platform.
-    """
-
-    class _TtyAtEof(io.StringIO):
-        def isatty(self) -> bool:
-            return True
-
-    config_path = tmp_path / "config.json"
-    monkeypatch.setenv("CSK_CONFIG", str(config_path))
-    monkeypatch.setattr(sys, "stdin", _TtyAtEof(""))
-
-    assert cli.main(["bootstrap"]) == cli.EXIT_CONFIG
-    err = capsys.readouterr().err
-    assert err.startswith("error:")
-    assert "--non-interactive" in err
-    assert "Traceback" not in err
-    assert not config_path.exists()
+@pytest.mark.parametrize("tty", [False, True])
+def test_bootstrap_without_flags_never_prompts(monkeypatch, tmp_path, tty):
+    # Both redirected input and an interactive shell use the same defaults without reading stdin.
+    path = tmp_path / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(path))
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty)
+    monkeypatch.setattr("builtins.input", lambda *args: pytest.fail("bootstrap prompted"))
+    assert cli.main(["bootstrap"]) == cli.EXIT_OK
+    assert config.load_config(path).skills_root == tmp_path / "skills"
 
 
 def test_cli_bootstrap_if_missing_existing_config_without_tty(tmp_path):
@@ -1152,7 +1154,7 @@ def test_cli_bootstrap_if_missing_existing_config_without_tty(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="closing fd 0 before exec is POSIX-only")
-def test_cli_bootstrap_with_closed_stdin_requires_non_interactive(tmp_path):
+def test_cli_bootstrap_with_closed_stdin_uses_defaults(tmp_path):
     repo_root = Path(__file__).resolve().parents[1]
     config_path = tmp_path / "config.json"
     env = os.environ.copy()
@@ -1172,43 +1174,9 @@ def test_cli_bootstrap_with_closed_stdin_requires_non_interactive(tmp_path):
         check=False,
     )
 
-    assert result.returncode == cli.EXIT_CONFIG, result.stderr
-    assert result.stderr.startswith("error:")
-    assert "--non-interactive" in result.stderr
-    assert "Traceback" not in result.stderr
-    assert not config_path.exists()
-
-
-def test_cli_bootstrap_still_prompts_when_stdin_is_tty(monkeypatch, tmp_path):
-    config_path = tmp_path / "config.json"
-    skills_root = tmp_path / "skills"
-    monkeypatch.setenv("CSK_CONFIG", str(config_path))
-
-    class TTYInput:
-        def isatty(self):
-            return True
-
-    monkeypatch.setattr(cli.sys, "stdin", TTYInput())
-    answers = iter([str(skills_root), "ru", "codex_cli", "n"])
-    prompts = []
-
-    def answer(prompt=""):
-        prompts.append(prompt)
-        return next(answers)
-
-    monkeypatch.setattr("builtins.input", answer)
-
-    assert cli.main(["bootstrap"]) == cli.EXIT_OK
-    assert prompts == [
-        "skills_root: ",
-        "preferred_locale [none]: ",
-        "default_agents comma-separated [codex_cli]: ",
-        "Configure SSH credentials for private build repositories now? [y/N] ",
-    ]
-    loaded = config.load_config(config_path)
-    assert loaded.skills_root == skills_root
-    assert loaded.preferred_locale == "ru"
-    assert loaded.default_agents == ["codex_cli"]
+    # Even a closed input descriptor permits non-interactive first use.
+    assert result.returncode == cli.EXIT_OK, result.stderr
+    assert config.load_config(config_path).skills_root == tmp_path / "skills"
 
 
 def test_cli_bootstrap_if_missing_keeps_existing_config(monkeypatch, tmp_path, capsys):
@@ -1724,7 +1692,7 @@ def test_cli_commands_parse_before_reporting_unloadable_config(
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "missing-check-config.json"))
     assert cli.main(["check", "app"]) == 2, kind
     check_error = capsys.readouterr().err
-    assert "config" in check_error.lower(), (kind, check_error)
+    assert "Unknown project alias: app" in check_error, (kind, check_error)
     assert "invalid choice" not in check_error, (kind, check_error)
 
 
@@ -1736,7 +1704,7 @@ def test_cli_check_exists_without_config_and_root_help_stays_stable(monkeypatch,
 
     assert cli.main(["check", "app"]) == 2
     check_error = capsys.readouterr().err
-    assert "config" in check_error.lower()
+    assert "Unknown project alias: app" in check_error
     assert "invalid choice" not in check_error
     assert cli.main(["--help"]) == 0
     assert "csk check" not in capsys.readouterr().out

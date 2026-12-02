@@ -200,6 +200,29 @@ def test_cli_v1_golden_byte_identical(
             terminal_width=released.terminal_width,
         )
 
+    if slug in {"bare", "help", "bootstrap-help"}:
+        # Optional bootstrap changes exactly these released help lines.
+        replacements = (
+            [(b"Create global config (interactive, or scripted with\n                        flags).",
+              b"Create the optional machine config."),
+             (b"csk bootstrap          create ~/.cocoaskills/config.json",
+              b"csk bootstrap          optionally create ~/.cocoaskills/config.json")]
+            if slug != "bootstrap-help" else
+            [(b"Asks for machine-level settings: skills_root, preferred_locale, and default_agents. "
+              b"Shell profile changes are not required. Flags override the prompts; "
+              b"--non-interactive disables prompting entirely.",
+              b"csk runs with in-memory defaults until a command writes machine settings. "
+              b"Use bootstrap to save them explicitly. The default skills root is the "
+              b"skills directory beside config.json."),
+             (b"never prompt; fail instead", b"accepted for compatibility; bootstrap never prompts")]
+        )
+        expected_stdout = released.stdout
+        for old_line, new_line in replacements:
+            assert expected_stdout.count(old_line) == 1
+            expected_stdout = expected_stdout.replace(old_line, new_line)
+        released = CLIOutput(exit_code=released.exit_code, stdout=expected_stdout, stderr=released.stderr,
+                             version=released.version, terminal_width=released.terminal_width)
+
     if slug in {"bare", "help", "init-help"}:
         # Only the declared init policy changes; all other help bytes remain
         # compared to the immutable release under the same interpreter.

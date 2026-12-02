@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- csk can initialize, install and inspect projects before creating a machine configuration.
+  Configuration writes create a validated schema-1 file on first use. The optional
+  `csk bootstrap` uses the skills directory beside the config file by default.
+
 ## [0.24.1] - 2026-12-01
 
 ### Fixed

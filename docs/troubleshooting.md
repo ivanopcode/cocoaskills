@@ -376,8 +376,7 @@ ssh-agent. Срок ключей, ответственность операто�
 ## Ошибки SSH-репозиториев сборки
 
 Настройте учётные данные до первой установки по [руководству по SSH](ssh-key-setup.md).
-Сначала создайте глобальный config через `csk bootstrap`: без него команды
-`config build-ssh add` и `list` дают `Global config not found`.
+Команда `config build-ssh add` создаёт конфигурацию при первой записи. Шаг `csk bootstrap` необязателен.
 csk изолирует SSH fetch от `~/.ssh/config` и обычной конфигурации Git.
 Успешный `git clone` не доказывает, что csk выбрал те же ключ, ssh-agent и клиент.
 
