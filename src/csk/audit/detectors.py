@@ -23,6 +23,9 @@ from .model import SECRET_REASONS, CapabilityViolation, Finding, Location, Sever
 MAX_TEXT_BYTES = 1_000_000
 SECRET_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "PASS", "KEY", "PRIVATE")
 
+_PIPE_INTERPRETER = re.compile(
+    r"""\s*(?:sh|bash|zsh|pythonw?(?:[0-9]+(?:\.[0-9]+)*)?)(?P<quote>["'])?(?=$|[ \t\r\n|&;()<>])"""
+)
 _PYTHON_SHELL_TRUE_RE = re.compile(r"\bshell\s*=\s*True\b")
 _URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
 _ENV_RE = re.compile(
@@ -170,9 +173,14 @@ def _detect_curl_pipe(rel_path: str, text: str) -> Iterable[Finding]:
         end = segment.end()
         if end == len(text) or text[end] != '|':
             continue
-        target = re.compile(r"\s*(?:sh|bash|zsh|pythonw?(?:[0-9]+(?:\.[0-9]+)*)?)(?=$|[ \t\r\n|&;()<>])").match(text, end + 1)
+        target = _PIPE_INTERPRETER.match(text, end + 1)
         source = re.search(r"\b(?:curl|wget)\b", segment.group())
         if target and source:
+            quote = target["quote"]
+            # A matching prose quote can close the example. A quote that starts
+            # part of a longer command name does not terminate its first word.
+            if quote and segment.group()[:source.start()].count(quote) % 2 == 0:
+                continue
             start = segment.start() + source.start()
             yield (_finding(
                 finding_id="static.shell.curl-pipe", category="shell-pipe-install",

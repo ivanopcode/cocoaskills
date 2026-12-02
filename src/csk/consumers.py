@@ -22,7 +22,8 @@ def registry_path(csk_home: Path) -> Path:
     return csk_home / REGISTRY_NAME
 
 
-def load_consumers(csk_home: Path) -> list[Path]:
+def load_consumers(csk_home: Path, *, legacy_history: bool = False) -> list[Path]:
+    """Read membership, optionally recognizing the old dispatch-only history shape."""
     path = registry_path(csk_home)
     try:
         info = path.lstat()
@@ -30,30 +31,31 @@ def load_consumers(csk_home: Path) -> list[Path]:
         return []
     except OSError as exc:
         raise ValueError(f"cannot inspect {path}: {exc}") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError(f"{path} is not a regular non-link file")
     try:
         value = protocol_json.loads(snapshot_retention.read_reference(path, info))
     except (OSError, protocol_json.ProtocolJSONError) as exc:
         raise ValueError(f"cannot read {path}: {exc}") from exc
-    if not isinstance(value, dict) or set(value) != {
-        "schema_version",
-        "consumers",
-    }:
+    if not isinstance(value, dict):
         raise ValueError(f"{path} has an invalid object shape")
-    if type(value.get("schema_version")) is not int or value["schema_version"] != SCHEMA_VERSION:
-        raise ValueError(f"{path} has an unsupported schema_version")
+    legacy = legacy_history and set(value) == {"consumers"}
+    if not legacy:
+        if set(value) != {"schema_version", "consumers"}:
+            raise ValueError(f"{path} has an invalid object shape")
+        if type(value.get("schema_version")) is not int or value["schema_version"] != SCHEMA_VERSION:
+            raise ValueError(f"{path} has an unsupported schema_version")
     raw = value.get("consumers")
     if (
         not isinstance(raw, list)
-        or not all(isinstance(item, str) and item for item in raw)
-        or raw != sorted(set(raw))
+        or not all(isinstance(item, str) and item and "\x00" not in item for item in raw)
+        or (not legacy and raw != sorted(set(raw)))
     ):
         raise ValueError(f"{path} has an invalid consumers list")
     result: list[Path] = []
     for item in raw:
         candidate = Path(item)
-        if not candidate.is_absolute() or Path(os.path.abspath(candidate)) != candidate:
+        if not candidate.is_absolute() or (not legacy and Path(os.path.abspath(candidate)) != candidate):
             raise ValueError(f"{path} contains a non-canonical consumer path")
         result.append(candidate)
     return result

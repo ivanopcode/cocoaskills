@@ -36,7 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   external cache entries with unreadable boundaries.
 
 - Preserve installed state when a context marker or consumer registry cannot be
-  validated. Check moved tags in the owning project or hybrid store.
+  validated. Global installs preserve all runtimes and report uncertain consumer
+  membership while publishing migration refusals for unknown project histories.
+  Check moved tags in the owning project or hybrid store.
 - Honor spaced source revocation patterns, block truncated finding inventories
   at the critical threshold, recognize versioned Python pipe targets, and block
   oversized backend requests in strict audit mode.

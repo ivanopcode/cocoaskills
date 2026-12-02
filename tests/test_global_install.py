@@ -1091,6 +1091,31 @@ def test_global_build_planning_rejects_conflicts_across_isolated_closures(
     assert "consumer-b" in result.errors[0]
 
 
+# U6-p13: membership added before the first fingerprint must be included in the retried plan.
+def test_global_registration_during_generation_capture(monkeypatch, tmp_path, skills_root, csk_home):
+    from csk import consumers
+
+    project = make_project(tmp_path)
+    new_root = make_project(tmp_path, "new-consumer")
+    cfg = make_config(csk_home, skills_root, project)
+    _write_global_skillfile(csk_home, {"schema_version": 1, "skills": []})
+    factory = global_install._global_generation_probe
+    observed = []
+
+    def add_before_capture(config, registered):
+        observed.append(registered)
+        probe = factory(config, registered)
+        if len(observed) == 1:
+            consumers.record_consumer(csk_home, new_root)
+        return probe
+
+    monkeypatch.setattr(global_install, "_global_generation_probe", add_before_capture)
+    result = global_install.install(cfg, options=installer.InstallOptions(dry_run=True))
+    assert not result.errors
+    assert observed == [[], [new_root]]
+    assert consumers.load_consumers(csk_home) == [new_root]
+
+
 def test_global_dry_run_retries_all_gates_after_generation_change(
     monkeypatch, tmp_path, skills_root, csk_home
 ):
@@ -1122,7 +1147,7 @@ def test_global_dry_run_retries_all_gates_after_generation_change(
     monkeypatch.setattr(
         global_install,
         "_global_generation_probe",
-        lambda _config: Generation(),
+        lambda _config, _registered: Generation(),
     )
     monkeypatch.setattr(global_install.audit_pipeline, "gate_plans", audit)
 

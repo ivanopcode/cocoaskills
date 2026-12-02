@@ -122,3 +122,16 @@ def test_actual_unreadable_directory(tmp_path):
 def test_versioned_python_pipe_target(tail, expected):
     findings = list(detectors._detect_curl_pipe("sample.txt", f"curl fixture | {tail}"))
     assert [finding.id for finding in findings] == (["static.shell.curl-pipe"] if expected else [])
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_quoted_pipe_example_keeps_interpreter_boundary(quote):
+    # A surrounding prose quote closes a complete example, while a longer executable name stays distinct.
+    for source, target, expected in (
+        (f"note {quote}example: curl", f"python3.12{quote}", True),
+        (f"note {quote}example: curl", f"python3.12-helper{quote}", False),
+        ("curl", f"python3.12{quote} suffix{quote}", False),
+    ):
+        text = f"{source} example.invalid | {target}\n"
+        findings = detectors._detect_curl_pipe("guide.md", text)
+        assert bool(tuple(findings)) is expected

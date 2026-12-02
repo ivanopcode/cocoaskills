@@ -425,7 +425,6 @@ def install(
     operator_search_path = build_toolchain.capture_operator_search_path()
     operator_ssh_credentials = installer._capture_operator_ssh_credentials(options)
     operator_https_token = installer._capture_operator_https_token()
-    generation_probe = _global_generation_probe(config)
     csk_home = config.path.parent
     attempts = 2 if options.dry_run else 3
     operation_lock = (
@@ -435,8 +434,14 @@ def install(
     )
     with operation_lock:
         for attempt in range(attempts):
+            registered = _global_consumers_for_plan(csk_home)
+            generation_probe = _global_generation_probe(config, registered)
             try:
                 expected_generation = generation_probe.capture()
+                if registered is not None and registered != _global_consumers_for_plan(csk_home):
+                    raise build_planner.BuildPlanningError(
+                        "concurrent_state_change", "consumer registry changed while capturing the global install plan"
+                    )
                 result = _install_once(
                     config,
                     options=options,
@@ -445,6 +450,7 @@ def install(
                     operator_https_token=operator_https_token,
                     generation_probe=generation_probe,
                     expected_generation=expected_generation,
+                    registered=registered,
                     only=only,
                 )
                 break
@@ -462,7 +468,9 @@ def install(
         else:
             raise AssertionError("unreachable global planning retry state")
 
-    if not options.dry_run and not result.failed:
+    if registered is None and not result.failed:
+        result.messages.append("global: retaining existing runtimes because consumer membership could not be verified")
+    if not options.dry_run and not result.failed and registered is not None:
         try:
             with locking.ManagerHomeLock(csk_home) as home_lock:
                 gc.collect_runtime(config, csk_home, guard=home_lock)
@@ -489,6 +497,7 @@ def _install_once(
     operator_search_path: build_toolchain.OperatorSearchPath,
     operator_ssh_credentials: git_admission.OperatorSSHCredentials | None = None,
     operator_https_token: installer.OperatorHTTPSToken | None = None,
+    registered: list[Path] | None,
     generation_probe: build_planner.GenerationProbe,
     expected_generation: Mapping[str, str],
     only: Sequence[str] | None = None,
@@ -673,6 +682,7 @@ def _install_once(
                 config,
                 nodes,
                 agents,
+                registered=registered,
                 retained=retained,
             )
             target_preimages = installer._capture_target_preimages(
@@ -757,6 +767,7 @@ def _global_materialization_targets(
     nodes: list[closure.ClosureNode],
     agents: list[str],
     *,
+    registered: list[Path] | None,
     retained: RetainedGlobalSkills = RetainedGlobalSkills(),
 ) -> tuple[
     tuple[installer._MaterializationTarget, ...],
@@ -810,13 +821,14 @@ def _global_materialization_targets(
     runtime_references = _global_runtime_references_for_plan(
         config,
         nodes,
+        registered=registered,
         retained=retained,
     )
     if shims.require_real_managed_dir(
         runtime_root,
         label="Runtime directory",
         allow_missing=True,
-    ):
+    ) and runtime_references is not None:
         for skill_dir in runtime_root.iterdir():
             if not skill_dir.is_dir() or skill_dir.is_symlink():
                 continue
@@ -934,8 +946,11 @@ def _global_runtime_references_for_plan(
     config: GlobalConfig,
     nodes: list[closure.ClosureNode],
     *,
+    registered: list[Path] | None,
     retained: RetainedGlobalSkills = RetainedGlobalSkills(),
-) -> set[tuple[str, str]]:
+) -> set[tuple[str, str]] | None:
+    if registered is None:
+        return None
     references = {
         (node.name, node.resolved.commit) for node in nodes
     }
@@ -955,7 +970,7 @@ def _global_runtime_references_for_plan(
                 resolved / ".agents" / "skills"
             )
         )
-    for consumer in consumers.load_consumers(csk_home):
+    for consumer in registered:
         resolved = consumer.resolve()
         if resolved in seen_projects or not resolved.exists():
             continue
@@ -1325,12 +1340,8 @@ def _stage_global_materialization(
         staged_home,
         activation_home=csk_home,
     )
-    _prune_staged_global_runtime(
-        config,
-        nodes,
-        staged_home / "runtime",
-        retained=retained,
-    )
+    # Runtime removals use the same admitted targets as the live transaction.
+    # The private runtime copy is discarded after desired members are published.
     desired.update(
         adapters.stage_project_adapter_targets(
             staging_root / "adapters",
@@ -1372,38 +1383,6 @@ def _stage_global_materialization(
                 f"{target.target_class}/{target.identifier}"
             )
     return desired, messages, dispatch_commands
-
-
-def _prune_staged_global_runtime(
-    config: GlobalConfig,
-    nodes: list[closure.ClosureNode],
-    staged_runtime: Path,
-    *,
-    retained: RetainedGlobalSkills = RetainedGlobalSkills(),
-) -> None:
-    references = _global_runtime_references_for_plan(
-        config,
-        nodes,
-        retained=retained,
-    )
-    if not shims.require_real_managed_dir(
-        staged_runtime,
-        label="Runtime directory",
-        allow_missing=True,
-    ):
-        return
-    for skill_dir in list(staged_runtime.iterdir()):
-        if not skill_dir.is_dir() or skill_dir.is_symlink():
-            continue
-        for commit_dir in list(skill_dir.iterdir()):
-            if (
-                commit_dir.is_dir()
-                and not commit_dir.is_symlink()
-                and (skill_dir.name, commit_dir.name) not in references
-            ):
-                shutil.rmtree(commit_dir)
-        if not any(skill_dir.iterdir()):
-            skill_dir.rmdir()
 
 
 def update(
@@ -1575,8 +1554,16 @@ def _recheck_generation(
         )
 
 
+def _global_consumers_for_plan(csk_home: Path) -> list[Path] | None:
+    """An unknown history protects every runtime while dispatch publishes migration refusals."""
+    try:
+        return consumers.load_consumers(csk_home)
+    except ValueError:
+        return None
+
+
 def _global_generation_probe(
-    config: GlobalConfig,
+    config: GlobalConfig, registered: list[Path] | None,
 ) -> build_planner.FilesystemGenerationProbe:
     csk_home = config.path.parent
     root = global_root(csk_home)
@@ -1587,7 +1574,7 @@ def _global_generation_probe(
     )
     consumer_skill_roots = tuple(
         consumer / ".agents" / "skills"
-        for consumer in consumers.load_consumers(csk_home)
+        for consumer in (registered or ())
     )
     return build_planner.FilesystemGenerationProbe(
         (
@@ -1598,7 +1585,7 @@ def _global_generation_probe(
             root / "env.ps1",
             root / "env.sh",
             csk_home / "hybrid" / "skills",
-            consumers.registry_path(csk_home),
+            *((consumers.registry_path(csk_home),) if registered is not None else ()),
             *project_skill_roots,
             *consumer_skill_roots,
             csk_home / "audit",
