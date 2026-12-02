@@ -2168,7 +2168,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     if args.all:
         if args.target is not None or args.global_scope:
             raise ValueError("--all cannot be combined with a project target or --global")
-        reports = audit_runner.audit_projects(cfg, alias=None, errors=errors) + audit_runner.audit_global(cfg, errors=errors)
+        reports = audit_runner.audit_all(cfg, errors=errors)
     elif args.global_scope:
         if getattr(args, "target", None) is not None or getattr(args, "all", False):
             raise ValueError("--global cannot be combined with a project target or --all")

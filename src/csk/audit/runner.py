@@ -1,19 +1,50 @@
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from collections.abc import Iterator
 from pathlib import Path
 import tempfile
 
 from .. import config as config_module
-from .. import git_admission, global_install, installer, manifest
+from .. import closure, git_admission, git_ops, global_install, hashing, installer, manifest, skillspec, snapshot
 from ..builds import toolchain
 from ..config import GlobalConfig, ProjectConfig
-from ..sources import modes, publish, repository_policy, transport
+from ..sources import diagnostics, modes, publish, repository_policy, transport
+from ..sources.errors import sanitize_credentials
+from ..terminal import terminal_text
+from .backends.base import AuditBackendError
 from .pipeline import AuditInputTooLarge, AuditReport, audit_plans
 
 
 class AuditError(Exception):
     pass
+
+
+@contextmanager
+def _collect_scope_error(scope: str, errors: list[str]) -> Iterator[None]:
+    try:
+        yield
+    except (
+        AuditError, AuditBackendError, closure.ClosureError, config_module.ConfigError,
+        git_admission.GitAdmissionError, git_ops.GitError, global_install.GlobalInstallError,
+        hashing.HashingError, installer.InstallError, manifest.ManifestError,
+        skillspec.SkillSpecError, snapshot.SnapshotError, OSError, ValueError,
+    ) as exc:
+        detail = diagnostics.format_exception(exc) or diagnostics.format_transport_exception(exc)
+        if detail is None:
+            detail = terminal_text(sanitize_credentials(installer.failure_text(exc)))
+        errors.append(f"{terminal_text(scope)}: {detail}")
+
+
+def audit_all(config: GlobalConfig, *, errors: list[str]) -> tuple[AuditReport, ...]:
+    """Keep every completed scope when another scope cannot resolve or audit its inputs."""
+    reports: list[AuditReport] = []
+    for project in config.projects.values():
+        with _collect_scope_error(project.alias, errors):
+            reports.extend(audit_project(config, project, errors=errors))
+    with _collect_scope_error("global", errors):
+        reports.extend(audit_global(config, errors=errors))
+    return tuple(reports)
 
 
 def audit_projects(config: GlobalConfig, *, alias: str | None = None, errors: list[str] | None = None) -> tuple[AuditReport, ...]:

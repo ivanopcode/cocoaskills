@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from conftest import make_config, make_project, make_skill_repo, write_skillfile
-from csk import cli, config, gc, gitignore_gate, hybrid, manifest
+from csk import cli, config, gc, gitignore_gate, global_install, hybrid, manifest
 from csk.audit.source_policy import SourcePolicy
 
 
@@ -192,3 +192,42 @@ def test_install_dry_run_with_dev_substitution_preserves_exclude(tmp_path, monke
     assert cli.main(["install", "app"]) == 0
     assert (project / ".agents" / "skills" / "sample").is_dir()
     assert b"/.agents/" in target.read_bytes() and b"/Skillfile.dev.json" in target.read_bytes()
+
+
+@pytest.mark.parametrize("bad_scope", ["project", "global"])
+def test_all_retains_success_for_a_later_invalid_git_ref(tmp_path, monkeypatch, capsys, bad_scope):
+    # A missing local tag in another scope must preserve the good project's machine-readable report.
+    project = make_project(tmp_path / "first")
+    home = tmp_path / "home"
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    make_skill_repo(skills, "sample", {}, tag="v1")
+    cfg = make_config(home, skills, project)
+    global_root = global_install.global_root(home)
+    global_root.mkdir(parents=True)
+    good = {"schema_version": 1, "skills": [{"name": "sample", "tag": "v1"}]}
+    bad = {"schema_version": 1, "skills": [{"name": "sample", "tag": "absent"}]}
+    write_skillfile(project, good)
+    if bad_scope == "project":
+        second = make_project(tmp_path / "second")
+        write_skillfile(second, bad)
+        cfg = replace(cfg, projects={**cfg.projects, "another": config.ProjectConfig("another", second)})
+        write_skillfile(global_root, {"schema_version": 1, "skills": []})
+    else:
+        write_skillfile(global_root, bad)
+    config.save_config(cfg)
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    assert cli.main(["audit", "--all", "--json"]) == cli.EXIT_CONFIG
+    capture = capsys.readouterr()
+    assert capture.out, capture.err
+    data = json.loads(capture.out)
+    assert [(r["scope"], r["skill"]) for r in data["reports"]] == [("app", "sample")]
+    expected_scope = "another" if bad_scope == "project" else "global"
+    assert len(data["errors"]) == 1
+    assert data["errors"][0].startswith(expected_scope + ":")
+    assert "absent" in data["errors"][0]
+    # The same direct single-scope failure still uses its existing stderr/exit contract.
+    flags = ["another"] if bad_scope == "project" else ["--global"]
+    assert cli.main(["audit", *flags, "--json"]) == cli.EXIT_CONFIG
+    direct = capsys.readouterr()
+    assert direct.out == "" and "absent" in direct.err

@@ -1666,7 +1666,15 @@ def test_unmanaged_nonmember_sibling_survives_install(
     fault = _EngineFault(monkeypatch)
     result = _install(cfg)
     assert result.status == "failed" and result.errors[0].startswith("source_ownership_unproven:")
-    assert all(node.relative_to(project).as_posix() in result.errors[0] for node in before)
+    # Each unowned path identifies its own repair, without exposing marker contents.
+    expected_reason = {
+        "no-marker": "missing marker",
+        "foreign-marker": "marker name mismatch",
+        "garbage-marker": "invalid marker JSON",
+    }[shape]
+    assert f".agents/skills/unrelated ({expected_reason})" in result.errors[0]
+    assert ".agents/skills/second (missing marker)" in result.errors[0]
+    assert "not-a-marker" not in result.errors[0]
     assert all(digest_path(node) == digest for node, digest in before.items())
     assert (sibling / "nested" / "keep.txt").read_text(encoding="utf-8") == "keep\n"
     assert not any(identifier.startswith("context/project/") for _, _, identifier in fault.calls)
