@@ -631,6 +631,8 @@ def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]
         raise GitAdmissionError(
             IDENTITY_INVALID, "SSH authentication material must be absolute"
         )
+    if identity is not None:
+        _validate_ssh_literal_path(identity)
     if identity is not None and agent_socket is not None:
         # The agent holds the private key, and the identity pins which agent key
         # is offered.  Without the pin a populated agent walks every loaded key

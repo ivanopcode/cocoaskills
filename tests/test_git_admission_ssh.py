@@ -218,9 +218,9 @@ def test_openssh_preserves_operator_path_values(tmp_path: Path, directory: str) 
 
 
 @pytest.mark.parametrize("token", ["%h", "${HOME}"])
-@pytest.mark.parametrize("field", ["agent_socket", "known_hosts", "empty_known_hosts"])
+@pytest.mark.parametrize("field", ["agent_socket", "known_hosts", "empty_known_hosts", "identity"])
 def test_ssh_command_refuses_expandable_paths(tmp_path: Path, token: str, field: str) -> None:
-    # Pinned -o values refuse token expansion before SSH runs or any files change.
+    # Pinned trust, identity and agent paths refuse expansion before SSH runs.
     from dataclasses import replace
 
     root = tmp_path.resolve()
