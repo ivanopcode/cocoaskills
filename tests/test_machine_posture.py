@@ -366,6 +366,9 @@ def test_status_via_home_alias(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "approved"
     state = home / hook_trust.STATE_FILE
     saved = state.read_bytes()
+    path.unlink()
+    assert cli.main(["status", "demo", "--check", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "shell_hook_env_changed"
     monkeypatch.setenv("CSK_CONFIG", str(alias / "config.json"))
     assert cli.main(["status", "demo", "--check"]) == 2
     assert "unsafe shell-hook approval directory" in capsys.readouterr().err
