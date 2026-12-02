@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reviewed manager compatibility across the released and candidate conformance suites.
+
 - Documented package compatibility for schema 10. Skill validation currently reports
   `skill.spec_invalid` for this schema, including packages without tool requirements.
 
