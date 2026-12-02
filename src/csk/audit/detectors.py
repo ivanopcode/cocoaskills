@@ -91,7 +91,7 @@ def _file_findings(rel_path: str, text: str, capabilities: CapabilityManifest, m
     yield from secrets
     if any(f.id == 'static.opaque.finding-limit' for f in secrets):
         return
-    python_source = Path(rel_path).suffix.lower() in {'.py', '.pyw', '.pyi'} or re.match(r'#![^\n]*\bpython[0-9.]*\b', text) is not None
+    python_source = Path(rel_path).suffix.lower() in {'.py', '.pyw', '.pyi'} or re.match(r'#![^\n]*\bpythonw?(?:[0-9]+(?:\.[0-9]+)*)?\b', text) is not None
     tree = _parse_python(text) if python_source else None
     for finding in chain(_detect_curl_pipe(rel_path, text), _detect_python_shell_true(rel_path, text),
                          _detect_network_urls(rel_path, text, capabilities),
@@ -170,7 +170,7 @@ def _detect_curl_pipe(rel_path: str, text: str) -> Iterable[Finding]:
         end = segment.end()
         if end == len(text) or text[end] != '|':
             continue
-        target = re.compile(r"\s*(?:sh|bash|zsh|python)\b").match(text, end + 1)
+        target = re.compile(r"\s*(?:sh|bash|zsh|pythonw?(?:[0-9]+(?:\.[0-9]+)*(?![\w.-]))?)\b").match(text, end + 1)
         source = re.search(r"\b(?:curl|wget)\b", segment.group())
         if target and source:
             start = segment.start() + source.start()

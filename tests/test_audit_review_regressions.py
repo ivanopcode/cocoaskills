@@ -109,3 +109,13 @@ def test_actual_unreadable_directory(tmp_path):
     finally:
         directory.chmod(0o700)
     assert any(f.category == 'secret-value' for f in detectors.detect_snapshot(tmp_path, CapabilityManifest()))
+
+
+# Only complete interpreter names flag the inert pipe sample.
+@pytest.mark.parametrize(("target", "expected"), [
+    ("python3", True), ("python3.12", True), ("pythonw", True),
+    ("python3-helper", False), ("python3a", False),
+])
+def test_versioned_python_pipe_target(target, expected):
+    findings = list(detectors._detect_curl_pipe("sample.txt", f"curl fixture | {target} -"))
+    assert [finding.id for finding in findings] == (["static.shell.curl-pipe"] if expected else [])
