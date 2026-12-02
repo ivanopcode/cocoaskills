@@ -121,7 +121,7 @@ def _read_posix(path: Path, *, protected: bool) -> bytes:
                 raise ValueError(f"unsafe shell-hook approval file: {path}")
             if info.st_size > protocol_json.MAX_INPUT_BYTES:
                 raise ValueError(f"shell-hook input exceeds size limit: {path}")
-            data = stream.read(info.st_size + 1)
+            data = protocol_json._read_bounded(stream, info.st_size)
             after = os.fstat(stream.fileno())
             if (len(data) != info.st_size or after.st_ctime_ns != info.st_ctime_ns
                     or not os.path.samestat(info, os.stat(path.name, dir_fd=directory, follow_symlinks=False))):

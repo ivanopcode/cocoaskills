@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 
 import pytest
 
@@ -117,6 +119,56 @@ def test_approval_lifecycle_and_status(tmp_path, monkeypatch, capsys):
     assert cli.main(["hook", "revoke", str(path)]) == 0
     assert "No approval to revoke" in capsys.readouterr().out
     assert hook_trust.records(home) == {}
+
+
+# A stable multi-chunk hook is approved for its exact bytes. A racing edit cannot create a grant.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor reader")
+@pytest.mark.parametrize("change", ["stable", "grow", "truncate", "replace"])
+def test_hook_approve_bounded_read(tmp_path, monkeypatch, capsys, change):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    content = b"# fixture\n" * 8000
+    path.write_bytes(content)
+    opened = path.stat()
+    original_fdopen = os.fdopen
+    requests = []
+
+    def observed_fdopen(fd, mode="r", *args, **kwargs):
+        stream = original_fdopen(fd, mode, *args, **kwargs)
+        if mode == "rb" and os.path.samestat(os.fstat(fd), opened):
+            read = stream.read
+
+            def read_chunk(size):
+                requests.append(size)
+                chunk = read(min(size, 8192))
+                if len(requests) == 1:
+                    if change == "grow":
+                        with path.open("ab") as output:
+                            output.write(b"X")
+                    elif change == "truncate":
+                        path.write_bytes(b"")
+                    elif change == "replace":
+                        other = tmp_path / "replacement"
+                        other.write_bytes(content)
+                        other.replace(path)
+                return chunk
+
+            stream.read = read_chunk
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", observed_fdopen)
+        code = cli.main(["hook", "approve", str(path)])
+    assert requests and all(0 < size <= 64 * 1024 for size in requests)
+    if change == "stable":
+        assert code == 0, capsys.readouterr()
+        observed = hook_trust.inspect_file(home, path)
+        assert observed.data == content and observed.diagnostic is None
+        assert observed.record.sha256 == hashlib.sha256(content).hexdigest()
+    else:
+        assert code == 2
+        assert "shell-hook input changed during read" in capsys.readouterr().err
+        assert not (home / hook_trust.STATE_FILE).exists()
 
 
 # A project-local registry cannot authorize anything; a linked registry is refused without mutation.
