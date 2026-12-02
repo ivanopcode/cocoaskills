@@ -472,6 +472,8 @@ Local targets are keyed by canonical project identity in `<config-dir>/state/mcp
 
 An unfinished transaction makes a migration retry refuse with `transaction_recovery_required` before publishing anything. Complete recovery with `csk install`, or abandon an uncommitted publication with `csk recover --rollback ID`, then retry the migration. The retry reads fresh Skillfile and local-state preimages and checks them again under the publication locks. All Skillfile writers reject unknown, empty or duplicate environment selectors with `mcp_declaration_invalid` before writes.
 
+During recovery, csk checks each journal under the manager-home lock. A failed journal retains its sidecars and reports its ID; independent journals can finish. For a deleted Git worktree, csk abandons an unfinished publication when both the recorded project and Git common directory are provably absent. It rolls back surviving destinations using their recorded preimages. After commit it finishes cleanup while preserving surviving published files. A shared common directory that still exists, a replacement, a link, or an unreadable ancestor requires operator intervention. Preserve the journal and sidecars, restore or remount the original directories at the paths shown in the diagnostic, then rerun `csk install`. To abandon a publication that has not committed, use `csk recover --rollback TRANSACTION_ID`.
+
 ### csk update
 
 Выполняет подтягивание git-источников для каждого репозитория скиллов в каталоге `skills_root`.
