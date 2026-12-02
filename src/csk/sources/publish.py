@@ -95,6 +95,7 @@ from ..transactions import (
     digest_path,
     digest_target,
     shared_block_digest,
+    is_preparing_cleanup,
     _target_digest,
     _target_digest_recognizing_thaw,
 )
@@ -2784,12 +2785,38 @@ def make_publication_hook() -> PreWriteHook:
             elif kind in {_RECHECK_GIT_EXCLUDE, "git-common-exclude-block"}:
                 root = _payload_str(payload, "root", subject=subject)
                 project = _payload_str(payload, "project", subject=subject)
-                if gitignore_gate.ignore_path(Path(project), "exclude") != Path(root) / "info/exclude":
+                # A vanished consumer cannot identify its Git common directory.
+                # During private staging cleanup only, rediscover it from the
+                # recorded real Git directory and verify both frozen identities.
+                discovery = Path(project)
+                detached_cleanup = False
+                if is_preparing_cleanup(target):
+                    try:
+                        discovery.lstat()
+                    except FileNotFoundError:
+                        discovery = Path(root)
+                        detached_cleanup = True
+                expected_path = Path(root) / "info/exclude"
+                try:
+                    discovered_path = gitignore_gate.ignore_path(discovery, "exclude")
+                except gitignore_gate.GitignoreError as exc:
+                    if detached_cleanup:
+                        raise SourceError(
+                            CODE_OUTPUT_OVERLAP,
+                            "Cannot prove the Git exclude staging boundary after the project disappeared; "
+                            "restore the original Git common directory before retrying recovery",
+                        ) from exc
+                    raise
+                if Path(target.live_path) != expected_path or discovered_path != expected_path:
                     raise SourceError(CODE_OUTPUT_OVERLAP, "Git common directory changed during publication")
                 common_stat = _stat_identity(root, subject=subject)
                 if [(common_stat.st_dev, common_stat.st_ino)] != _payload_identities(payload, "root_identity", subject=subject):
                     raise SourceError(CODE_OUTPUT_OVERLAP, "Git common directory identity changed during publication")
                 _hook_verify_ancestors(root, ["info"], _payload_identities(payload, "ancestors", subject=subject), subject=subject)
+                if detached_cleanup:
+                    # The engine authenticates each recorded staging sidecar
+                    # before removal. No step writes or adopts the live block.
+                    return
                 gitignore_gate._exclude_bytes(Path(root) / "info/exclude")
                 if kind == "git-common-exclude-block":
                     if gitignore_gate.project_key(Path(project)) != payload["block_key"]:
@@ -2989,7 +3016,7 @@ def digest_live_targets(
     return digests
 
 
-def preflight_live_parents(paths: tuple[Path, ...]) -> None:
+def preflight_live_parents(paths: tuple[Path, ...], *, roots: tuple[Path, ...]) -> None:
     """Refuse detectable parent failures without creating directories.
 
     This is an early readiness check, not authority for a later write. The
@@ -3012,7 +3039,9 @@ def preflight_live_parents(paths: tuple[Path, ...]) -> None:
             if not os.access(parent, access) or (needs_write and not info.st_mode & 0o222):
                 raise SourceError(CODE_OUTPUT_OVERLAP, f"Publication parent {parent} is not writable/searchable")
             needs_write = False
-            if parent.parent == parent:
+            # Protected components must remain link-free. Ancestors outside
+            # an admitted project or home can be filesystem aliases (e.g. /tmp).
+            if parent in roots or parent.parent == parent:
                 break
             parent = parent.parent
 
@@ -4907,7 +4936,7 @@ def _plan_and_publish_schema2(
                 readiness_paths.append(mcp_ownership.consent_path(home, mcp_plan.consumer))
             if mcp_plan.edits:
                 readiness_paths.append(mcp_ownership.ledger_path(home, mcp_plan.consumer))
-            preflight_live_parents(tuple(readiness_paths))
+            preflight_live_parents(tuple(readiness_paths), roots=(project_path, home))
 
         external_outputs, external_messages = publish_schema2_external_builds(
             config,

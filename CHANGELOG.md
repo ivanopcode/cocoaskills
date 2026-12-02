@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   collection continues to preserve it. External repository SSH accepts POSIX agent
   socket and known-hosts paths containing spaces.
 
+- Publish Skillfile and project ignore edits atomically and refuse linked files.
+  Selective global installation stops when an unselected marker cannot be read.
+  Publication accepts a stable alias above an admitted project or manager home.
+  Preparing transactions can discard private Git exclude staging after a consumer
+  disappears if the recorded Git common directory still proves its identity.
+
 ## [0.24.1] - 2026-12-01
 
 ### Fixed

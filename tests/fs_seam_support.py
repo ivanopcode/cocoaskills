@@ -21,6 +21,8 @@ Deliberately NOT seams (stated bounds, each with its reason):
 
 from __future__ import annotations
 
+from typing import Any
+
 import ast
 import contextlib
 import errno
@@ -285,10 +287,10 @@ def fault_at(
         if op == "read_bytes":
             original_bounded = protocol_json.read_bytes
 
-            def bounded_fault(path: Path) -> bytes:
+            def bounded_fault(path: Path, **kwargs: Any) -> bytes:
                 if _matches(path, normalized):
                     _fire()
-                return original_bounded(path)
+                return original_bounded(path, **kwargs)
 
             monkeypatch.setattr(protocol_json, "read_bytes", bounded_fault)
 

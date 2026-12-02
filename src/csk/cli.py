@@ -55,7 +55,7 @@ from .audit import runner as audit_runner
 from .audit import trust as audit_trust
 from .audit.backends import AuditBackendError
 from .audit.model import Decision
-from .locking import GlobalLock, LockError
+from .locking import GlobalLock, LockError, ProjectLock
 from .registry_token import registry_token
 from .tool_paths import resolve_tool
 from .sources import diagnostics as source_diagnostics
@@ -867,7 +867,7 @@ def _add_global_only_argument(parser: argparse.ArgumentParser) -> None:
         help=(
             "restrict the operation to this declared global skill (repeatable); "
             "its required skills still join the closure, every other installed "
-            "skill is left untouched"
+            "skill is left untouched. A present unreadable retained marker stops the operation"
         ),
     )
 
@@ -1144,22 +1144,23 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command in {"add", "remove"}:
         project_root = _resolve_project_root(cfg, args.project)
         apply_command = "install"
-        if args.command == "add":
-            ref_kind, ref = _global_ref_from_args(args)
-            manifest.add_skill_decl(
-                project_root,
-                name=args.name,
-                ref_kind=ref_kind,
-                ref=ref,
-                git=args.git,
-                source=args.source,
-            )
-            print(f"Added skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)} ({terminal_text(project_root / 'Skillfile.json')})")
-        else:
-            updated_manifest = manifest.remove_skill_decl(project_root, args.name)
-            if updated_manifest.schema_version in (2, 3):
-                apply_command = "upgrade"
-            print(f"Removed skill {terminal_text(args.name)} ({terminal_text(project_root / 'Skillfile.json')})")
+        with ProjectLock(cfg.path.parent, project_root):
+            if args.command == "add":
+                ref_kind, ref = _global_ref_from_args(args)
+                manifest.add_skill_decl(
+                    project_root,
+                    name=args.name,
+                    ref_kind=ref_kind,
+                    ref=ref,
+                    git=args.git,
+                    source=args.source,
+                )
+                print(f"Added skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)} ({terminal_text(project_root / 'Skillfile.json')})")
+            else:
+                updated_manifest = manifest.remove_skill_decl(project_root, args.name)
+                if updated_manifest.schema_version in (2, 3):
+                    apply_command = "upgrade"
+                print(f"Removed skill {terminal_text(args.name)} ({terminal_text(project_root / 'Skillfile.json')})")
         print(f"Run 'csk {apply_command}' to apply.")
         return EXIT_OK
 
@@ -1229,28 +1230,31 @@ def _dispatch_global(args: argparse.Namespace) -> int:
     cfg = config.load_config()
     csk_home = cfg.path.parent
     if args.global_command == "init":
-        config.ensure_config_file(cfg)
-        default_agents = cfg.default_agents
-        path = global_install.init(csk_home, default_agents=default_agents)
+        with GlobalLock(csk_home):
+            config.ensure_config_file(cfg)
+            default_agents = cfg.default_agents
+            path = global_install.init(csk_home, default_agents=default_agents)
         print(f"Initialized global CocoaSkills at {terminal_text(path.parent)}")
         return EXIT_OK
     if args.global_command == "add":
         ref_kind, ref = _global_ref_from_args(args)
-        config.ensure_config_file(cfg)
-        global_install.add_decl(
-            csk_home,
-            name=args.name,
-            ref_kind=ref_kind,
-            ref=ref,
-            git=args.git,
-            source=args.source,
-            default_agents=cfg.default_agents,
-        )
+        with GlobalLock(csk_home):
+            config.ensure_config_file(cfg)
+            global_install.add_decl(
+                csk_home,
+                name=args.name,
+                ref_kind=ref_kind,
+                ref=ref,
+                git=args.git,
+                source=args.source,
+                default_agents=cfg.default_agents,
+            )
         print(f"Added global skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)}")
         return EXIT_OK
     if args.global_command == "remove":
-        global_install.remove_decl(csk_home, args.name)
-        config.ensure_config_file(cfg)
+        with GlobalLock(csk_home):
+            global_install.remove_decl(csk_home, args.name)
+            config.ensure_config_file(cfg)
         print(f"Removed global skill {terminal_text(args.name)}")
         return EXIT_OK
     if args.global_command == "list":
@@ -1308,21 +1312,23 @@ def _cmd_hybrid(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     csk_home = cfg.path.parent
     if args.hybrid_command == "add":
         ref_kind, ref = _global_ref_from_args(args)
-        config.ensure_config_file(cfg)
-        hybrid.add_hybrid_decl(
-            csk_home,
-            name=args.name,
-            ref_kind=ref_kind,
-            ref=ref,
-            git=args.git,
-            targets=list(args.target),
-        )
+        with GlobalLock(csk_home):
+            config.ensure_config_file(cfg)
+            hybrid.add_hybrid_decl(
+                csk_home,
+                name=args.name,
+                ref_kind=ref_kind,
+                ref=ref,
+                git=args.git,
+                targets=list(args.target),
+            )
         print(f"Added hybrid skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)} -> {terminal_text(', '.join(args.target))}")
         print("Apply with 'csk install' in a targeted project.")
         return EXIT_OK
     if args.hybrid_command == "remove":
-        hybrid.remove_hybrid_decl(csk_home, args.name)
-        config.ensure_config_file(cfg)
+        with GlobalLock(csk_home):
+            hybrid.remove_hybrid_decl(csk_home, args.name)
+            config.ensure_config_file(cfg)
         print(f"Removed hybrid skill {terminal_text(args.name)}")
         print("Run 'csk install' in previously targeted projects to clean up.")
         return EXIT_OK
@@ -1453,7 +1459,7 @@ def _cmd_config_show() -> int:
     path = config.config_path()
     print(f"Config path: {terminal_text(path)}")
     try:
-        content = protocol_json.read_bytes(path).decode("utf-8")
+        content = protocol_json.read_bytes(path, follow_symlinks=False).decode("utf-8")
         content = content.replace("\r\n", "\n").replace("\r", "\n")
     except FileNotFoundError:
         cfg = config.load_config(path)

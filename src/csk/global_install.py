@@ -130,8 +130,14 @@ def _collect_retained(
     """Read the installed state of every global skill outside the selection."""
 
     skills_root = global_skills_root(csk_home)
-    if not skills_root.exists():
+    try:
+        root_mode = skills_root.lstat().st_mode
+    except FileNotFoundError:
         return RetainedGlobalSkills()
+    except OSError as exc:
+        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: {exc}") from exc
+    if not stat.S_ISDIR(root_mode):
+        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: expected a directory")
     selected = set(selected_names)
     names: set[str] = set()
     context_names: list[str] = []
@@ -140,14 +146,25 @@ def _collect_retained(
     for child in sorted(skills_root.iterdir()):
         if child.name.startswith(".") or child.name in selected:
             continue
-        if not child.is_dir() and not child.is_symlink():
+        child_mode = child.lstat().st_mode
+        if stat.S_ISLNK(child_mode):
+            raise GlobalInstallError(f"Cannot inspect retained global skill through a link: {child}")
+        if not stat.S_ISDIR(child_mode):
             continue
-        # A directory with an unreadable marker is still retained: a selective
-        # run must never delete state it did not resolve.
         names.add(child.name)
-        marker = _read_installed_marker(child / ".csk-install.json")
-        if marker is None:
-            continue
+        marker_path = child / ".csk-install.json"
+        try:
+            try:
+                marker_mode = marker_path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(marker_mode):
+                raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: expected a regular file")
+            marker = install_marker.read_install_marker(protocol_json.read_bytes(marker_path, follow_symlinks=False))
+        except (OSError, install_marker.InstallMarkerError) as exc:
+            raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: {exc}") from exc
+        if marker.name != child.name:
+            raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: skill name mismatch")
         # Schema-2 markers carry a typed package instead of a legacy commit
         # and reference no legacy runtime directory; the skill itself stays
         # retained through names.
@@ -306,9 +323,9 @@ def init(csk_home: Path, *, default_agents: list[str] | None = None) -> Path:
     skills.mkdir(parents=True, exist_ok=True)
     bin_dir.mkdir(parents=True, exist_ok=True)
     env_files.write_global_env_files(csk_home)
-    if not path.exists():
+    if not manifest._skillfile_present(path):
         agents = list(default_agents or DEFAULT_AGENTS)
-        _write_json(path, {"schema_version": 1, "agents": agents, "skills": []})
+        _write_json(path, {"schema_version": 1, "agents": agents, "skills": []}, expected=None)
     return path
 
 
@@ -327,7 +344,7 @@ def add_decl(
     if ref_kind not in {"tag", "branch", "revision"}:
         raise GlobalInstallError("global skill must specify tag, branch, or revision")
     path = init(csk_home, default_agents=default_agents)
-    data = _read_global_payload(path)
+    original, data = _read_global_payload(path)
     skills = data.setdefault("skills", [])
     if not isinstance(skills, list):
         raise GlobalInstallError("Global Skillfile field 'skills' must be a list")
@@ -345,14 +362,14 @@ def add_decl(
     if not replaced:
         skills.append(decl)
     manifest.parse_manifest(data, path, scope="global")
-    _write_json(path, data)
+    _write_json(path, data, expected=original)
 
 
 def remove_decl(csk_home: Path, name: str) -> None:
     path = global_skillfile(csk_home)
     if not path.exists():
         raise GlobalInstallError(f"Global Skillfile not found: {terminal_text(path)}\n  Run 'csk global init' first.")
-    data = _read_global_payload(path)
+    original, data = _read_global_payload(path)
     skillfile_deprecations.require_writable(data)
     skills = data.get("skills")
     if not isinstance(skills, list):
@@ -362,7 +379,7 @@ def remove_decl(csk_home: Path, name: str) -> None:
         raise GlobalInstallError(f"Global skill not declared: {terminal_text(name)}")
     data["skills"] = kept
     manifest.parse_manifest(data, path, scope="global")
-    _write_json(path, data)
+    _write_json(path, data, expected=original)
 
 
 def load_manifest(csk_home: Path) -> manifest.ProjectManifest:
@@ -1608,17 +1625,18 @@ def _plans_with_available_dependencies(
             return available
 
 
-def _read_global_payload(path: Path) -> dict[str, Any]:
+def _read_global_payload(path: Path) -> tuple[bytes, dict[str, Any]]:
     try:
-        data = protocol_json.loads(protocol_json.read_bytes(path))
+        raw = protocol_json.read_bytes(path, follow_symlinks=False)
+        data = protocol_json.loads(raw)
     except protocol_json.ProtocolJSONError as exc:
         raise GlobalInstallError(f"Malformed JSON in global Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     if not isinstance(data, dict):
         raise GlobalInstallError(f"Global Skillfile must contain a JSON object: {terminal_text(path)}")
-    return data
+    return raw, data
 
 
-def _write_json(path: Path, data: dict[str, Any]) -> None:
+def _write_json(path: Path, data: dict[str, Any], *, expected: bytes | None) -> None:
     skillfile_deprecations.require_writable(data)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest._write_skillfile_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n", expected=expected)

@@ -187,6 +187,14 @@ _ACTIVE_RENAME_THAW: ContextVar[tuple[JournalTarget, RenameThawRecord] | None] =
 )
 
 
+_PREPARING_CLEANUP: ContextVar[JournalTarget | None] = ContextVar("_PREPARING_CLEANUP", default=None)
+
+
+def is_preparing_cleanup(target: JournalTarget) -> bool:
+    """This witness is transient and cannot be supplied by an on-disk journal."""
+    return _PREPARING_CLEANUP.get() is target
+
+
 @dataclass
 class Journal:
     schema: str
@@ -649,6 +657,11 @@ class TransactionEngine:
         # All publication paths, including explicit rollback and cleanup,
         # acquire the same validated locks after the home lock, in stable order.
         self._assert_mutation_witness()
+        if journal.phase == "preparing":
+            # No live target has been swapped. Cleanup authenticates the
+            # private staged entries even if the original Git project is gone.
+            yield
+            return
         from . import gitignore_gate
         with ExitStack() as stack:
             for path in sorted({
@@ -2112,7 +2125,11 @@ class TransactionEngine:
         # bogus "removed" states and leak the hidden files). Targets
         # without a payload proceed untouched.
         for target in journal.targets:
-            self._run_pre_write_hook(target)
+            token = _PREPARING_CLEANUP.set(target if journal.phase == "preparing" else None)
+            try:
+                self._run_pre_write_hook(target)
+            finally:
+                _PREPARING_CLEANUP.reset(token)
         path = self._journal_path(journal.transaction_id)
         tomb = self._journal_tomb_path(journal.transaction_id)
         path_exists = _path_exists(path)

@@ -22,9 +22,9 @@ class ProtocolJSONSizeError(ProtocolJSONError, OSError):
     """A document exceeds the read budget; also fits existing I/O refusals."""
 
 
-def _open_regular(path: str, flags: int) -> int:
+def _open_regular(path: str, flags: int, *, follow_symlinks: bool = True) -> int:
     if os.name != "nt":
-        return os.open(path, flags | os.O_NONBLOCK)
+        return os.open(path, flags | os.O_NONBLOCK | (0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0)))
     # Open asynchronously first, reject pipes/devices, then reopen the same
     # disk object synchronously for the CRT. No path lookup races the check.
     import ctypes
@@ -43,7 +43,7 @@ def _open_regular(path: str, flags: int) -> int:
     close = kernel.CloseHandle
     close.argtypes = [ctypes.c_void_p]
     close.restype = ctypes.c_int
-    handle = create(path, 0x80000000, 7, None, 3, 0x40000000, None)
+    handle = create(path, 0x80000000, 7, None, 3, 0x40000000 | (0 if follow_symlinks else 0x00200000), None)
     invalid = ctypes.c_void_p(-1).value
     if handle == invalid:
         raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
@@ -82,9 +82,11 @@ def _read_bounded(stream: BinaryIO, maximum: int) -> bytes:
     return b"".join(chunks)
 
 
-def read_bytes(path: Path, *, maximum: int = MAX_INPUT_BYTES) -> bytes:
+def read_bytes(path: Path, *, maximum: int = MAX_INPUT_BYTES, follow_symlinks: bool = True) -> bytes:
     """Admit regular files without blocking, checking the opened descriptor."""
-    info = path.stat()
+    info = path.stat() if follow_symlinks else path.stat(follow_symlinks=False)
+    if not follow_symlinks and (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError(errno.ELOOP, "linked file refused", str(path))
     if stat.S_ISDIR(info.st_mode):
         code = errno.EACCES if os.name == "nt" else errno.EISDIR
         raise OSError(code, os.strerror(code), str(path))
@@ -95,8 +97,13 @@ def read_bytes(path: Path, *, maximum: int = MAX_INPUT_BYTES) -> bytes:
     virtual_read = getattr(path, "_read_bounded_json", None)
     if virtual_read is not None:
         return cast(bytes, virtual_read(maximum))
-    with io.open(path, "rb", opener=_open_regular) as stream:
+    def opener(name: str, flags: int) -> int:
+        return _open_regular(name, flags, follow_symlinks=follow_symlinks)
+
+    with io.open(path, "rb", opener=_open_regular if follow_symlinks else opener) as stream:
         opened = os.fstat(stream.fileno())
+        if not follow_symlinks and not os.path.samestat(info, opened):
+            raise OSError(errno.EAGAIN, "file changed during read", str(path))
         if not stat.S_ISREG(opened.st_mode):
             raise ProtocolJSONSizeError("JSON input must be a regular file")
         if opened.st_size > maximum:

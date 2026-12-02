@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import git_ops, locking
+from . import git_ops, locking, protocol_json
 from .tool_paths import resolve_tool
 
 
@@ -150,9 +150,38 @@ def write_exclude(path: Path, data: bytes) -> None:
         temporary_path.unlink(missing_ok=True)
 
 
+def _gitignore_state(path: Path) -> tuple[bytes, int] | None:
+    try:
+        try:
+            before = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if stat.S_ISLNK(before.st_mode):
+            raise GitignoreError("Cannot repair a linked .gitignore")
+        if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise GitignoreError(f"Cannot read {path}: expected a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        fd = protocol_json._open_regular(str(path), flags, follow_symlinks=False)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(before, opened) or not stat.S_ISREG(opened.st_mode):
+                raise GitignoreError(f"Cannot read {path}: entry changed during inspection")
+            content = stream.read()
+        return content, stat.S_IMODE(opened.st_mode)
+    except OSError as exc:
+        raise GitignoreError(f"Cannot read {path}: {exc}") from exc
+
+
+def _gitignore_text(state: tuple[bytes, int] | None, path: Path) -> str:
+    try:
+        return state[0].decode("utf-8") if state is not None else ""
+    except UnicodeError as exc:
+        raise GitignoreError(f"Cannot read {path}: invalid UTF-8") from exc
+
+
 def legacy_block(project_root: Path) -> bool:
-    path = project_root / ".gitignore"
-    return path.is_file() and b"# CocoaSkill" in path.read_bytes().splitlines()
+    state = _gitignore_state(project_root / ".gitignore")
+    return state is not None and b"# CocoaSkill" in state[0].splitlines()
 
 
 def effective_mode(project_root: Path, declared: str | None) -> str:
@@ -286,7 +315,8 @@ def ensure_ignored(project_root: Path, entries: list[str], *, fix: bool = False,
 
 
 def append_entries(path: Path, entries: list[str]) -> None:
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    state = _gitignore_state(path)
+    existing = _gitignore_text(state, path)
     lines = set(line.strip() for line in existing.splitlines())
     to_add = [entry for entry in entries if entry not in lines]
     if not to_add:
@@ -294,7 +324,25 @@ def append_entries(path: Path, entries: list[str]) -> None:
     prefix = "" if existing.endswith("\n") or not existing else "\n"
     header = "" if "# CocoaSkill" in lines else "# CocoaSkill\n"
     block = prefix + header + "\n".join(to_add) + "\n"
-    path.write_text(existing + block, encoding="utf-8")
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".csk-gitignore-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write((existing + block).encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.chmod(state[1] if state is not None else 0o644)
+        if _gitignore_state(path) != state:
+            raise GitignoreError(f"Cannot repair {path}: file changed during planning")
+        if state is None:
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
+    except OSError as exc:
+        raise GitignoreError(f"Cannot repair {path}: {exc}") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def is_tracked(project_root: Path, relpath: str) -> bool:
@@ -328,9 +376,7 @@ def plan_ignored(project_root: Path, entries: list[str], *, fix: bool, mode: str
             + ", ".join(missing)
         )
     path = project_root / ".gitignore"
-    if path.is_symlink():
-        raise GitignoreError("Cannot repair a linked .gitignore")
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    existing = _gitignore_text(_gitignore_state(path), path)
     lines = {line.strip() for line in existing.splitlines()}
     # Effective missing entries may already occur before a later negation.
     # Append them last so the proposed root policy actually repairs that case.
