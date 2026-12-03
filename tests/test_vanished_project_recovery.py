@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,19 @@ import pytest
 from conftest import make_project
 from csk import cli, gitignore_gate, locking, transactions
 from csk.sources import publish
+from csk.sources.publish import _identity_pairs_to_json
+
+
+def _remove_tree(path):
+    """Delete a test repository. R6: Windows marks Git objects read-only, so clear and retry."""
+    def retry(function, target, _error):
+        os.chmod(target, stat.S_IWRITE)
+        function(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
+    else:
+        shutil.rmtree(path, onerror=retry)
 
 
 class Interrupted(BaseException):
@@ -29,8 +44,9 @@ def _prepare(home, project, desired, stop, *, name="transaction", outside=None, 
             "mcp-gitignore", "exclude", live, desired, transactions.digest_path(live),
             publication_recheck={
                 "kind": "git-common-exclude", "project": str(project), "root": str(common),
-                "root_identity": [[common.stat().st_dev, common.stat().st_ino]],
-                "ancestors": [[parent.stat().st_dev, parent.stat().st_ino]],
+                # R7: wide Windows volume serials are encoded as the product does.
+                "root_identity": _identity_pairs_to_json([(common.stat().st_dev, common.stat().st_ino)]),
+                "ancestors": _identity_pairs_to_json([(parent.stat().st_dev, parent.stat().st_ino)]),
                 "expected_live": transactions.digest_path(live),
                 **(payload_update or {}),
             },
@@ -110,7 +126,7 @@ def test_removed_repository_recovery(tmp_path, point, phase, shared):
     engine = _prepare(home, project, desired, point, outside=outside, shared=shared)
     journal, = engine.journal_root.iterdir()
     assert json.loads(journal.read_bytes())["phase"] == phase
-    shutil.rmtree(project)
+    _remove_tree(project)
     with locking.ManagerHomeLock(home) as guard:
         if point == "journal_tombed":
             engine.recover(guard)
@@ -225,7 +241,7 @@ def test_substituted_project_is_not_the_recorded_one(tmp_path, point):
         with pytest.raises(transactions.TransactionError, match="identity changed"):
             engine.rollback(guard, "transaction")
         assert unchanged() == substituted and journal.is_file()
-        shutil.rmtree(substitute)
+        _remove_tree(substitute)
         original.rename(project)
         engine.recover(guard)
     assert not list(engine.journal_root.iterdir()) and _sidecars(tmp_path) == []
@@ -329,7 +345,7 @@ def test_reappearing_repository_preserves_removal_tomb(tmp_path):
     home, desired = tmp_path / "manager", tmp_path / "desired"
     desired.write_bytes(b"new")
     engine = _prepare(home, project, desired, "prepared")
-    shutil.rmtree(project)
+    _remove_tree(project)
 
     def reappear(point, target):
         if point == "before_journal_unlink":
@@ -474,7 +490,7 @@ def test_malformed_identity_arrays_retain_journal(tmp_path, field, value):
     engine = _prepare(home, project, desired, "prepared", outside=outside, payload_update={field: value})
     record, = engine.journal_root.iterdir()
     original = record.read_bytes()
-    shutil.rmtree(project)
+    _remove_tree(project)
     with locking.ManagerHomeLock(home) as guard:
         with pytest.raises(transactions.TransactionError, match=f"Invalid Git exclude journal {field}"):
             engine.rollback(guard, "transaction")
@@ -491,7 +507,7 @@ def test_project_identity_mismatch_retains_journal(tmp_path):
                       project_identity=str(tmp_path / "another-project"))
     record, = engine.journal_root.iterdir()
     original = record.read_bytes()
-    shutil.rmtree(project)
+    _remove_tree(project)
     with locking.ManagerHomeLock(home) as guard:
         for attempt in (engine.recover, lambda guard: engine.rollback(guard, "transaction")):
             with pytest.raises(transactions.TransactionError) as refused:
@@ -514,7 +530,7 @@ def test_reappearing_project_stops_operator_rollback_between_targets(tmp_path):
     # The outside original sits in its backup; the journal saves "backed_up" only after the emit.
     assert [t["state"] for t in json.loads(record.read_bytes())["targets"]] == ["committed", "pending"]
     assert not outside.exists()
-    shutil.rmtree(project)
+    _remove_tree(project)
 
     def reappear(point, target):
         if point == "after_restore" and target.target_class == "outside":
@@ -543,7 +559,7 @@ def test_operator_rollback_reports_missing_project(tmp_path, monkeypatch, capsys
     desired.write_bytes(b"new")
     engine = _prepare(home, project, desired, point, outside=outside)
     if removed:
-        shutil.rmtree(project)
+        _remove_tree(project)
     monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
     code = cli.main(["recover", "--rollback", "transaction"])
     out, err = capsys.readouterr()
@@ -561,4 +577,27 @@ def test_operator_rollback_reports_missing_project(tmp_path, monkeypatch, capsys
     else:
         assert out.startswith("Unfinished installation rolled back;")
         assert outside.read_bytes() == b"external preimage"
+    assert not list(engine.journal_root.iterdir())
+
+
+# R7: a 64-bit volume serial above the signed range (seen on a Windows runner) is a valid identity
+# when encoded as the product encodes it, and such a journal still relinquishes through the
+# operator rollback. Control: the raw integer is refused at prepare as out of range.
+@pytest.mark.parametrize("encoding", ["product", "raw"])
+def test_wide_volume_serial_in_recorded_identity(tmp_path, encoding):
+    project = make_project(tmp_path)
+    home, desired = tmp_path / "manager", tmp_path / "source"
+    desired.write_bytes(b"new")
+    wide = (2**64 - 5, 7)
+    value = _identity_pairs_to_json([wide]) if encoding == "product" else [list(wide)]
+    if encoding == "raw":
+        with pytest.raises(transactions.TransactionError, match="out-of-range integer"):
+            _prepare(home, project, desired, "prepared", payload_update={"root_identity": value})
+        assert not list((home / "state/transactions/v1").glob("*.json"))
+        return
+    engine = _prepare(home, project, desired, "prepared", payload_update={"root_identity": value})
+    _remove_tree(project)
+    with locking.ManagerHomeLock(home) as guard:
+        outcome = engine.rollback(guard, "transaction")
+    assert outcome.missing_projects == ((str(project), str(project / ".git")),)
     assert not list(engine.journal_root.iterdir())

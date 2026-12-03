@@ -95,8 +95,10 @@ def test_missing_project_does_not_wedge_preparing_journal(tmp_path, explicit_rol
         publication_recheck={
             "kind": "git-common-exclude", "project": str(project),
             "root": str(live.parent.parent),
-            "root_identity": [[live.parent.parent.stat().st_dev, live.parent.parent.stat().st_ino]],
-            "ancestors": [[live.parent.stat().st_dev, live.parent.stat().st_ino]],
+            # R7: wide Windows volume serials are encoded as the product does.
+            "root_identity": publish._identity_pairs_to_json(
+                [(live.parent.parent.stat().st_dev, live.parent.parent.stat().st_ino)]),
+            "ancestors": publish._identity_pairs_to_json([(live.parent.stat().st_dev, live.parent.stat().st_ino)]),
             "expected_live": transactions.digest_path(live),
         },
     )
