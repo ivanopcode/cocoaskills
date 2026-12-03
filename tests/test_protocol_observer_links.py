@@ -8,11 +8,13 @@ from protocol_lifecycle_observations import _install_persistent_mutation_observe
 
 def test_hard_link_observation_preserves_implicit_and_explicit_follow(tmp_path, monkeypatch):
     # The Windows backend accepts the ordinary link but rejects an explicit request to follow links.
-    original = tmp_path / "original"
+    root = tmp_path.resolve(strict=True)
+    original = root / "original"
     original.write_bytes(b"complete")
     link = os.link
     calls = []
     events = []
+
     def windows_link(source, destination, **options):
         calls.append(options)
         if options.get("follow_symlinks") is True:
@@ -21,10 +23,10 @@ def test_hard_link_observation_preserves_implicit_and_explicit_follow(tmp_path, 
 
     monkeypatch.setattr(os, "link", windows_link)
     _install_persistent_mutation_observer(
-        monkeypatch, (tmp_path,), [], on_event=lambda operation, path: events.append((operation, path)),
+        monkeypatch, (root,), [], on_event=lambda operation, path: events.append((operation, path)),
     )
-    published = tmp_path / "published"
-    refused = tmp_path / "refused"
+    published = root / "published"
+    refused = root / "refused"
     os.link(original, published)
     with pytest.raises(NotImplementedError, match="follow_symlinks=True unavailable"):
         os.link(original, refused, follow_symlinks=True)
