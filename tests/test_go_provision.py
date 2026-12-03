@@ -388,6 +388,83 @@ def test_seal_permissions_and_linked_receipt(offline, change, tmp_path):
     assert provision.select(home, allow_download=False) == (launcher, True)
 
 
+def damage_entry(home, pin, launcher, tmp_path, damage):
+    entry = entry_at(home, pin)
+    if damage == "launcher-mode":
+        launcher.chmod(0o700)
+    elif damage == "hard-link":
+        os.link(launcher, tmp_path / "backup-go")
+    elif damage == "empty-entry":
+        entry.rename(tmp_path / "set-aside")
+        entry.mkdir(mode=0o700)
+    else:
+        receipt = entry / provision.RECEIPT
+        receipt.chmod(0o600)
+        receipt.write_text("{}\n")
+        receipt.chmod(0o400)
+    return entry
+
+
+# A damaged sealed entry (mode drift, a hard-link backup, an emptied entry, a changed receipt) is
+# kept for inspection and refuses with its exact path and the repair when nothing else qualifies,
+# even with downloads disabled. Moving the named entry aside is the positive control: the next run
+# publishes a fresh verified copy.
+@pytest.mark.parametrize("damage", ["launcher-mode", "hard-link", "empty-entry", "receipt"])
+def test_damaged_store_entry_names_the_path_to_move(offline, monkeypatch, tmp_path, damage):
+    home, pin, _, downloads = offline
+    launcher, _ = provision.select(home, allow_download=True)
+    entry = damage_entry(home, pin, launcher, tmp_path, damage)
+    for allow in (False, True):
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=allow)
+        assert exc.value.code == "toolchain_provisioning_failed"
+        detail = exc.value.detail
+        assert f"the sealed Go store entry {entry} is damaged" in detail
+        assert f"Stop every csk process that uses this manager home, move {entry} out of {entry.parent}" in detail
+        assert "rerun the csk command" in detail
+    assert entry.is_dir() and downloads == [pin]
+    entry.rename(tmp_path / "quarantine")
+    assert provision.select(home, allow_download=True) == (launcher, True)
+    assert downloads == [pin, pin]
+
+
+# CIP-0040 step 1 alone forbids fallback; a damaged entry is not a verified step-2 root, so a qualified
+# fixed root (step 3) is used with a go_store_unusable diagnostic that names the entry. The damaged
+# entry stays in place and nothing is downloaded.
+@pytest.mark.parametrize("damage", ["launcher-mode", "hard-link", "empty-entry", "receipt"])
+def test_damaged_store_entry_yields_to_a_fixed_root(offline, monkeypatch, tmp_path, capsys, damage):
+    home, pin, _, downloads = offline
+    launcher, _ = provision.select(home, allow_download=True)
+    entry = damage_entry(home, pin, launcher, tmp_path, damage)
+    host = host_tree(tmp_path / "system-go")
+    monkeypatch.setattr(provision, "HOST_ROOTS", (tmp_path / "system-go",))
+    assert provision.select(home, allow_download=True) == (host, False)
+    reported = capsys.readouterr().err
+    assert f"go-v1 go_store_unusable: the sealed Go store entry {entry} is damaged" in reported
+    assert f"Using the fixed Go root {tmp_path / 'system-go'} instead" in reported
+    assert entry.is_dir() and downloads == [pin]
+
+
+# A store directory above the entry that lost its private mode is named with the chmod repair; a
+# fixed root still serves the build, and restoring 0700 restores the sealed selection.
+def test_unprivate_store_directory_names_its_repair(offline, monkeypatch, tmp_path):
+    home, pin, _, downloads = offline
+    launcher, _ = provision.select(home, allow_download=True)
+    store = home / "tools" / "store"
+    store.chmod(0o750)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    assert exc.value.code == "toolchain_provisioning_failed"
+    assert f"the Go store directory {store} is unusable" in exc.value.detail
+    assert f"chmod 700 {store}" in exc.value.detail
+    host = host_tree(tmp_path / "system-go")
+    monkeypatch.setattr(provision, "HOST_ROOTS", (tmp_path / "system-go",))
+    assert provision.select(home, allow_download=True) == (host, False)
+    store.chmod(0o700)
+    assert provision.select(home, allow_download=False) == (launcher, True)
+    assert downloads == [pin]
+
+
 # Read-only entry and private workspace checks persist when the actual builder selects a sealed launcher.
 def test_managed_driver_preserves_probe_boundaries(offline, monkeypatch, tmp_path):
     from dataclasses import replace

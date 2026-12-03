@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at least 1.26.11. Set `CSK_NO_AUTO_TOOLCHAIN=1` to disable downloads.
   A system installation is reused only when no account other than root and the
   current user can write to it or any of its parent directories; otherwise csk
-  reports `go_root_skipped` and continues with the next source.
+  reports `go_root_skipped` and continues with the next source. A damaged stored
+  toolchain is kept, a qualified system installation still serves the build, and
+  the refusal names the exact store entry to move away.
 
 - csk can initialize, install and inspect projects before creating a machine configuration.
   Configuration writes create a validated schema-1 file on first use. The optional

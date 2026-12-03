@@ -186,6 +186,13 @@ def _dir(path: Path, *, private: bool = False) -> None:
         raise ValueError(f"toolchain store must be owned and private: {path}")
 
 
+class StoreUnusable(ValueError):
+    """An existing Go store path failed validation; the message names it and the repair."""
+
+
+_STOP_CSK = "Stop every csk process that uses this manager home"
+
+
 def _store_parent(home: Path, *, create: bool) -> Path | None:
     # Home may be rooted at a system alias, but every manager-owned component is literal.
     path = home
@@ -193,13 +200,21 @@ def _store_parent(home: Path, *, create: bool) -> Path | None:
         _dir(home)
         info = home.lstat()
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            raise ValueError(
-                f"Go provisioning needs an owned manager home without shared write access: {home}"
+            raise StoreUnusable(
+                f"Go provisioning needs an owned manager home without shared write access: {home}. "
+                f"Make {home} a directory owned by you without group or other write access "
+                f"(for example chmod go-w {home}), then rerun the csk command"
             )
     except FileNotFoundError:
         if not create:
             return None
         raise
+    except ValueError as exc:
+        if isinstance(exc, StoreUnusable):
+            raise
+        raise StoreUnusable(
+            f"the manager home {home} cannot hold the Go store ({exc}); make it a real directory"
+        ) from exc
     for part in ("tools", "store", "go", VERSION):
         path /= part
         if create:
@@ -210,6 +225,12 @@ def _store_parent(home: Path, *, create: bool) -> Path | None:
             if create:
                 raise
             return None
+        except (OSError, ValueError) as exc:
+            raise StoreUnusable(
+                f"the Go store directory {path} is unusable ({exc}). {_STOP_CSK}, make {path} "
+                f"a real directory owned by you with mode 0700 (for example chmod 700 {path}), "
+                "then rerun the csk command"
+            ) from exc
     return path
 
 
@@ -230,25 +251,35 @@ def _existing(home: Path, pin: Pin) -> Path | None:
         return None
     entry = parent / pin.platform
     try:
-        _dir(entry, private=True)
+        entry.lstat()
     except FileNotFoundError:
         return None
-    goroot = entry / "go"
-    _dir(goroot, private=True)
-    _dir(goroot / "bin", private=True)
-    launcher = goroot / "bin" / "go"
-    _regular(launcher, mode=0o500)
-    receipt_path = entry / RECEIPT
-    _regular(receipt_path, mode=0o400)
-    raw = protocol_json.read_bytes(
-        receipt_path, maximum=16 << 10, follow_symlinks=False
-    )
-    if protocol_json.loads(raw) != _receipt(pin, _digest_file(launcher)):
-        raise ValueError(
-            "sealed Go receipt or launcher disagrees with its official release pin"
+    try:
+        _dir(entry, private=True)
+        goroot = entry / "go"
+        _dir(goroot, private=True)
+        _dir(goroot / "bin", private=True)
+        launcher = goroot / "bin" / "go"
+        _regular(launcher, mode=0o500)
+        receipt_path = entry / RECEIPT
+        _regular(receipt_path, mode=0o400)
+        raw = protocol_json.read_bytes(
+            receipt_path, maximum=16 << 10, follow_symlinks=False
         )
-    if not os.access(launcher, os.X_OK):
-        raise ValueError("sealed Go launcher is not executable")
+        if protocol_json.loads(raw) != _receipt(pin, _digest_file(launcher)):
+            raise ValueError(
+                "sealed Go receipt or launcher disagrees with its official release pin"
+            )
+        if not os.access(launcher, os.X_OK):
+            raise ValueError("sealed Go launcher is not executable")
+    except (OSError, ValueError) as exc:
+        # csk publishes an entry by renaming a complete verified stage, so a failing
+        # entry was changed from outside. Keep it for inspection and name the repair.
+        raise StoreUnusable(
+            f"the sealed Go store entry {entry} is damaged ({exc}). {_STOP_CSK}, move "
+            f"{entry} out of {parent}, then rerun the csk command; csk then downloads and "
+            "verifies a fresh copy unless CSK_NO_AUTO_TOOLCHAIN disables downloads"
+        ) from exc
     return launcher
 
 
@@ -421,14 +452,28 @@ def select(home: Path, *, allow_download: bool) -> tuple[Path, bool]:
         )
     try:
         physical = _physical_home(home)
-        existing = _existing(physical, pin)
+        # Step 2 of the selection order admits only a verified sealed entry. An
+        # entry that fails verification is not one, so step 3 still applies; it is
+        # never deleted or replaced, so step 4 cannot publish over it.
+        unusable: StoreUnusable | None = None
+        try:
+            existing = _existing(physical, pin)
+        except StoreUnusable as exc:
+            existing, unusable = None, exc
         if existing is not None:
             if _physical_home(home) != physical:
                 raise ValueError("Go provisioning home changed during lookup")
             return existing, True
         host_go = _trusted_host_go()
         if host_go is not None:
+            if unusable is not None:
+                toolchain.note_go_selection(
+                    f"go-v1 go_store_unusable: {terminal_text(unusable)}. Using the fixed Go "
+                    f"root {terminal_text(host_go.parent.parent)} instead"
+                )
             return host_go, False
+        if unusable is not None:
+            raise unusable
         if not allow_download or os.environ.get("CSK_NO_AUTO_TOOLCHAIN") == "1":
             raise toolchain.ToolchainError(
                 "go_toolchain_missing", "no sealed or compatible trusted host Go toolchain is available"

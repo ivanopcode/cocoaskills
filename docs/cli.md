@@ -1479,8 +1479,14 @@ installation or a compatible fixed host root. Status and dry runs only inspect e
 explicit installation.
 
 
-A damaged stored receipt or executable stops selection so it can be inspected.
-When all csk processes using that home have stopped, move the affected platform
-directory outside the Go store. The next install can publish a fresh verified copy.
+csk never uses, removes or overwrites a damaged stored entry (a changed receipt or
+launcher, a lost private mode, an extra hard link, missing files). It keeps the entry for
+inspection and continues with the fixed roots; when one of them serves the build, csk
+prints `go-v1 go_store_unusable` naming the entry. Otherwise the build refuses with
+`toolchain_provisioning_failed`, also with downloads disabled, and the message names the
+exact entry, for example `<csk-home>/tools/store/go/1.27.4/darwin-arm64`. When all csk
+processes using that home have stopped, move that directory out of the Go store and rerun
+the command; it publishes a fresh verified copy. A store directory above the entry that
+lost its owner-only `0700` mode is named the same way with the `chmod 700` repair.
 A private `.csk-go-*` staging directory from an interrupted process can also be
 removed after confirming that no install is running.
