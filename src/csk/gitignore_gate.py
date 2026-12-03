@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import stat
@@ -166,7 +167,7 @@ def write_exclude(path: Path, data: bytes, *, expected: bytes | None = None) -> 
             temporary_path.chmod(stat.S_IMODE(previous.st_mode) if previous is not None else 0o644)
             os.fsync(stream.fileno())
         if revision is None:
-            os.link(temporary_path, path)
+            _publish_new_file(temporary_path, path)
         else:
             if _exclude_bytes(path) != original or not revision.still_at(path):
                 raise ExcludeError("Git info/exclude changed during planning")
@@ -357,6 +358,44 @@ def ensure_ignored(project_root: Path, entries: list[str], *, fix: bool | None =
     )
 
 
+# Hard links are missing on exFAT, FAT, SMB and some FUSE file systems.
+_LINK_UNSUPPORTED = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS})
+
+
+def _publish_new_file(staged: Path, path: Path) -> None:
+    """Publish a complete staged file at a path that must not exist yet.
+
+    A hard link publishes atomically without replacing a concurrent file.
+    Without hard links, create the destination exclusively instead, so a file
+    that appeared meanwhile still refuses (FileExistsError) and is kept.
+    """
+    try:
+        os.link(staged, path)
+        return
+    except OSError as exc:
+        if exc.errno not in _LINK_UNSUPPORTED:
+            raise
+    info = staged.stat()
+    data = staged.read_bytes()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    for name in ("O_NOFOLLOW", "O_BINARY", "O_CLOEXEC"):
+        flags |= getattr(os, name, 0)
+    fd = os.open(path, flags, stat.S_IMODE(info.st_mode))
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, stat.S_IMODE(info.st_mode))
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        # Exclusive creation made this file ours; never leave it partial.
+        path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+
+
 def append_entries(path: Path, entries: list[str]) -> None:
     state = _gitignore_state(path)
     existing = _gitignore_text(state, path)
@@ -387,7 +426,7 @@ def append_entries(path: Path, entries: list[str]) -> None:
         if _gitignore_state(path) != state or (state is not None and not state.revision.still_at(path)):
             raise GitignoreError(f"Cannot repair {path}: file changed during planning")
         if state is None:
-            os.link(temporary, path)
+            _publish_new_file(temporary, path)
         else:
             os.replace(temporary, path)
     except OSError as exc:

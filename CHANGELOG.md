@@ -89,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `csk gc` ignores Finder `.DS_Store` files in the runtime and skill stores and plain files such as a README in a skill store, and says when it skips the snapshot sweep. A linked cache root stays preserved and no longer counts as a failed cleanup.
 
+- Creating a missing Git `info/exclude` or project `.gitignore` works again on file systems without hard links, such as exFAT, FAT, SMB and some FUSE mounts.
+
 - Report configuration read errors consistently and preserve inherited settings across writes.
 
 - The read-only build SSH doctor identifies effective defaults when the optional
