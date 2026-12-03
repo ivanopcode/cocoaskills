@@ -12,6 +12,7 @@ MAX_RECEIPT = 8 * 1024 * 1024
 
 
 def exchange_turn(child: subprocess.Popen[bytes], payload: bytes) -> bytes:
+    require(os.name == "posix", "station_named_pipe_unsupported")
     assert child.stdin is not None and child.stdout is not None
     pending = memoryview(payload)
     output = bytearray()

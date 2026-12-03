@@ -1210,6 +1210,7 @@ def _open_raw_handle(
     creation_disposition: int = _OPEN_EXISTING,
     attributes: int = _FILE_ATTRIBUTE_NORMAL,
     missing: Exception | None = None,
+    share_delete: bool = True,
 ) -> Iterator[_Handle]:
     api = _api()
     flags = (
@@ -1220,7 +1221,7 @@ def _open_raw_handle(
     raw = api.kernel32.CreateFileW(
         _extended_path(path),
         desired_access,
-        _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE,
+        _FILE_SHARE_READ | _FILE_SHARE_WRITE | (_FILE_SHARE_DELETE if share_delete else 0),
         None,
         creation_disposition,
         flags,
@@ -1354,11 +1355,12 @@ def _require_direct_child(parent: _Handle, child: _Handle, name: str) -> None:
 
 
 @contextmanager
-def _open_manager_home(path: Path) -> Iterator[_Handle]:
+def _open_manager_home(path: Path, *, share_delete: bool = True) -> Iterator[_Handle]:
     with _open_raw_handle(
         path,
         desired_access=_READ_CONTROL | _FILE_READ_ATTRIBUTES,
         missing=_MissingState("manager home is absent"),
+        share_delete=share_delete,
     ) as handle:
         if not handle.standard.directory:
             raise _UntrustedState("manager home is not a directory")

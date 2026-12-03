@@ -39,9 +39,13 @@ def _file(tmp, obj):
     return path
 
 
-def _machine(tmp, patch):
+def _machine(tmp, patch, *, provision=False):
     root = tmp / "fixture-machine"
-    root.mkdir(mode=0o700)
+    if provision:
+        from csk.locking import provision_new_manager_home
+        provision_new_manager_home(root)
+    else:
+        root.mkdir(mode=0o700)
     patch.setenv("CSK_CONFIG", str(root / "config.json"))
     patch.setenv("CSK_SYSTEM_CONFIG", str(tmp / "absent-system"))
     return root
@@ -126,14 +130,20 @@ def record_case(cmd, tmp, patch, cap, field, value):
 
 
 def claude_case(cmd, tmp, patch, cap, field, value):
-    _machine(tmp, patch)
+    root = _machine(tmp, patch, provision=cmd[-1] == "set")
     if cmd[-1] == "status":
         assert _json(cap, [*cmd, value]) == {"source": "machine", "environment": value, "state": "absent"}
     else:
         path = _file(tmp, {"BASH_MAX_OUTPUT_LENGTH": value})
         _error(cap, [*cmd, str(path)], "claude_env_value_not_integer: extensions.claude_env")
+        assert not (root / "config.json").exists()
         _file(tmp, {"BASH_MAX_OUTPUT_LENGTH": "256"})
         assert not _call(cap, [*cmd, str(path)]).out
+        if cmd[-1] == "set":
+            settings = json.loads((root / "config.json").read_bytes())
+            assert settings["extensions"]["claude_env"] == {"BASH_MAX_OUTPUT_LENGTH": "256"}
+        else:
+            assert not list(root.iterdir())
     return True
 
 
@@ -163,8 +173,17 @@ def lease_case(cmd, tmp, patch, cap, field, value):
              "list": ["--profile", value]}[op]
     response = _json(cap, [*cmd, *extra], code=2)
     assert (response["operation"], response["code"], response["reason"]) == (op, "usage", "invalid_selector")
-    assert not (root / "state" / "home-leases").exists()
-    assert _json(cap, ["lease", "list", "--profile", "fixture"])["result"] == {"leases": []}
+    assert not list(root.iterdir())
+    argv = ["lease", "list", "--profile", "fixture"]
+    if os.name == "posix":
+        assert _json(cap, argv)["result"] == {"leases": []}
+    else:
+        assert _json(cap, argv, code=1) == {
+            "schema_version": 1, "operation": "list", "ok": False, "exit": 1,
+            "code": "environment_lease_authority_refused", "reason": "authority_unavailable",
+            "result": None, "details": {"lease_id": None, "revision": None, "holders": [], "count": 0},
+        }
+        assert not list(root.iterdir())
     return True
 
 

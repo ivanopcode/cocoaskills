@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 
 import pytest
 
-from csk import cli, config, global_install, installer
+from csk import agent_cli, cli, config, global_install, installer
+from csk.agent_profiles_store import ProfileError
 
 
 # An empty hardened allowlist refuses before project registration, Git work or store creation.
@@ -23,8 +25,22 @@ def test_source_allowlist_precedes_mutation(tmp_path, monkeypatch, capsys, argv)
     monkeypatch.setenv("CSK_CONFIG", str(path))
     monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "system.json"))
     monkeypatch.chdir(tmp_path)
-    assert cli.main(list(argv)) != 0
-    assert "source_allowlist_empty" in capsys.readouterr().err
+    if argv[0] == "profile":
+        # The profile handler enforces posture before its first filesystem operation on every host.
+        args = agent_cli.command_parser("profile").parse_args(argv[1:])
+        with pytest.raises(ProfileError) as refusal:
+            args.agent_handler(args)
+        assert refusal.value.code == "source_allowlist_empty"
+
+    result = cli.main(list(argv))
+    message = capsys.readouterr().err
+    if argv[0] == "profile" and os.name != "posix":
+        # Public dispatch refuses unsupported managed profiles before invoking the handler.
+        assert result == 2
+        assert message.strip() == "environment_platform_unsupported"
+    else:
+        assert result != 0
+        assert "source_allowlist_empty" in message
     assert tuple(home.iterdir()) == (path,)
     assert path.read_bytes() == before
 

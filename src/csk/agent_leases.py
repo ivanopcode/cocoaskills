@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 import re
 import uuid
 from pathlib import Path
@@ -102,33 +103,42 @@ def _identity(path: Path) -> str:
     return hashlib.sha256(f"{path.resolve()}:{info.st_dev}:{info.st_ino}".encode()).hexdigest()
 
 
-def _operation(args: argparse.Namespace, root: Path, lock: ManagerHomeLock) -> tuple[str, dict[str, Any]]:
-    from .agent_env import Payload, _publish, managed_home, resolve_environment
-    from .agent_env_adapters import wire
-
-    TransactionEngine(root).require_recovered(lock)
-    records = read(root)
-    op = args.lease_action
+def _request_holder(args: argparse.Namespace) -> dict[str, Any]:
     for field in ("lease", "request_id", "profile"):
         arg = getattr(args, field, None)
         if arg is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", arg):
             raise Refused("usage", "invalid_selector")
     if getattr(args, "if_revision", 1) < 1:
         raise Refused("usage", "revision_required")
+    if args.lease_action not in {"acquire", "bind"}:
+        return {}
+    try:
+        holder: dict[str, Any] = protocol_json.loads(args.holder)
+        check("holder", holder)
+    except (TypeError, ValueError):
+        raise Refused("usage", "invalid_holder") from None
+    if args.lease_action == "bind" and holder["kind"] != "bound":
+        raise Refused("usage", "invalid_holder")
+    if args.lease_action == "acquire" and (
+        holder["kind"] != "prepared" or args.request_id != holder["request_id"]
+        or not re.fullmatch(r"[0-9a-f]{64}", args.lock_sha256)
+    ):
+        raise Refused("usage", "invalid_holder")
+    return holder
+
+
+def _operation(args: argparse.Namespace, root: Path, lock: ManagerHomeLock, holder: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    from .agent_env import Payload, _publish, managed_home, resolve_environment
+    from .agent_env_adapters import wire
+
+    TransactionEngine(root).require_recovered(lock)
+    records = read(root)
+    op = args.lease_action
     if op == "list":
         rows = [r for r in records.values() if args.env in (None, r["environment"]) and args.profile in (None, r["profile"])]
         return "listed", {"leases": sorted(rows, key=lambda r: r["lease_id"])}
     base = _base(root)
-    if op in {"acquire", "bind"}:
-        try:
-            holder = protocol_json.loads(args.holder)
-            check("holder", holder)
-        except (TypeError, ValueError):
-            raise Refused("usage", "invalid_holder") from None
     if op == "acquire":
-        if (holder["kind"] != "prepared" or args.request_id != holder["request_id"]
-                or not re.fullmatch(r"[0-9a-f]{64}", args.lock_sha256)):
-            raise Refused("usage", "invalid_holder")
         if args.env not in {"claude_code", "codex_cli", "muse"}:
             raise Refused("environment_unknown", "environment_absent")
         row = records.get(args.request_id)
@@ -197,11 +207,14 @@ def _operation(args: argparse.Namespace, root: Path, lock: ManagerHomeLock) -> t
 
 
 def command(args: argparse.Namespace) -> int:
-    root = config.config_path().parent
     response: dict[str, Any] = {"schema_version": 1, "operation": args.lease_action}
     try:
+        holder = _request_holder(args)
+        if os.name != "posix":
+            raise Refused("environment_lease_authority_refused", "authority_unavailable")
+        root = config.config_path().parent
         with ManagerHomeLock(root) as lock:
-            reason, result = _operation(args, root, lock)
+            reason, result = _operation(args, root, lock, holder)
         response.update(ok=True, exit=0, code=None, reason=reason, result=result, details=None)
     except (Refused, ValueError, LockError, OSError) as exc:
         error = exc if isinstance(exc, Refused) else Refused("environment_lease_authority_refused", "authority_unavailable")

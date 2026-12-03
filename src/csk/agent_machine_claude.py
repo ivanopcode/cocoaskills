@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
+import os
 import re
+import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
 from . import config, protocol_json
+from .locking import ManagerHomeLock, provision_new_manager_home
+from .transactions import MutableTarget, TransactionEngine, TransactionPlan, digest_target
 
 KEY = "BASH_MAX_OUTPUT_LENGTH"
 
@@ -48,6 +55,44 @@ def apply(root: Path, env_id: str, child_env: dict[str,str]) -> None:
         child_env.update(declaration(machine.extensions.get("claude_env", {})))
 
 
+@contextmanager
+def _settings_directory(root: Path) -> Iterator[None]:
+    provision_new_manager_home(root)
+    if os.name == "nt":
+        from .builds import cache_windows as native
+        try:
+            # Keep the qualified directory in place while the lock and journal use its path.
+            with native._open_manager_home(root, share_delete=False):
+                yield
+        except (native._MissingState, native._UntrustedState, native._CorruptState) as exc:
+            raise config.ConfigError("config_path_unsafe") from exc
+    else:
+        from .agent_env import _directory
+        _directory(root, root)
+        yield
+
+
+def _publish_settings(path: Path, lock: ManagerHomeLock, edits: dict[Path, bytes]) -> None:
+    if not edits:
+        return
+    root = path.parent
+    engine = TransactionEngine(root)
+    engine.require_recovered(lock)
+    with tempfile.TemporaryDirectory(prefix=".config-stage-", dir=root) as temporary:
+        targets = []
+        for index, (live, data) in enumerate(edits.items()):
+            stage = Path(temporary) / str(index)
+            stage.write_bytes(data)
+            stage.chmod(0o600)
+            targets.append(MutableTarget(
+                "machine-config", live.name, live, stage,
+                expected_preimage_digest=digest_target(live, kind="entry"), kind="entry",
+            ))
+        plan = TransactionPlan("machine-config-" + uuid.uuid4().hex, str(root), tuple(targets))
+        engine.prepare(lock, plan)
+        engine.commit(lock, plan.transaction_id)
+
+
 def action(args: argparse.Namespace) -> int:
     try:
         return _action(args)
@@ -70,10 +115,8 @@ def _action(args: argparse.Namespace) -> int:
         (validate_projection if args.projection else declaration)(raw)
         return 0
     group = declaration(raw)
-    from .locking import ManagerHomeLock
-    from .agent_env import _publish
-    path = config.config_path()
-    with ManagerHomeLock(path.parent) as lock:
+    path = Path(os.path.abspath(config.config_path()))
+    with _settings_directory(path.parent), ManagerHomeLock(path.parent) as lock:
         config.load_config(path, quiet=True)
         if path.is_symlink():
             raise config.ConfigError("config_path_unsafe")
@@ -89,15 +132,17 @@ def _action(args: argparse.Namespace) -> int:
         config.parse_config(doc, path)
         if old is not None and previous != 9:
             backup = path.with_name(path.name + ".schema-" + str(previous) + ".bak")
-            if backup.exists():
-                if protocol_json.read_bytes(backup, follow_symlinks=False) != old:
-                    raise config.ConfigError("config_backup_conflict")
-            else:
+            try:
+                existing_backup = protocol_json.read_bytes(backup, follow_symlinks=False)
+            except FileNotFoundError:
                 edits[backup] = old
+            else:
+                if existing_backup != old:
+                    raise config.ConfigError("config_backup_conflict")
         data = protocol_json.canonical_bytes(doc) + b"\n"
         if data != old:
             edits[path] = data
-        _publish(path.parent, lock, edits)
+        _publish_settings(path, lock, edits)
     return 0
 
 

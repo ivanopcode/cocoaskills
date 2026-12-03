@@ -161,3 +161,88 @@ def test_linux_never_admits_unqualified_keychain(tmp_path, monkeypatch, capsys):
     assert not (cfg.parent/"environments/homes/role/codex_cli").exists()
     assert cli.main(["env","config","set","credential_store",'{"role":{"codex_cli":"file"}}']) == 0
     assert cli.main(["env","resolve","codex_cli","--profile","role","--repair"]) == 0
+
+
+# A machine-only edit atomically upgrades its document and preserves the exact previous bytes.
+def test_machine_upgrade_preserves_backup(tmp_path, monkeypatch, capsys):
+    from csk.locking import provision_new_manager_home
+
+    root = tmp_path / "machine"
+    provision_new_manager_home(root)
+    cfg = root / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(cfg))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "absent-system.json"))
+    old = json.dumps({"schema_version": 1, "skills_root": str(root / "skills"), "projects": {}}, indent=2).encode()
+    cfg.write_bytes(old)
+    budget = tmp_path / "budget.json"
+    budget.write_bytes(b'{"BASH_MAX_OUTPUT_LENGTH":"256"}')
+    backup = cfg.with_name("config.json.schema-1.bak")
+    backup.write_bytes(b"other-backup")
+    argv = ["env", "claude-env", "set", str(budget)]
+    assert cli.main(argv) == 2
+    assert capsys.readouterr().err.strip() == "error: config_backup_conflict"
+    assert cfg.read_bytes() == old and backup.read_bytes() == b"other-backup"
+
+    backup.unlink()
+    assert cli.main(argv) == 0
+    assert backup.read_bytes() == old
+    actual = json.loads(cfg.read_bytes())
+    assert actual["schema_version"] == 9
+    assert actual["extensions"]["claude_env"] == {"BASH_MAX_OUTPUT_LENGTH": "256"}
+    assert not (root / "environments").exists()
+
+
+# Qualify the configured manager home before creating a lock or accepting an idempotent value.
+@pytest.mark.parametrize("already_set", [False, True], ids=["first-write", "unchanged"])
+@pytest.mark.parametrize("unsafe", ["linked", "permissions"])
+def test_machine_set_refuses_unsafe_home_before_lock(tmp_path, monkeypatch, capsys, already_set, unsafe):
+    from csk import protocol_json
+    from csk.locking import provision_new_manager_home
+
+    root = tmp_path / "machine"
+    real = tmp_path / "target" if unsafe == "linked" else root
+    provision_new_manager_home(real)
+    budget = {"BASH_MAX_OUTPUT_LENGTH": "256"}
+    source = tmp_path / "budget"
+    source.write_bytes(protocol_json.canonical_bytes(budget))
+    original = {}
+    if already_set:
+        doc = {"schema_version": 9, "skills_root": str(real / "skills"), "projects": {}, "extensions": {"claude_env": budget}}
+        original["config.json"] = protocol_json.canonical_bytes(doc) + b"\n"
+        (real / "config.json").write_bytes(original["config.json"])
+    if unsafe == "linked":
+        if os.name == "nt":
+            from test_build_cache_windows import _create_junction
+            _create_junction(root, real)
+        else:
+            root.symlink_to(real, target_is_directory=True)
+    elif os.name == "nt":
+        subprocess.run(["icacls", str(real), "/grant", "*S-1-1-0:M"], check=True, capture_output=True)
+    else:
+        real.chmod(0o777)
+    monkeypatch.setenv("CSK_CONFIG", str(root / "config.json"))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "absent-system.json"))
+    assert cli.main(["env", "claude-env", "set", str(source)]) == 2
+    err = capsys.readouterr().err.strip()
+    if os.name == "nt":
+        assert err == "error: config_path_unsafe"
+    elif unsafe == "linked":
+        assert err == "error: environment_write_would_follow_link"
+    else:
+        assert err == f"error: environment_store_untrusted: permissions: {root}"
+    assert {p.name: p.read_bytes() for p in real.iterdir()} == original
+
+
+# First use through a relative config path provisions a private home and replays the exact document.
+def test_machine_set_provisions_relative_home(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CSK_CONFIG", str(Path("relative") / "config.json"))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "absent-system.json"))
+    source = tmp_path / "budget"
+    source.write_bytes(b'{"BASH_MAX_OUTPUT_LENGTH":"256"}')
+    path = tmp_path / "relative" / "config.json"
+    argv = ["env", "claude-env", "set", str(source)]
+    assert cli.main(argv) == 0
+    original = path.read_bytes()
+    assert json.loads(original)["extensions"]["claude_env"] == {"BASH_MAX_OUTPUT_LENGTH": "256"}
+    assert cli.main(argv) == 0 and path.read_bytes() == original

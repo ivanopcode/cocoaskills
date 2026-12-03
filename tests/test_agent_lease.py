@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import time
 import sys
+import zipfile
 
 import pytest
 
@@ -64,3 +65,47 @@ while not Path(os.environ["RELEASE"]).exists(): time.sleep(.02)
             release.touch()
             child.wait(timeout=3)
     assert command(env, *argv, "--check").returncode == 0
+
+
+# Request syntax and the unavailable authority both refuse before reading or creating any manager state.
+@pytest.mark.parametrize(("argv", "exit_code", "code", "reason"), [
+    (["list", "--profile", "bad selector"], 2, "usage", "invalid_selector"),
+    (["bind", "--lease", "fixture", "--if-revision", "1", "--holder", "{}"], 2, "usage", "invalid_holder"),
+    (["release", "--lease", "fixture"], 1, "environment_lease_authority_refused", "authority_unavailable"),
+    (["list", "--profile", "fixture"], 1, "environment_lease_authority_refused", "authority_unavailable"),
+])
+def test_unavailable_external_authority(tmp_path, monkeypatch, capsys, argv, exit_code, code, reason):
+    from types import SimpleNamespace
+    from csk import agent_leases, cli
+
+    root = tmp_path / "manager"
+    monkeypatch.setenv("CSK_CONFIG", str(root / "config.json"))
+    monkeypatch.setattr(agent_leases, "os", SimpleNamespace(name="nt"))
+    assert cli.main(["env", "lease", *argv]) == exit_code
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert json.loads(output.out) == {
+        "schema_version": 1, "operation": argv[0], "ok": False, "exit": exit_code,
+        "code": code, "reason": reason, "result": None,
+        "details": {"lease_id": None, "revision": None, "holders": [], "count": 0},
+    }
+    assert not root.exists()
+
+# A prepared holder is valid on the wire but cannot identify a bound process.
+@pytest.mark.parametrize(("kind", "expected"), [("prepared", "invalid_holder"), ("bound", "authority_unavailable")])
+def test_bind_validates_holder_kind_before_authority(tmp_path, monkeypatch, capsys, kind, expected):
+    from types import SimpleNamespace
+    from csk import agent_leases, cli
+
+    with zipfile.ZipFile(Path(__file__).parent / "fixtures/agent_vectors/corpus.zip") as corpus:
+        pairs = json.loads(corpus.read("home-leases-v1/schema-cases.json"))["pairs"]
+    holder = next(row["positive"] for row in pairs if row["name"] == f"holder-{kind}-missing-kind")
+    root = tmp_path / "machine"
+    monkeypatch.setenv("CSK_CONFIG", str(root / "config.json"))
+    monkeypatch.setattr(agent_leases, "os", SimpleNamespace(name="nt"))
+    rc = cli.main(["env", "lease", "bind", "--lease", "fixture", "--if-revision", "1", "--holder", holder])
+    response = json.loads(capsys.readouterr().out)
+    assert (rc, response["code"], response["reason"]) == (
+        (2, "usage", expected) if kind == "prepared" else (1, "environment_lease_authority_refused", expected)
+    )
+    assert response["result"] is None and not root.exists()
