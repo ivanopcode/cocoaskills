@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -631,3 +632,121 @@ def test_status_reports_each_uninspectable_fragment(tmp_path, monkeypatch, capsy
         assert rows[0]["path"].endswith("/.agents/env.sh")
         assert ("approved_by" in rows[0]) is (state == "shell_hook_env_changed")
         assert f"{state}" in text and "cannot inspect: " in text
+
+
+def _reader_packet(monkeypatch, path, config_path):
+    from csk import shell_hook_reader
+    monkeypatch.setenv("CSK_CONFIG", str(config_path))
+    key, action, notice, _ = shell_hook_reader.decide("posix", "A-warning", str(path)).split(b"\n", 3)
+    return action.decode(), notice.decode()
+
+
+# L1: a project identity failure (LockError, here an unlistable project root
+# that [ -f ] still passes) is an unapproved decision, not a traceback. Control:
+# the same file is decided normally once the root is listable again.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_reader_treats_lock_error_as_unapproved(tmp_path, monkeypatch, capsys):
+    import subprocess
+    import sys
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    project.chmod(0o311)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", str(Path(hook_trust.__file__).with_name("shell_hook_reader.py")),
+             "posix", "A-warning", str(path)],
+            capture_output=True, env=dict(os.environ, CSK_CONFIG=str(home / "config.json")))
+    finally:
+        project.chmod(0o755)
+    assert result.returncode == 0 and result.stderr == b"", result.stderr
+    _, action, notice, _ = result.stdout.split(b"\n", 3)
+    assert action == b"legacy" and notice.startswith(b"csk: shell_hook_env_unapproved: ")
+    assert _reader_packet(monkeypatch, path, home / "config.json") == ("legacy", "")
+
+
+# T1: a manager home inside the project is project data. Its ledger, even one
+# that names the file with the right digest, never authorizes it: the reader and
+# status report it unapproved and hook approve refuses. Control: the same
+# ledger bytes in a home outside the project approve the file.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_manager_home_inside_project_never_authorizes(tmp_path, monkeypatch, capsys):
+    import shutil
+    outside_home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    inside = project / "manager"
+    inside.mkdir(mode=0o700)
+    shutil.copy2(outside_home / "config.json", inside / "config.json")
+    shutil.copy2(outside_home / hook_trust.STATE_FILE, inside / hook_trust.STATE_FILE)
+    (inside / hook_trust.STATE_FILE).chmod(0o600)
+    assert _reader_packet(monkeypatch, path, outside_home / "config.json") == ("legacy", "")
+    action, notice = _reader_packet(monkeypatch, path, inside / "config.json")
+    assert action == "legacy" and notice.startswith("csk: shell_hook_env_unapproved: ")
+    capsys.readouterr()
+    assert cli.main(["status", "demo", "--json"]) == 0
+    row = json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]
+    assert row["state"] == "shell_hook_env_unapproved" and "outside the project" in row["reason"]
+    before = (inside / hook_trust.STATE_FILE).read_bytes()
+    path.write_bytes(b"changed")
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert "outside the project" in capsys.readouterr().err
+    assert (inside / hook_trust.STATE_FILE).read_bytes() == before
+
+
+# T2: on POSIX a group-writable ledger file or approval directory grants
+# nothing; the reader decides unapproved and approve refuses without writing.
+# The protected descriptor reader rejects both on its own. Control: the private
+# ledger in a private home approves and reads.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+@pytest.mark.parametrize("weak", ["ledger-file", "approval-directory"])
+def test_posix_ledger_mode_is_checked(tmp_path, monkeypatch, capsys, weak):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    state = home / hook_trust.STATE_FILE
+    assert hook_trust._read_posix(state, protected=True) == state.read_bytes()
+    assert _reader_packet(monkeypatch, path, home / "config.json") == ("legacy", "")
+    (state if weak == "ledger-file" else home).chmod(0o620 if weak == "ledger-file" else 0o770)
+    with pytest.raises(ValueError, match="unsafe shell-hook approval"):
+        hook_trust._read_posix(state, protected=True)
+    if weak == "ledger-file":
+        # The lstat check in records() refuses the file even before the
+        # descriptor reader runs.
+        with monkeypatch.context() as patch:
+            patch.setattr(hook_trust, "_read_posix", lambda path, protected: path.read_bytes())
+            with pytest.raises(ValueError, match="permits untrusted mutation"):
+                hook_trust.records(home)
+    action, notice = _reader_packet(monkeypatch, path, home / "config.json")
+    assert action == "legacy" and notice.startswith("csk: shell_hook_env_unapproved: ")
+    before = state.read_bytes()
+    capsys.readouterr()
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert "permits untrusted mutation" in capsys.readouterr().err
+    assert state.read_bytes() == before
+
+
+# T4: approve re-reads the fragment under the manager-home lock; bytes that
+# change between the first read and the locked read are refused and nothing is
+# recorded. Control: unchanged bytes are approved through the same lock.
+@pytest.mark.parametrize("change", [False, True])
+def test_hook_approve_rereads_under_lock(tmp_path, monkeypatch, capsys, change):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    original_lock = hook_trust.ManagerHomeLock
+
+    class EditingLock(original_lock):
+        def __enter__(self):
+            held = super().__enter__()
+            if change:
+                path.write_bytes(b"edited while waiting for the lock")
+            return held
+
+    monkeypatch.setattr(hook_trust, "ManagerHomeLock", EditingLock)
+    if change:
+        with pytest.raises(ValueError, match="changed during approval"):
+            hook_trust.mutate(home, path, revoke=False)
+        assert not (home / hook_trust.STATE_FILE).exists()
+    else:
+        record = hook_trust.mutate(home, path, revoke=False)
+        assert record.sha256 == hashlib.sha256(b"original").hexdigest()

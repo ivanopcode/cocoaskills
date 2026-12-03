@@ -15,6 +15,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from csk import config, hook_trust
+from csk.locking import LockError
 from csk.shell_init import powershell_word
 from csk.terminal import shell_word, terminal_text
 
@@ -104,11 +105,12 @@ def decide(shell: str, revision: str, selected: str) -> bytes:
     try:
         info = hook_trust.inspect_file(config.config_path().absolute().parent, candidate)
         return packet(info, shell, revision)
-    except (OSError, ValueError, RuntimeError):
-        # An unreadable, linked or special fragment, or an approval store that
-        # is unsafe or inside the project, cannot establish trust, so the
-        # candidate is unapproved. Revision A still sources it by path
-        # (manager profile 8.1 and 8.5); revision B skips it.
+    except (OSError, ValueError, RuntimeError, LockError):
+        # An unreadable, linked or special fragment, an approval store that is
+        # unsafe or inside the project, or a project identity that cannot be
+        # resolved cannot establish trust, so the candidate is unapproved.
+        # Revision A still sources it by path (manager profile 8.1 and 8.5);
+        # revision B skips it.
         return packet(untrusted(candidate), shell, revision)
 
 

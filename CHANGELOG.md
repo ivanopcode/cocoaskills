@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Status reports machine security posture and the origin of effective settings. Project shell environments can be approved by digest, listed and revoked. Diagnostic commands report permissive posture.
+  The shell hook checks the selected project `.agents/env.sh` or `.agents/env.ps1`
+  against these approvals: it starts the csk interpreter once per project
+  activation and warns once per session with `shell_hook_env_unapproved` or
+  `shell_hook_env_changed` and the `csk hook approve` command. This release
+  (revision `A-warning`) still sources the file by its path. Rerun
+  `csk shell-init --install` after upgrading or moving csk to refresh a cached
+  hook.
 
 - Go-built skills can reuse a trusted system installation or provision the pinned
   Go 1.27.4 release on macOS and Linux (amd64 and arm64). Set `CSK_GO` or
