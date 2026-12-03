@@ -515,6 +515,31 @@ def test_platform_pin_and_unsupported_host(tmp_path, monkeypatch, system, machin
     assert provision.select(home, allow_download=True) == (operator, False) and not home.exists()
 
 
+# Official go1.27.4 archive SHA-256 values from the go.dev release catalog, kept apart from the code table.
+OFFICIAL_GO_1_27_4_SHA256 = {
+    "darwin-amd64": "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43",
+    "darwin-arm64": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4",
+    "linux-amd64": "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840",
+    "linux-arm64": "3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92",
+}
+
+
+# The code's pin table equals the independently held official values exactly, so a typo, a missing
+# platform or an extra platform fails here.
+def test_pinned_digests_match_the_official_catalog():
+    assert provision.VERSION == "1.27.4"
+    assert provision.DIGESTS == OFFICIAL_GO_1_27_4_SHA256
+
+
+# The pinned download passes the go-v1 gate it feeds: its family is tested and its patch is at or above
+# that family's floor, so a later floor or pin change cannot leave csk downloading a refused Go.
+def test_pinned_release_satisfies_its_family_floor():
+    family, patch = provision.VERSION.rsplit(".", 1)
+    assert family in toolchain.TESTED_GO_FAMILIES
+    floor = toolchain.MINIMUM_GO_RELEASES[family]
+    assert floor.startswith(family + ".") and int(patch) >= int(floor.rsplit(".", 1)[1])
+
+
 # The read-only planner suppresses provisioning; an installing planner passes the admitted GOROOT/bin/go onward.
 def test_read_only_planner_does_not_provision(offline, monkeypatch, tmp_path):
     from csk.builds import cache, planner, source
