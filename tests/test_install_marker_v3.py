@@ -12,6 +12,7 @@ from csk import build_repository_pipeline
 from csk.build_repository_pipeline import receipt_input
 from csk.build_repository_pipeline import CompilerIdentity, DeclaredState, EffectiveState, PipelineRequest, Operation
 from csk.build_repository import BuildTarget
+from csk.builds.metadata import derived_artifact_path, derived_cache_artifact_name
 from csk.skillspec import CommandSpec
 from csk.sources.package_identity import LocalSnapshot
 
@@ -213,6 +214,15 @@ def test_external_activation_requires_a_singly_linked_artifact(tmp_path) -> None
         )
 
 
+# Activation runs on the host that built the artifact. A POSIX host checks the owner exec
+# bit; Windows cannot express that bit for a file without an executable suffix, so it
+# activates its own ``.exe`` target under the Windows rules. The exec-bit refusal itself is
+# covered on POSIX by test_build_activation.
+HOST_PLATFORM, HOST_GOOS = (
+    (shims.WINDOWS_PLATFORM, "windows") if os.name == "nt" else (shims.UNIX_PLATFORM, "darwin")
+)
+
+
 @pytest.mark.parametrize("version", [2, 3])
 @pytest.mark.parametrize("change, message", [
     ("receipt", "receipt hash differs from marker"),
@@ -221,17 +231,18 @@ def test_external_activation_requires_a_singly_linked_artifact(tmp_path) -> None
     ("package", "package differs from the installing member"),
 ])
 def test_receipted_activation_integrity(tmp_path, version, change, message):
-    # A matching artifact activates; changing one bound value refuses without changing the cache.
+    # A matching host artifact activates; changing one bound value refuses without changing the cache.
     if change == "package" and version == 2:
         pytest.skip("receipt 2 has no installing-package field")
-    marker = _external_build()
+    relative = derived_artifact_path("golden-tool", goos=HOST_GOOS)
+    marker = replace(_external_build(), artifact_path=relative)
     package = LocalSnapshot("sha256:" + "1" * 64)
     command = CommandSpec("golden-tool", "build", driver=marker.driver,
                           repository=marker.repository, target=marker.descriptor_target)
     body = b"offline fixture"
     digest = "sha256:" + hashlib.sha256(body).hexdigest()
     build = {"schema_version": 2, "driver": marker.driver, "command": command.name,
-             "target": {"goos": "darwin"}}
+             "target": {"goos": HOST_GOOS}}
     wrapped = {"schema_version": 3, "package": package.to_json(), "build": build}
     receipt = protocol_json.canonical_bytes({
         "schema_version": version, "cache_key": marker.cache_key,
@@ -241,12 +252,12 @@ def test_receipted_activation_integrity(tmp_path, version, change, message):
     marker = replace(marker, artifact_sha256=digest,
                      receipt_sha256="sha256:" + hashlib.sha256(receipt).hexdigest())
     store = "artifacts" if version == 2 else "artifacts-v3"
-    path = tmp_path / "external-builds" / store / marker.cache_key[7:] / "artifact"
+    path = tmp_path / "external-builds" / store / marker.cache_key[7:] / derived_cache_artifact_name(relative)
     path.parent.mkdir(parents=True)
     path.write_bytes(body)
     path.chmod(0o500)
     args = dict(csk_home=tmp_path, command=command, receipt_bytes=receipt, artifact_path=path,
-                marker_build=marker, platform_name="unix")
+                marker_build=marker, platform_name=HOST_PLATFORM)
     select = shims.select_external_build_activation
     if version == 3:
         values = {field.name: getattr(marker, field.name) for field in fields(marker)}
@@ -255,7 +266,7 @@ def test_receipted_activation_integrity(tmp_path, version, change, message):
         select = shims.select_external_build_activation_v3
     assert select(**args).artifact_path == path
     if change == "receipt":
-        args["receipt_bytes"] = receipt.replace(b"darwin", b"linux")
+        args["receipt_bytes"] = receipt.replace(HOST_GOOS.encode(), b"linux")
     elif change == "artifact":
         path.chmod(0o700)
         body = b"Offline fixture"
