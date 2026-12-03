@@ -623,16 +623,16 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
         return 0
 
 def command(args: argparse.Namespace) -> int:
-    home = config.config_path().absolute().parent
     op = args.profile_action
+    if op == "generations" and args.generation_action == "inspect-draft":
+        from .agent_generation_evidence import inspect
+        return inspect(args)
+    home = config.config_path().absolute().parent
     if op in ("install", "import", "update"):
         from .agent_profiles_graph import require_profile_install_posture
         require_profile_install_posture(_load_config(home))
     if op in ("install", "import") and args.use or op == "use" and not args.clear:
         _scope(_load_config(home), getattr(args, "env", None))
-    if op == "generations" and args.generation_action == "inspect-draft":
-        from .agent_generation_evidence import inspect
-        return inspect(args)
     if op == "tools":
         from .agent_tool_catalog import stage_archive
         from .agent_profiles_commands import platform_id

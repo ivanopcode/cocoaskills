@@ -50,6 +50,12 @@ def _arguments(path, source, value):
 def _operation(path, tmp_path, monkeypatch, capsys, field, value):
     source = tmp_path / "source"
     args = _arguments(path, source, value)
+    if path == ("profile", "generations", "inspect-draft"):
+        # Pair selection rejects arbitrary names without echoing them as a diagnosis.
+        home = _home(tmp_path, monkeypatch)
+        _refusal([*path, "--pair", value], capsys, "generation_pair_unknown")
+        return not list(home.iterdir())
+
     if os.name != "posix":
         # This closed platform refuses before using paths, opening a runtime or applying a profile.
         home = _home(tmp_path, monkeypatch)
@@ -82,10 +88,6 @@ def _operation(path, tmp_path, monkeypatch, capsys, field, value):
         _refusal(list(path), capsys, "profile_name_invalid")
         return not (home / "environments/profiles/default.json").exists()
 
-    if path == ("profile", "generations", "inspect-draft"):
-        # Pair selection rejects arbitrary names without echoing them as a diagnosis.
-        _refusal([*path, "--pair", value], capsys, "generation_pair_unknown")
-        return not list(home.iterdir())
 
     from csk import agent_profiles
     registry, _, _ = agent_profiles._locations(home, create=True)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -15,12 +16,23 @@ from test_agent_run import command, executable, role
 # A failed trust-root lookup must never execute a PATH-only candidate.
 def test_external_command_resolution(tmp_path, role):
     _, _, env = role
-    executable(tmp_path, "csk-reporter", "import json,sys\nprint(json.dumps(sys.argv[1:]))")
+    args = ["literal argument", "--untouched"]
+    program = "import json,sys; print(json.dumps(sys.argv[1:]))"
+    if os.name == "nt":
+        # A renamed base interpreter supplies a real PE provider for CreateProcess.
+        interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve(strict=True)
+        shutil.copy2(interpreter, tmp_path / "tools/csk-reporter.exe")
+        env["PATH"] = os.pathsep.join((env["PATH"], str(interpreter.parent)))
+        env["PYTHONHOME"] = sys.base_prefix
+        provider_args = ["-c", program, *args]
+    else:
+        executable(tmp_path, "csk-reporter", program)
+        provider_args = args
     blocked = command(env, "reporter", "literal argument", check=False)
     assert blocked.returncode and "subcommand_provider_untrusted" in blocked.stderr and not blocked.stdout
     command(env, "env", "config", "set", "provider_directories", json.dumps([str(tmp_path / "tools")]))
-    allowed = command(env, "reporter", "literal argument", "--untouched")
-    assert json.loads(allowed.stdout) == ["literal argument", "--untouched"]
+    allowed = command(env, "reporter", *provider_args)
+    assert json.loads(allowed.stdout) == args
 
 
 # A noninteractive login leaves the home absent. The attended fake vendor gets only its managed target.

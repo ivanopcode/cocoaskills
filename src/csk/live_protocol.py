@@ -14,6 +14,7 @@ from .station_store import StationError, require
 
 class Wire:
     def __init__(self, process: subprocess.Popen[bytes]):
+        require(os.name == "posix", "station_named_pipe_unsupported")
         assert process.stdin and process.stdout
         self.output = process.stdout.fileno()
         self.input = process.stdin.fileno()

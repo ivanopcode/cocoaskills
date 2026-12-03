@@ -171,6 +171,12 @@ def test_selected_skill_directory_lock_and_audit(tmp_path,monkeypatch,capsys):
         return git_admission.Snapshot("sha1",kwargs["commit"],captured,b"","")
     monkeypatch.setattr(modes,"acquire_git_commit",fetch)
     cmd=["profile","install","https://"+ctx["source"],"--revision",ctx["commit"]]
+    agent_profiles.validate_profile_lock(expected)
+    if os.name != "posix":
+        assert cli.main(cmd) == 2
+        assert capsys.readouterr().err.strip() == "environment_platform_unsupported"
+        assert not list(home.iterdir())
+        return
     assert cli.main(cmd)==0,capsys.readouterr().err
     data=agent_profiles.load_profile(home,ctx["name"])
     assert data["lock"]==expected

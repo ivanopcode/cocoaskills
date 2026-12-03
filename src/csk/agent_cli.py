@@ -56,7 +56,8 @@ def main(argv: list[str]) -> int:
         if name == "agents":
             _registered_parser(None).print_help()
             return 0
-        if os.name != "posix" and name in {"profile", "run", "station", "mail-mcp"}:
+        inspection = name == "profile" and getattr(args, "generation_action", None) == "inspect-draft"
+        if os.name != "posix" and not inspection and name in {"profile", "run", "station", "mail-mcp"}:
             code = "station_named_pipe_unsupported" if name in {"station", "mail-mcp"} else "environment_platform_unsupported"
             print(code, file=sys.stderr)
             return 2
