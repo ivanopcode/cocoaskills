@@ -3030,6 +3030,12 @@ def _sync_regular(path: Path) -> None:
         os.fsync(handle.fileno())
 
 
+# On Windows (CPython 3.12+) a path stat and a handle stat of one unchanged
+# file can disagree on st_ctime_ns. Compare like with like there by leaving it
+# out; POSIX keeps the full revision.
+_HANDLE_CTIME_UNRELIABLE = os.name == "nt"
+
+
 class FileRevision(NamedTuple):
     device: int
     inode: int
@@ -3045,9 +3051,12 @@ class FileRevision(NamedTuple):
         return cls(info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
+    def _compared(self) -> tuple[int, ...]:
+        return tuple(self)[:-1] if _HANDLE_CTIME_UNRELIABLE else tuple(self)
+
     def still_at(self, path: Path) -> bool:
         try:
-            return self == self.from_stat(path.lstat())
+            return self._compared() == self.from_stat(path.lstat())._compared()
         except FileNotFoundError:
             return False
 

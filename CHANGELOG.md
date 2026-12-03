@@ -77,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A manager home or project below a system or user link, such as macOS `/tmp` and `/var` or Fedora Atomic `/home`, works again for installs and `csk gc`. Links inside the manager home or a project are still refused.
 
+- Windows with Python 3.12 or later no longer reports an unchanged consumer registry, source lock or ignore file as changed while csk reads it.
+
 - Report obstructed user command directories when selecting a fallback.
 
 - Resolve relative hybrid project paths at registration.

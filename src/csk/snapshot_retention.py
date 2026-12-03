@@ -129,6 +129,18 @@ def _state(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns
 
 
+# A path stat and a handle stat of one unchanged file can disagree on
+# st_ctime_ns on Windows (CPython 3.12+); there the size stands in for it.
+_HANDLE_CTIME_UNRELIABLE = os.name == "nt"
+
+
+def _opened_state(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    """State for comparing a path stat with a handle stat of the same file."""
+    if _HANDLE_CTIME_UNRELIABLE:
+        return info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_size
+    return _state(info)
+
+
 def _sizes(root: Path) -> tuple[int, int]:
     allocated = logical = 0
     seen: set[tuple[int, int]] = set()
@@ -253,12 +265,12 @@ def read_reference(path: Path, expected: os.stat_result) -> bytes:
             flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
             fd = os.open(path.name, flags, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
-            if _state(os.fstat(fd)) != _state(expected):
+            if _opened_state(os.fstat(fd)) != _opened_state(expected):
                 raise ValueError(f"reference changed while opening: {path}")
             data = protocol_json._read_bounded(stream, protocol_json.MAX_INPUT_BYTES)
             if len(data) > protocol_json.MAX_INPUT_BYTES:
                 raise ValueError(f"reference is too large: {path}")
-            if _state(os.fstat(fd)) != _state(expected):
+            if _opened_state(os.fstat(fd)) != _opened_state(expected):
                 raise ValueError(f"reference changed while reading: {path}")
         if not directory_chain(path.parent) or _state(path.lstat()) != _state(expected):
             raise ValueError(f"reference moved during reading: {path}")

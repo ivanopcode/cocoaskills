@@ -814,3 +814,46 @@ def test_links_below_trusted_roots_stay_refused(tmp_path, skills_root, monkeypat
     assert "uncertain" in err and "not a real directory" in err, err
     assert code == 0 and dropped.is_dir()
 
+
+class _CtimeSkew:
+    """A stat result whose st_ctime_ns differs, as a Windows path stat may from a handle stat."""
+
+    def __init__(self, info):
+        self._info = info
+
+    def __getattr__(self, name):
+        value = getattr(self._info, name)
+        return value + 1_000 if name == "st_ctime_ns" else value
+
+
+# R4: under the Windows rule (path stat versus handle stat, CPython 3.12+) an unchanged file whose
+# two stats disagree only on st_ctime_ns is still the same reference and the same revision; a
+# rewrite with the same size and a new mtime is still refused. POSIX keeps comparing st_ctime_ns.
+# Limit: the skew is simulated; native Windows runs exercise the real stats in CI.
+@pytest.mark.parametrize("windows_rule", [True, False])
+def test_path_and_handle_stats_compare_like_with_like(tmp_path, monkeypatch, windows_rule):
+    path = tmp_path / "consumers.json"
+    path.write_bytes(b'{"schema_version":1,"consumers":[]}\n')
+    monkeypatch.setattr(retention, "_HANDLE_CTIME_UNRELIABLE", windows_rule)
+    monkeypatch.setattr(transactions, "_HANDLE_CTIME_UNRELIABLE", windows_rule)
+    expected = path.lstat()
+    real_fstat, real_lstat = os.fstat, Path.lstat
+    monkeypatch.setattr(os, "fstat", lambda fd: _CtimeSkew(real_fstat(fd)))
+    if windows_rule:
+        assert retention.read_reference(path, expected) == path.read_bytes()
+    else:
+        with pytest.raises(ValueError, match="changed while opening"):
+            retention.read_reference(path, expected)
+    monkeypatch.setattr(os, "fstat", real_fstat)
+    handle = os.open(path, os.O_RDONLY)
+    try:
+        revision = transactions.FileRevision.from_stat(real_fstat(handle))
+    finally:
+        os.close(handle)
+    monkeypatch.setattr(Path, "lstat", lambda self, *a, **k: _CtimeSkew(real_lstat(self, *a, **k)))
+    assert revision.still_at(path) is windows_rule
+    monkeypatch.setattr(Path, "lstat", real_lstat)
+    os.utime(path, ns=(expected.st_atime_ns, expected.st_mtime_ns + 2_000_000_000))
+    with pytest.raises(ValueError, match="changed while opening"):
+        retention.read_reference(path, expected)
+    assert not revision.still_at(path)
