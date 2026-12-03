@@ -13,3 +13,6 @@ LOGBOOK.md merge=union
 # Native MCP config fixtures are golden byte inputs; CRLF conversion would
 # corrupt the LF goldens and the derived CRLF variants on Windows checkouts.
 tests/fixtures/mcp/native/* text eol=lf
+# Released project env templates are digest-pinned byte fixtures; tests derive
+# the CRLF variants themselves.
+tests/fixtures/released-env-templates/* -text

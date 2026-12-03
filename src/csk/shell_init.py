@@ -189,14 +189,22 @@ _csk_auto_env() {{
     [ "$_csk_action" != skip ] || return 0
     CSK_OLD_PATH="$PATH"
     export CSK_OLD_PATH
+    # Mark the environment active before sourcing it. zsh runs chpwd hooks for
+    # a cd inside env.sh command substitutions, so setting this afterwards can
+    # recursively source the same file.
     CSK_ACTIVE_ENV="$env_file"
     export CSK_ACTIVE_ENV
     case "$_csk_action" in
-      generated)
-        CSK_PROJECT_ROOT="$(cd -P -- "${{env_file%/*}}/.." && pwd -P)"
+      legacy) . "$env_file" ;;
+      eval) builtin eval "$_csk_bytes" ;;
+      root-prepend|root-append)
+        CSK_PROJECT_ROOT="$(cd "${{env_file%/*}}/.." && pwd)"
         export CSK_PROJECT_ROOT
-        export PATH="${{PATH:+$PATH:}}$CSK_PROJECT_ROOT/.agents/bin" ;;
-      source) builtin eval "$_csk_bytes" ;;
+        if [ "$_csk_action" = root-prepend ]; then
+          export PATH="$CSK_PROJECT_ROOT/.agents/bin:$PATH"
+        else
+          export PATH="${{PATH:+$PATH:}}$CSK_PROJECT_ROOT/.agents/bin"
+        fi ;;
     esac
   fi
 }}
@@ -276,18 +284,34 @@ function Invoke-CskAutoEnv {{
     if ($packet.action -eq 'skip') {{ return }}
     $env:CSK_OLD_PATH = $env:PATH
     $env:CSK_ACTIVE_ENV = $envFile
-    if ($packet.action -eq 'generated') {{
+    if ($packet.action -eq 'legacy') {{
+      . $envFile
+    }} elseif ($packet.action -eq 'eval') {{
+      try {{
+        $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($packet.data))
+        # PowerShell's own script decoding: a byte order mark wins, otherwise
+        # UTF-8 on PowerShell 7 and the ANSI code page on Windows PowerShell.
+        $decoder = [IO.StreamReader]::new($stream, [Text.Encoding]::Default, $true)
+        try {{ $source = $decoder.ReadToEnd() }} finally {{ $decoder.Dispose() }}
+        $tokens = $null; $parseErrors = $null
+        $tree = [Management.Automation.Language.Parser]::ParseInput($source, $envFile, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors) {{ throw $parseErrors[0].Message }}
+        . ($tree.GetScriptBlock())
+      }} catch {{
+        [Console]::Error.WriteLine("csk: $envFile`: $_")
+      }}
+    }} else {{
       $agents = [IO.Path]::GetDirectoryName($envFile)
-      $env:CSK_PROJECT_ROOT = [IO.Path]::GetDirectoryName($agents)
-      $bin = [IO.Path]::Combine($agents, 'bin')
-      if ($env:PATH) {{ $env:PATH += [IO.Path]::PathSeparator + $bin }} else {{ $env:PATH = $bin }}
-    }} elseif ($packet.action -eq 'source') {{
-      $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($packet.data))
-      $decoder = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true), $true)
-      try {{ $source = $decoder.ReadToEnd() }} finally {{ $decoder.Dispose() }}
-      $tokens = $null; $parseErrors = $null
-      $tree = [Management.Automation.Language.Parser]::ParseInput($source, $envFile, [ref]$tokens, [ref]$parseErrors)
-      . ($tree.GetScriptBlock())
+      $root = [IO.Path]::GetDirectoryName($agents)
+      $env:CSK_PROJECT_ROOT = $root
+      if ($packet.action -eq 'root-append') {{
+        $bin = [IO.Path]::Combine($agents, 'bin')
+        if ($env:PATH) {{ $env:PATH += [IO.Path]::PathSeparator + $bin }} else {{ $env:PATH = $bin }}
+      }} elseif ($packet.action -eq 'root-append-windows') {{
+        if ($env:PATH) {{ $env:PATH = "$env:PATH;$root\\.agents\\bin" }} else {{ $env:PATH = "$root\\.agents\\bin" }}
+      }} else {{
+        $env:PATH = "$root\\.agents\\bin;$env:PATH"
+      }}
     }}
   }}
 }}

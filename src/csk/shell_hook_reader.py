@@ -1,4 +1,4 @@
-"""Transport one inspected project fragment to the interactive shell."""
+"""Report one project fragment's trust decision to the interactive shell."""
 from __future__ import annotations
 
 import base64
@@ -17,14 +17,39 @@ from csk import config, hook_trust
 from csk.shell_init import powershell_word
 from csk.terminal import shell_word, terminal_text
 
-# The previous generated fragments discover their filename from shell metadata.
-# Executing a captured buffer gives them a different origin. Only these exact
-# LF / Windows CRLF versions receive their original root-and-PATH semantics.
-_GENERATED = {
-    "env.sh": {"eb6fa96a335e502c7288097ccb5c7835ca206f1a661a00e964a76495f8c350ed",
-               "dcad61324faeb664b40715b806864d72219cc8e5f14c6c29c7cb77e3edca9e60"},
-    "env.ps1": {"c4b3c001c86cbecce7378767ab6c7ef486b0e0cebebdda61d0897fa72c586b20",
-                "395e68ddc9801c480dfc8750ee4b77fff38e5023b8cf3b2d20204426474e40cd"},
+SHELLS = ("posix", "powershell")
+REVISIONS = ("A-warning", "B-enforcing")
+
+# Every project fragment a released csk generated, keyed by the SHA-256 of its
+# LF bytes and of the CRLF bytes Windows text mode wrote. These fragments find
+# their project through BASH_SOURCE, %N or $MyInvocation, which do not name the
+# file when the inspected bytes are evaluated from a buffer. Revision B
+# therefore applies an approved template itself, with the root and PATH
+# semantics of the release that wrote it. Revision A sources every candidate
+# by its path exactly as earlier hooks did and never needs this table.
+_TEMPLATES = {
+    "posix": {
+        # v0.1.0-v0.6.0: located itself through BASH_SOURCE only; prepends.
+        "5473b46316d9a763ae7679dfb73bdeb3961ad985c2d3b3b5189cc059210c1c32": "root-prepend",
+        "81d0c31f5b2380ea5ca991621259a2cc70e21d365dece739a29fd9b99fefdb4f": "root-prepend",
+        # v0.8.0-v0.18.3: BASH_SOURCE, %N or $0 with dirname; prepends.
+        "04cfca9d460f302130a640919ac3c06ee82db4be253090c4b152e4ed8d5fcc00": "root-prepend",
+        "7d92d421726cea819250b051acd5ca8e4abff2694ddcfcdd657f7ad04360f8c3": "root-prepend",
+        # v0.19.0 and later: appends.
+        "eb6fa96a335e502c7288097ccb5c7835ca206f1a661a00e964a76495f8c350ed": "root-append",
+        "dcad61324faeb664b40715b806864d72219cc8e5f14c6c29c7cb77e3edca9e60": "root-append",
+    },
+    "powershell": {
+        # v0.1.0-v0.18.3: "$root\.agents\bin;$env:PATH".
+        "8d1669cd70829ccbf64ec0df2375c7adb1f3d8b081d1a1f5cfb8c4696ed751da": "root-prepend-windows",
+        "710bc43ffe47c1540b725a50cd2a4ae3fd66d72e6e34b5b4a752a86514c2424e": "root-prepend-windows",
+        # v0.19.0-v0.24.1: "$env:PATH;$root\.agents\bin".
+        "ff0b239d52ef7be6785bd48ce8446c76968afdd80d3a64d40f584e26a44e59d5": "root-append-windows",
+        "b9ae535327b63501d305bb3269b5e692398b6f94fd44a2e8aaaf536f91ac1b86": "root-append-windows",
+        # v0.25.0: the platform path separator and Join-Path.
+        "c4b3c001c86cbecce7378767ab6c7ef486b0e0cebebdda61d0897fa72c586b20": "root-append",
+        "395e68ddc9801c480dfc8750ee4b77fff38e5023b8cf3b2d20204426474e40cd": "root-append",
+    },
 }
 
 
@@ -37,17 +62,21 @@ def _notice(info: hook_trust.Inspection, shell: str) -> str:
     return f"csk: {info.diagnostic}: {shown}. Run csk hook approve {word}"
 
 
+def action_for(info: hook_trust.Inspection, shell: str, revision: str) -> str:
+    """Revision A always sources the file by path; B applies only trusted bytes."""
+    if revision == "A-warning":
+        return "legacy"
+    if info.diagnostic is not None:
+        return "skip"
+    return _TEMPLATES[shell].get(hashlib.sha256(info.data).hexdigest(), "eval")
+
+
 def packet(info: hook_trust.Inspection, shell: str, revision: str) -> bytes:
-    if shell not in {"posix", "powershell"} or revision not in {"A-warning", "B-enforcing"}:
+    if shell not in SHELLS or revision not in REVISIONS:
         raise ValueError("unsupported hook format")
     key = hashlib.sha256(os.fsencode(os.path.normcase(info.path))).hexdigest()
-    if info.diagnostic and revision == "B-enforcing":
-        action = "skip"
-    elif hashlib.sha256(info.data).hexdigest() in _GENERATED[info.path.name]:
-        action = "generated"
-    else:
-        action = "source"
-    data = info.data if action == "source" else b""
+    action = action_for(info, shell, revision)
+    data = info.data if action == "eval" else b""
     notice = _notice(info, shell)
     if shell == "powershell":
         return json.dumps({"key": key, "action": action, "notice": notice,

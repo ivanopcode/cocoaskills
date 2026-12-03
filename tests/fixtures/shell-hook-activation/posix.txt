@@ -13,12 +13,20 @@
     [ "$_csk_action" != skip ] || return 0
     CSK_OLD_PATH="$PATH"
     export CSK_OLD_PATH
+    # Mark the environment active before sourcing it. zsh runs chpwd hooks for
+    # a cd inside env.sh command substitutions, so setting this afterwards can
+    # recursively source the same file.
     CSK_ACTIVE_ENV="$env_file"
     export CSK_ACTIVE_ENV
     case "$_csk_action" in
-      generated)
-        CSK_PROJECT_ROOT="$(cd -P -- "${env_file%/*}/.." && pwd -P)"
+      legacy) . "$env_file" ;;
+      eval) builtin eval "$_csk_bytes" ;;
+      root-prepend|root-append)
+        CSK_PROJECT_ROOT="$(cd "${env_file%/*}/.." && pwd)"
         export CSK_PROJECT_ROOT
-        export PATH="${PATH:+$PATH:}$CSK_PROJECT_ROOT/.agents/bin" ;;
-      source) builtin eval "$_csk_bytes" ;;
+        if [ "$_csk_action" = root-prepend ]; then
+          export PATH="$CSK_PROJECT_ROOT/.agents/bin:$PATH"
+        else
+          export PATH="${PATH:+$PATH:}$CSK_PROJECT_ROOT/.agents/bin"
+        fi ;;
     esac

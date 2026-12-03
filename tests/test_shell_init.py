@@ -388,9 +388,13 @@ def test_hook_revision_activations(tmp_path, shell, revision, state):
         assert str(envfile.resolve()) in result.stderr
 
 
-# A changed source after inspection and an empty project PATH cannot switch the bytes the shell evaluates.
+# Revision B: a source changed after inspection and an empty project PATH cannot
+# switch the bytes the shell evaluates. Revision A keeps the old sourcing by
+# path (manager profile 8.5), so it runs the current bytes, and the next
+# activation reports the change once.
+@pytest.mark.parametrize("revision", ["A-warning", "B-enforcing"])
 @pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
-def test_shell_uses_inspection_buffer_and_fixed_helper(tmp_path, monkeypatch, shell):
+def test_shell_uses_inspection_buffer_and_fixed_helper(tmp_path, monkeypatch, shell, revision):
     from csk import hook_trust
     from csk.terminal import shell_word
 
@@ -411,15 +415,22 @@ def test_shell_uses_inspection_buffer_and_fixed_helper(tmp_path, monkeypatch, sh
         "sys.stdout.buffer.write(shell_hook_reader.packet(info, sys.argv[1], sys.argv[2]))\n", encoding="utf-8")
     quote = (lambda x: "'" + str(x).replace("'", "''") + "'") if shell == "powershell" else shell_word
     monkeypatch.setattr(shell_init, "_reader", lambda _: f"{quote(sys.executable)} -I {quote(helper.as_posix())}")
-    result = _hook_process(shell, tmp_path, project, path_value=str(tmp_path / "absent-tools"))
+    result = _hook_process(shell, tmp_path, project, revision=revision, path_value=str(tmp_path / "absent-tools"))
     assert result.returncode == 0, result.stderr
-    assert [s for s in result.stdout.splitlines() if s in {"first", "second"}] == ["first", "second"]
+    sourced = [s for s in result.stdout.splitlines() if s in {"first", "second"}]
+    if revision == "B-enforcing":
+        assert sourced == ["first"]
+    else:
+        assert sourced == ["second", "second"]
     assert result.stderr.count("shell_hook_env_changed") == 1
 
 
-# Only the exact shipped LF/CRLF legacy templates receive the filename-sensitive compatibility path.
+# Revision A never evaluates a buffer. Revision B applies only the exact
+# released LF/CRLF templates itself; any other trusted bytes are evaluated as
+# inspected, and an untrusted file is skipped.
 @pytest.mark.parametrize("name,format_", [("env.sh", "posix"), ("env.ps1", "powershell")])
 def test_legacy_hook_template_exact_bytes(tmp_path, name, format_):
+    import base64
     import json
     from csk import hook_trust, shell_hook_reader
 
@@ -427,22 +438,27 @@ def test_legacy_hook_template_exact_bytes(tmp_path, name, format_):
     env_files.write_env_files(project)
     path = project / ".agents" / name
     lf = path.read_bytes().replace(b"\r\n", b"\n")
-    for data, expected in [(lf, "generated"), (lf.replace(b"\n", b"\r\n"), "generated"),
-                           (lf.rstrip(b"\n"), "source"), (b"\xef\xbb\xbf" + lf, "source"),
-                           (lf + b"# changed\n\n", "source")]:
-        info = hook_trust.Inspection(path, data, None, None)
-        encoded = shell_hook_reader.packet(info, format_, "A-warning")
+    kind = "root-append"
+    cases = [(lf, kind), (lf.replace(b"\n", b"\r\n"), kind),
+             (lf.rstrip(b"\n"), "eval"), (b"\xef\xbb\xbf" + lf, "eval"), (lf + b"# changed\n\n", "eval")]
+    for (data, b_action), revision, diagnostic in [
+        (case, revision, diagnostic) for case in cases
+        for revision in ("A-warning", "B-enforcing")
+        for diagnostic in (None, "shell_hook_env_unapproved")
+    ]:
+        info = hook_trust.Inspection(path, data, diagnostic, None)
+        expected = "legacy" if revision == "A-warning" else ("skip" if diagnostic else b_action)
+        encoded = shell_hook_reader.packet(info, format_, revision)
         if format_ == "powershell":
-            import base64
             result = json.loads(encoded)
-            assert result["action"] == expected
-            if expected == "source":
-                assert base64.b64decode(result["data"]) == data
+            action, content = result["action"], base64.b64decode(result["data"]) + b"."
+            notice = result["notice"]
         else:
-            _, action, _, content = encoded.split(b"\n", 3)
-            assert action.decode() == expected
-            if expected == "source":
-                assert content == data + b"."
+            _, action_bytes, notice_bytes, content = encoded.split(b"\n", 3)
+            action, notice = action_bytes.decode(), notice_bytes.decode()
+        assert action == expected
+        assert content == (data + b"." if expected == "eval" else b".")
+        assert ("shell_hook_env_unapproved" in notice) is (diagnostic is not None)
 
 
 # Rendering an unusual PowerShell path as one literal argument never inserts controls in the hook or hint.

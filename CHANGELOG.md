@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   230 MB in `<csk-home>/tools/store/go/<version>/` and is never removed
   automatically; to reclaim it, stop csk and delete that directory (see
   `docs/cli.md`).
+- The shell hook warns once per session when the selected project `.agents/env.sh`
+  or `.agents/env.ps1` is unapproved or changed, and still sources it by its path
+  as before. Fragments written by every earlier csk release, LF or CRLF, and
+  edited fragments keep their `CSK_PROJECT_ROOT` and `PATH`.
 
 ### Fixed
 
