@@ -739,3 +739,35 @@ def test_cached_hook_survives_keg_cleanup(tmp_path, monkeypatch, shell, stabiliz
     assert result.stdout.splitlines().count("selected-project") == 2, (result.stdout, result.stderr)
     assert result.stderr.count("shell_hook_env_unapproved") == 1, result.stderr
     assert ("rerun csk shell-init --install" in result.stderr) is not stabilized
+
+
+_PS_ENCODINGS = {
+    "utf8-bom": "﻿Write-Output 'selected-project'\n".encode("utf-8"),
+    "utf16le-bom": "﻿Write-Output 'selected-project'\n".encode("utf-16-le"),
+    "latin1-comment": b"# caf\xe9 is not UTF-8\nWrite-Output 'selected-project'\n",
+}
+
+
+# X2: PowerShell fragments the old hook sourced (a byte order mark, UTF-16, or
+# bytes that are not UTF-8) still activate. Revision A sources them by path, so
+# PowerShell decodes them itself; revision B decodes approved bytes the way
+# PowerShell decodes a script file. Neither throws inside the prompt.
+@pytest.mark.parametrize("revision", ["A-warning", "B-enforcing"])
+@pytest.mark.parametrize("approved", [False, True])
+@pytest.mark.parametrize("encoding", sorted(_PS_ENCODINGS))
+def test_powershell_fragment_encodings_activate(tmp_path, revision, approved, encoding):
+    from csk import hook_trust
+
+    project = tmp_path / "project"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    envfile = agents / "env.ps1"
+    envfile.write_bytes(_PS_ENCODINGS[encoding])
+    if approved:
+        assert hook_trust.mutate(tmp_path / "home", envfile, revoke=False) is not None
+    result = _hook_process("powershell", tmp_path, project, revision=revision)
+    assert result.returncode == 0, result.stderr
+    expected = 2 if revision == "A-warning" or approved else 0
+    assert result.stdout.splitlines().count("selected-project") == expected, (result.stdout, result.stderr)
+    assert "Exception" not in result.stderr and "csk: " + str(envfile) not in result.stderr
+    assert result.stderr.count("shell_hook_env_unapproved") == (0 if approved else 1)
