@@ -313,9 +313,21 @@ def _with_system_config(
     return merged
 
 
+_POSTURE_GATE_KEYS = {"audit-mode": "audit", "registry-policy": "audit", "source-allowlist": "allowed_sources"}
+
+
 def _remember_system_defaults(
     config: GlobalConfig, system_only: set[str],
 ) -> GlobalConfig:
+    # Manager profile section 10: `explicit` means the machine file sets the
+    # knob. A value an unlocked system default supplied fills an absent knob,
+    # so it is reported as a default (`profile`), never as explicit.
+    sources = {
+        gate: source for gate, source in config.posture_sources.items()
+        if source != "explicit" or _POSTURE_GATE_KEYS[gate] not in system_only
+    }
+    if sources != config.posture_sources:
+        config = dataclasses.replace(config, posture_sources=sources)
     # The frozen file format requires all three of these keys on disk.
     optional = system_only - {"schema_version", "skills_root", "projects"}
     if not optional:
@@ -551,8 +563,12 @@ def parse_config(
 
     posture_sources: dict[str, str] = {}
     for member, gate in (("mode", "audit-mode"), ("registry_policy", "registry-policy")):
-        if member in (data.get("audit") or {}):
-            posture_sources[gate] = "lock" if "audit" in locked_keys else "explicit"
+        if "audit" in locked_keys:
+            # A locked audit object replaces the user's object whole, so the
+            # system file pins every member, including one it leaves out.
+            posture_sources[gate] = "lock"
+        elif member in (data.get("audit") or {}):
+            posture_sources[gate] = "explicit"
     if "allowed_sources" in data:
         posture_sources["source-allowlist"] = "lock" if "allowed_sources" in locked_keys else "explicit"
 

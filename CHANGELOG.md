@@ -95,6 +95,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Posture rows report a value that an unlocked system default supplies as
+  `profile`, not `explicit`, and report both audit rows as `lock` when the
+  system file locks `audit`, as the manager profile defines provenance.
+
 - The `security_posture_permissive` warning no longer reads as an instruction
   to add `security_posture` to a schema-1 machine configuration, which made
   every command fail; it names the schema-1 settings instead. A

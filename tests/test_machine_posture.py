@@ -26,16 +26,25 @@ def machine(tmp_path, monkeypatch, user=None, system=None):
     return home, project
 
 
-# U11-p1: defaults, explicit defaults, unlocked inherited settings, and locks have distinct sources.
+# U11-p1 and manager profile section 10 provenance: `explicit` only for knobs the
+# machine file sets; an unlocked system default fills an absent knob and is
+# `profile` (case 3, with and without a machine file); a locked audit object
+# pins every member, including one the system file omits (case 4). A machine
+# value beats an unlocked system default and stays `explicit` (case 5).
 @pytest.mark.parametrize(("user", "system", "audit", "registry", "allowlist"), [
     (None, None, ("advisory", "profile"), ("advisory", "profile"), (0, "profile")),
     ({"audit": {"mode": "advisory"}, "allowed_sources": []}, None,
      ("advisory", "explicit"), ("advisory", "profile"), (0, "explicit")),
     ({}, {"audit": {"registry_policy": "strict"}, "allowed_sources": ["example/repo"]},
-     ("advisory", "profile"), ("strict", "explicit"), (1, "explicit")),
+     ("advisory", "profile"), ("strict", "profile"), (1, "profile")),
     ({"audit": {"mode": "advisory"}}, {"locked": ["audit", "allowed_sources"],
      "audit": {"mode": "strict"}, "allowed_sources": []},
-     ("strict", "lock"), ("advisory", "profile"), (0, "lock")),
+     ("strict", "lock"), ("advisory", "lock"), (0, "lock")),
+    ({"audit": {"registry_policy": "advisory"}, "allowed_sources": ["mine/repo"]},
+     {"audit": {"registry_policy": "strict"}, "allowed_sources": ["example/repo"]},
+     ("advisory", "profile"), ("advisory", "explicit"), (1, "explicit")),
+    (None, {"audit": {"registry_policy": "strict"}, "allowed_sources": ["example/repo"]},
+     ("advisory", "profile"), ("strict", "profile"), (1, "profile")),
 ])
 def test_posture_sources(tmp_path, monkeypatch, user, system, audit, registry, allowlist):
     home, _ = machine(tmp_path, monkeypatch, user, system)
