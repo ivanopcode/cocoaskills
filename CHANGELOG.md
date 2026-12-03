@@ -45,6 +45,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `csk gc` now exits 1 when reading the snapshot or runtime store, or removing an entry, fails, so scripts can detect an unfinished cleanup. Entries retained on purpose (uncertain references or cache boundaries, unexpected files beside a snapshot, a modified runtime tree) only produce warnings and exit 0, as in 0.24.1.
 
+- Publishing a Skillfile, a project `.gitignore` or Git `info/exclude` now refuses when csk cannot keep the file's POSIX owner and group, for example in a group-writable shared repository where another user owns the file. 0.24.1 replaced the file and made the current user its owner.
+
+- `csk init`, `csk add` and `csk remove` share one project lock. The first `csk init` may create that lock file in the manager directory, even before a machine `config.json` exists.
+
+- Strict audit (`audit.mode: strict`) blocks a skill that contains a file larger than 1,000,000 bytes, binary files included, whatever `fail_on` says, because csk cannot scan such a file completely. The default advisory audit only warns.
+
 - Expanded regression coverage for interrupted transactions, external build activation and retention of uncertain runtime and snapshot state.
 
 - **Breaking:** Go builds no longer take `go` from `PATH` or from goenv, asdf or
