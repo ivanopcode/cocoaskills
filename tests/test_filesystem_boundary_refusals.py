@@ -1176,6 +1176,53 @@ def test_platform_sweep_touch_model_aligns_measured_ordinals(monkeypatch):
         )
 
 
+# Proves: on the running interpreter, the dry-run log and the firing log name every
+# no-follow stat ``os.lstat``, whether it is spelled ``Path.lstat()`` (``os.stat(...,
+# follow_symlinks=False)`` on 3.11-3.13, ``os.lstat`` on 3.14), ``os.stat(...,
+# follow_symlinks=False)`` or ``os.lstat``, while a following stat stays ``os.stat``.
+# The pins stay strict: a measured ``os.stat`` never satisfies an ``os.lstat`` pin.
+def test_touch_log_names_no_follow_stat_as_lstat_on_every_interpreter(monkeypatch, tmp_path):
+    def marker(name: str) -> Path:
+        path = tmp_path / name
+        path.write_bytes(b"marker")
+        return path
+
+    probe = marker("dry")
+    with count_touches(monkeypatch, target=probe) as touches:
+        probe.lstat()
+        os.stat(probe, follow_symlinks=False)
+        os.lstat(probe)
+        probe.stat()
+        os.stat(probe, follow_symlinks=True)
+    assert [str(touch) for touch in touches] == [
+        "os.lstat", "os.lstat", "os.lstat", "os.stat", "os.stat",
+    ]
+
+    no_follow = marker("lstat-fault")
+    with broad_fault(monkeypatch, target=no_follow, err=_SWEEP_ERR, nth=1) as firings:
+        with pytest.raises(PermissionError):
+            no_follow.lstat()
+    assert firings == [("os.lstat", _SWEEP_ERR)]
+    spelled = marker("stat-no-follow-fault")
+    with broad_fault(monkeypatch, target=spelled, err=_SWEEP_ERR, nth=1) as firings:
+        with pytest.raises(PermissionError):
+            os.stat(spelled, follow_symlinks=False)
+    assert firings == [("os.lstat", _SWEEP_ERR)]
+    follow = marker("stat-fault")
+    with broad_fault(monkeypatch, target=follow, err=_SWEEP_ERR, nth=1) as firings:
+        with pytest.raises(PermissionError):
+            follow.stat()
+    assert firings == [("os.stat", _SWEEP_ERR)]
+
+    pinned = [("os.lstat", "csk.transactions", "still_at")]
+    measured = [Touch("os.stat", module="csk.transactions", func="still_at")]
+    for variance in (False, True):
+        with pytest.raises(AssertionError):
+            _align_sweep_sites(
+                measured, pinned, "synthetic stat for lstat", allow_platform_variance=variance
+            )
+
+
 def _check_cli_outcome(
     capsys: pytest.CaptureFixture[str],
     *,
@@ -1432,8 +1479,8 @@ def test_sweep_ensure_empty_each_ordinal_refuses(monkeypatch, tmp_path):
         setup=setup,
         sites=[
             ("os.stat", "csk.manifest", "_require_project_dir"),
-            ("os.stat", "csk.manifest", "_skillfile_present"),
-            ("os.stat", "csk.protocol_json", "require_missing_file_parent"),
+            ("os.lstat", "csk.manifest", "_skillfile_present"),
+            ("os.lstat", "csk.protocol_json", "require_missing_file_parent"),
             ("io.open", "csk.manifest", "_write_skillfile_text"),
             ("os.link", "csk.manifest", "_write_skillfile_text"),
             ("os.unlink", "csk.manifest", "_write_skillfile_text"),
@@ -1467,12 +1514,12 @@ def test_sweep_add_decl_each_ordinal_refuses(monkeypatch, tmp_path):
         label="add_skill_decl",
         setup=setup,
         sites=[
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.manifest", "_write_skillfile_text"),
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ("os.lstat", "csk.manifest", "_write_skillfile_text"),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.transactions", "still_at"),
+            ("os.lstat", "csk.transactions", "still_at"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -1543,7 +1590,7 @@ def test_sweep_bootstrap_create_each_ordinal_refuses(monkeypatch, tmp_path, caps
         setup=setup,
         sites=[
             ("os.stat", "csk.cli", "_cmd_bootstrap"),
-            ("os.stat", "csk.config", "config_file_missing"),
+            ("os.lstat", "csk.config", "config_file_missing"),
             ("os.link", "csk.config", "_write_json_atomic"),
         ],
         expect={
@@ -1586,7 +1633,7 @@ def test_sweep_init_target_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
     if sys.version_info < (3, 13):
         resolver_checks.append(("os.stat", "csk.locking", "_canonical_filesystem_identity"))
     sites.extend(resolver_checks)
-    lock_checks = [("os.stat", "csk.locking", "_longest_existing_prefix")]
+    lock_checks = [("os.lstat", "csk.locking", "_longest_existing_prefix")]
     if sys.platform == "darwin":
         lock_checks += [
             ("os.open", "csk.locking", "_canonicalize_darwin_existing_path"),
@@ -1595,22 +1642,22 @@ def test_sweep_init_target_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         ]
     sites.extend(lock_checks)
     sites.extend([
-        ("os.stat", "csk.protocol_json", "read_bytes"),
-        ("os.stat", "csk.gitignore_gate", "_gitignore_state"),
+        ("os.lstat", "csk.protocol_json", "read_bytes"),
+        ("os.lstat", "csk.gitignore_gate", "_gitignore_state"),
         ("os.open", "csk.protocol_json", "_open_regular"),
-        ("os.stat", "csk.gitignore_gate", "_gitignore_state"),
+        ("os.lstat", "csk.gitignore_gate", "_gitignore_state"),
         ("os.open", "csk.protocol_json", "_open_regular"),
         ("io.open", "csk.gitignore_gate", "append_entries"),
         ("os.chmod", "csk.gitignore_gate", "append_entries"),
-        ("os.stat", "csk.gitignore_gate", "_gitignore_state"),
+        ("os.lstat", "csk.gitignore_gate", "_gitignore_state"),
         ("os.open", "csk.protocol_json", "_open_regular"),
-        ("os.stat", "csk.transactions", "still_at"),
+        ("os.lstat", "csk.transactions", "still_at"),
         ("os.replace", "csk.gitignore_gate", "append_entries"),
         ("os.unlink", "csk.gitignore_gate", "append_entries"),
         ("os.open", "csk.transactions", "_sync_directory"),
         ("os.stat", "csk.manifest", "_require_project_dir"),
-        ("os.stat", "csk.manifest", "_skillfile_present"),
-        ("os.stat", "csk.protocol_json", "require_missing_file_parent"),
+        ("os.lstat", "csk.manifest", "_skillfile_present"),
+        ("os.lstat", "csk.protocol_json", "require_missing_file_parent"),
         ("io.open", "csk.manifest", "_write_skillfile_text"),
         ("os.link", "csk.manifest", "_write_skillfile_text"),
         ("os.unlink", "csk.manifest", "_write_skillfile_text"),
@@ -1673,7 +1720,7 @@ def test_sweep_config_show_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         label="config show",
         setup=setup,
         sites=[
-            ("os.stat", "csk.protocol_json", "read_bytes"),
+            ("os.lstat", "csk.protocol_json", "read_bytes"),
             ("io.open", "csk.protocol_json", "read_bytes"),
         ],
         expect={ordinal: ("refuse", "cannot read config") for ordinal in (1, 2)},
@@ -1749,7 +1796,7 @@ def test_sweep_list_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         label="list",
         setup=setup,
         sites=[
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
         ],
         expect={
@@ -1790,7 +1837,7 @@ def test_sweep_list_paths_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         setup=setup,
         sites=[
             ("os.stat", "csk.cli", "_project_path_suffix"),
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
         ],
         expect={
@@ -1831,7 +1878,7 @@ def test_sweep_status_all_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         label="status --all",
         setup=setup,
         sites=[
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
         ],
         expect={
@@ -1946,10 +1993,10 @@ def test_sweep_project_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
             ("os.lstat", "csk.cli", "_cmd_project_add"),
             ("os.stat", "csk.dispatch", "manager_home_inside_root"),
             ("os.lstat", "csk.dispatch", "manager_home_inside_root"),
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ("os.stat", "csk.manifest", "_require_project_dir"),
-            ("os.stat", "csk.manifest", "_skillfile_present"),
-            ("os.stat", "csk.protocol_json", "require_missing_file_parent"),
+            ("os.lstat", "csk.manifest", "_skillfile_present"),
+            ("os.lstat", "csk.protocol_json", "require_missing_file_parent"),
             ("io.open", "csk.manifest", "_write_skillfile_text"),
             ("os.link", "csk.manifest", "_write_skillfile_text"),
             ("os.unlink", "csk.manifest", "_write_skillfile_text"),
@@ -2015,12 +2062,12 @@ def test_sweep_add_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         label="add",
         setup=setup,
         sites=[
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.manifest", "_write_skillfile_text"),
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ("os.lstat", "csk.manifest", "_write_skillfile_text"),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.transactions", "still_at"),
+            ("os.lstat", "csk.transactions", "still_at"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2061,12 +2108,12 @@ def test_sweep_remove_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
         label="remove",
         setup=setup,
         sites=[
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.manifest", "_write_skillfile_text"),
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ("os.lstat", "csk.manifest", "_write_skillfile_text"),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.transactions", "still_at"),
+            ("os.lstat", "csk.transactions", "still_at"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2276,7 +2323,7 @@ def test_sweep_load_manifest_each_ordinal_refuses(monkeypatch, tmp_path):
         label="load_manifest",
         setup=setup,
         sites=[
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
         ],
         expect={
@@ -2303,12 +2350,12 @@ def test_sweep_remove_decl_each_ordinal_refuses(monkeypatch, tmp_path):
         label="remove_skill_decl",
         setup=setup,
         sites=[
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.manifest", "_write_skillfile_text"),
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ("os.lstat", "csk.manifest", "_write_skillfile_text"),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
-            ("os.stat", "csk.transactions", "still_at"),
+            ("os.lstat", "csk.transactions", "still_at"),
             ("os.replace", "csk.manifest", "_write_skillfile_text"),
         ],
         expect={
@@ -2337,8 +2384,8 @@ def test_sweep_ensure_project_each_ordinal_refuses(monkeypatch, tmp_path):
         setup=setup,
         sites=[
             ("os.stat", "csk.manifest", "_require_project_dir"),
-            ("os.stat", "csk.manifest", "_skillfile_present"),
-            ("os.stat", "csk.protocol_json", "require_missing_file_parent"),
+            ("os.lstat", "csk.manifest", "_skillfile_present"),
+            ("os.lstat", "csk.protocol_json", "require_missing_file_parent"),
             ("io.open", "csk.manifest", "_write_skillfile_text"),
             ("os.link", "csk.manifest", "_write_skillfile_text"),
             ("os.unlink", "csk.manifest", "_write_skillfile_text"),
@@ -2805,7 +2852,7 @@ def test_sweep_ignore_mode_each_ordinal_refuses(monkeypatch, tmp_path, capsys):
     _sweep_cli(
         monkeypatch, capsys, label="ignore-mode show", setup=setup,
         sites=[
-            ('os.stat', 'csk.protocol_json', 'read_bytes'),
+            ('os.lstat', 'csk.protocol_json', 'read_bytes'),
             ('io.open', 'csk.protocol_json', 'read_bytes'),
         ],
         expect={
