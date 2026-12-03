@@ -1,0 +1,87 @@
+name: Diagnose station startup on macOS
+
+on:
+  push:
+    branches: [probe/csk-0250-station-macos-r1]
+
+permissions:
+  contents: read
+
+jobs:
+  station:
+    name: Station startup / ${{ matrix.fixture }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [original, treatment]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Prepare isolated editable install
+        shell: bash
+        run: |
+          set -eu
+          root=$(mktemp -d "$RUNNER_TEMP/station.XXXXXX")
+          mkdir -p "$root"/{home,tmp,cache,config,data,state}
+          cat >> "$GITHUB_ENV" <<EOF
+          PROBE_ROOT=$root
+          HOME=$root/home
+          USERPROFILE=$root/home
+          TMPDIR=$root/tmp
+          TMP=$root/tmp
+          TEMP=$root/tmp
+          XDG_CACHE_HOME=$root/cache
+          XDG_CONFIG_HOME=$root/config
+          XDG_DATA_HOME=$root/data
+          XDG_STATE_HOME=$root/state
+          PIP_CACHE_DIR=$root/cache/pip
+          PYTHONDONTWRITEBYTECODE=1
+          CSK_NO_AUTO_TOOLCHAIN=1
+          CSK_TOOLS_OFFLINE=1
+          EOF
+          git clone -q --shared --no-checkout -- . "$root/src"
+          git -C "$root/src" -c advice.detachedHead=false checkout -q --detach "$GITHUB_SHA"
+          python -m venv "$root/venv"
+      - name: Verify fixture identity and install
+        shell: bash
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+        run: |
+          set -eu
+          cd "$PROBE_ROOT/src"
+          test "$(git hash-object tests/test_agent_opencode.py)" = f1632bcecb6ab982c1338d3ec09d5d9104e882f5
+          if [ "$FIXTURE" = treatment ]; then
+            git apply .github/diagnostics/station/treatment.patch
+            test "$(git hash-object tests/test_agent_opencode.py)" = a36e43c69e41d740765c06b77f5b0b6f919f268b
+          fi
+          "$PROBE_ROOT/venv/bin/python" -m pip --disable-pip-version-check --quiet install -e '.[dev]'
+      - name: Run original operational tests against the selected fixture
+        id: suite
+        shell: bash
+        run: |
+          set -eu
+          cd "$PROBE_ROOT/src"
+          "$PROBE_ROOT/venv/bin/python" -m pytest -q --tb=no --disable-warnings tests/test_agent_opencode.py \
+            --basetemp="$PROBE_ROOT/tmp/pytest" --junitxml="$PROBE_ROOT/opencode.xml"
+          "$PROBE_ROOT/venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse(Path(os.environ["PROBE_ROOT"]) / "opencode.xml").iter("testcase"))
+          assert len(cases) == 7 and not any(node.tag in {"skipped", "failure", "error"} for case in cases for node in case)
+          PY
+      - name: Measure the fixture launcher and loopback readiness stages
+        if: success() || steps.suite.outcome == 'failure'
+        shell: bash
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+        run: |
+          cd "$PROBE_ROOT/src"
+          "$PROBE_ROOT/venv/bin/python" .github/diagnostics/station/startup.py "$FIXTURE"

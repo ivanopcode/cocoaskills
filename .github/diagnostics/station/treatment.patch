@@ -1,0 +1,45 @@
+diff --git a/tests/test_agent_opencode.py b/tests/test_agent_opencode.py
+index f1632bcecb6ab982c1338d3ec09d5d9104e882f5..a36e43c69e41d740765c06b77f5b0b6f919f268b 100644
+--- a/tests/test_agent_opencode.py
++++ b/tests/test_agent_opencode.py
+@@ -13,8 +13,9 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="station uses a POSIX
+ 
+ FAKE = """
+ import base64, json, os
+-from http.server import BaseHTTPRequestHandler, HTTPServer
++from http.server import BaseHTTPRequestHandler
+ from pathlib import Path
++from socketserver import TCPServer
+ 
+ class Endpoint(BaseHTTPRequestHandler):
+     def log_message(self, *args): pass
+@@ -45,22 +46,24 @@ class Endpoint(BaseHTTPRequestHandler):
+             self.send({"info":{"id":"msg_done","role":"assistant","sessionID":"ses_one"}})
+         else: self.send({},404)
+ 
+-s=HTTPServer(("127.0.0.1",0),Endpoint)
+-print("opencode server listening on http://127.0.0.1:"+str(s.server_port),flush=True)
+-s.serve_forever()
++# TCPServer binds the numeric loopback address without a reverse DNS lookup before readiness.
++with TCPServer(("127.0.0.1", 0), Endpoint) as server:
++    print("opencode server listening on http://127.0.0.1:" + str(server.server_address[1]), flush=True)
++    server.serve_forever()
+ """
+ 
+ 
+ @pytest.fixture()
+ def server(tmp_path, monkeypatch):
+     prog = tmp_path / "opencode"
+-    prog.write_text("#!" + sys.executable + "\n" + textwrap.dedent(FAKE))
++    prog.with_suffix(".py").write_text(textwrap.dedent(FAKE))
++    prog.write_text('#!/bin/sh\nexec "$CSK_TEST_PYTHON" -I "$0.py" "$@"\n')
+     prog.chmod(0o700)
+     record = {"agent": {"env_id": "opencode", "model":"provider/fake", "effort": None}, "project": str(tmp_path),
+               "mail": {"plugin":"none"}}
+     def plan(*args, protocol_selection, **kwargs):
+         protocol_selection.update(model="provider/fake", effort="high")
+-        return [str(prog)], {"PATH": os.defpath}
++        return [str(prog)], {"PATH": os.defpath, "CSK_TEST_PYTHON": sys.executable}
+     monkeypatch.setattr(api, "launch_plan", plan)
+     (tmp_path / "case.json").write_text("{}")
+     with (tmp_path / "lease").open("w") as lease:
