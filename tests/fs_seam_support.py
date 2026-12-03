@@ -21,10 +21,13 @@ Deliberately NOT seams (stated bounds, each with its reason):
 
 from __future__ import annotations
 
+from typing import Any
+
 import ast
 import contextlib
 import errno
 import os
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +88,8 @@ OS_OPS: frozenset[str] = frozenset(
         "lstat",
         "open",
         "listdir",
+        "link",
+        "fsync",
         "scandir",
         "mkdir",
         "makedirs",
@@ -253,7 +258,7 @@ def fault_at(
 
     Yields the per-case firing log; drivers assert it fired exactly once,
     proving the fault hit the intended seam and nothing else. Every firing
-    is also recorded in :data:`FIRED` for the linkage test.
+    is also recorded in :data:`FIRED` so the driver fixture can verify its declared syscall.
     """
 
     normalized = os.path.normpath(os.fspath(target))
@@ -273,11 +278,30 @@ def fault_at(
             return original(path, *args, **kwargs)  # type: ignore[arg-type]
 
         monkeypatch.setattr(os, "stat", os_stat_fault)
+    elif op in {"os.link", "os.replace", "os.fsync"}:
+        name = op.removeprefix("os.")
+        real_op = getattr(os, name)
+        def operation_fault(*args: Any, **kwargs: Any) -> Any:
+            if op == "os.fsync" or _matches(args[1], normalized):
+                _fire()
+            return real_op(*args, **kwargs)
+        monkeypatch.setattr(os, name, operation_fault)
+    elif op in {"chmod", "unlink", "open"}:
+        real_method = getattr(Path, op)
+        def temporary_fault(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path.parent == target.parent and path.name.startswith(f".{target.name}."):
+                _fire()
+            return real_method(path, *args, **kwargs)
+        monkeypatch.setattr(Path, op, temporary_fault)
     elif op in {"stat", "read_text", "read_bytes", "write_text", "mkdir"}:
         original_method = getattr(Path, op)
 
         def path_fault(self: Path, *args: object, **kwargs: object) -> object:
             if _matches(self, normalized):
+                if op == "stat" and func == "_write_skillfile_text":
+                    caller = sys._getframe(1)
+                    if caller.f_globals.get("__name__") != module or caller.f_code.co_name != func:
+                        return original_method(self, *args, **kwargs)
                 _fire()
             return original_method(self, *args, **kwargs)
 
@@ -285,10 +309,10 @@ def fault_at(
         if op == "read_bytes":
             original_bounded = protocol_json.read_bytes
 
-            def bounded_fault(path: Path) -> bytes:
+            def bounded_fault(path: Path, **kwargs: Any) -> bytes:
                 if _matches(path, normalized):
                     _fire()
-                return original_bounded(path)
+                return original_bounded(path, **kwargs)
 
             monkeypatch.setattr(protocol_json, "read_bytes", bounded_fault)
 

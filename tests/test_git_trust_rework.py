@@ -465,3 +465,20 @@ def test_ancillary_git_paths_refuse_before_child(tmp_path, monkeypatch, operatio
                 LockedCommit("sha1", "a" * 40),
                 tool,
             )
+
+
+def test_system_git_trust_applies_before_user_config_exists(git_ca_bundle, tmp_path, monkeypatch):
+    # First-use Git honors the administrative trust selection and refuses its invalid replacement.
+    user = tmp_path / "fresh" / "config.json"
+    system = tmp_path / "system.json"
+    monkeypatch.setenv("CSK_CONFIG", str(user))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(system))
+    monkeypatch.delenv("CSK_GIT_CA_BUNDLE")
+    system.write_text(json.dumps({
+        "schema_version": 1, "git": {"https_ca_bundle": str(git_ca_bundle)},
+    }), encoding="utf-8")
+    assert f"http.sslCAInfo={git_ca_bundle}" in git_trust.https_git_args()
+    git_ca_bundle.write_bytes(b"invalid test bundle")
+    with pytest.raises(git_trust.GitTrustError, match=git_trust.INVALID):
+        git_trust.https_git_args()
+    assert not user.parent.exists()

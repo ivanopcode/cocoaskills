@@ -1,0 +1,8 @@
+    local _csk_packet _csk_key _csk_action _csk_notice _csk_bytes _csk_seen _csk_reader_path
+    _csk_reader_path="$env_file"
+    case "${OSTYPE:-}" in
+      msys*|cygwin*)
+        _csk_reader_path="$(/usr/bin/cygpath -w "$env_file" 2>/dev/null)" || _csk_reader_path=
+        [ -n "$_csk_reader_path" ] || _csk_reader_path="$env_file" ;;
+    esac
+    _csk_packet="$(@READER@ posix @REVISION@ "$_csk_reader_path" 2>/dev/null)" || _csk_packet=

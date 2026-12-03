@@ -167,6 +167,7 @@ class SkillSpec:
     mcp_servers: dict[str, McpServerRequirement] = field(default_factory=dict)
     build_roots: tuple[str, ...] = ()
     build_repositories: dict[str, BuildRepository] = field(default_factory=dict)
+    tools: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 # Members of SkillSpec that never name a source-relative input: the schema
@@ -174,7 +175,8 @@ class SkillSpec:
 # required via the descriptor probe in selection, not via this property);
 # capabilities (host capability grants, not source inputs); dependencies,
 # requirements, MCP servers and build repositories (identifiers, URLs and
-# refs, never source-relative paths). Every other record member can name a
+# refs, never source-relative paths); profile tools select catalog identities
+# and version constraints. Every other record member can name a
 # source-relative input. The growth test pins this exclusion set, so a new
 # record member is a required input by construction unless it is consciously
 # added here with a justification.
@@ -187,6 +189,7 @@ _SKILLSPEC_NONPATH_MEMBERS: Final[frozenset[str]] = frozenset(
         "requirements",
         "mcp_servers",
         "build_repositories",
+        "tools",
     }
 )
 
@@ -350,7 +353,7 @@ def select_effective_manifest(
     return None
 
 
-def load_skill_spec(snapshot: Path) -> SkillSpec:
+def load_skill_spec(snapshot: Path, *, profile: bool = False) -> SkillSpec:
     """Load the effective skill manifest from a snapshot directory.
 
     The registry controls loading: the effective manifest and its grammar
@@ -382,7 +385,7 @@ def load_skill_spec(snapshot: Path) -> SkillSpec:
         for name in decision.schema_names:
             path = snapshot / Path(name)
             if name == CANONICAL_MANIFEST or name == LEGACY_MANIFEST:
-                spec, data = _load_skill_manifest(path)
+                spec, data = _load_skill_manifest(path, profile=profile)
             else:
                 raw = _read(name)
                 try:
@@ -391,7 +394,7 @@ def load_skill_spec(snapshot: Path) -> SkillSpec:
                     raise SkillSpecError(f"Malformed JSON in {path}: {exc}") from exc
                 if not isinstance(data, dict):
                     raise SkillSpecError(f"{path} must contain a JSON object")
-                spec = _parse_validated_manifest(data, snapshot, name)
+                spec = _parse_validated_manifest(data, snapshot, name, profile=profile)
             specs.append(spec)
             datas.append(data)
         for other in datas[1:]:
@@ -437,14 +440,14 @@ def _json_values_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
-def _load_skill_manifest(path: Path) -> tuple[SkillSpec, dict[str, Any]]:
+def _load_skill_manifest(path: Path, *, profile: bool = False) -> tuple[SkillSpec, dict[str, Any]]:
     try:
         data = protocol_json.loads(protocol_json.read_bytes(path))
     except protocol_json.ProtocolJSONError as exc:
         raise SkillSpecError(f"Malformed JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise SkillSpecError(f"{path} must contain a JSON object")
-    return _parse_validated_manifest(data, path.parent, path.name), data
+    return _parse_validated_manifest(data, path.parent, path.name, profile=profile), data
 
 
 def parse_manifest_bytes(raw: bytes, snapshot: Path, source_file: str) -> SkillSpec:
@@ -469,12 +472,16 @@ def parse_manifest_bytes(raw: bytes, snapshot: Path, source_file: str) -> SkillS
 
 
 def _parse_validated_manifest(
-    data: dict[str, Any], snapshot: Path, source_file: str
+    data: dict[str, Any], snapshot: Path, source_file: str, *, profile: bool = False
 ) -> SkillSpec:
     schema = data.get("schema_version")
     if not isinstance(schema, int) or isinstance(schema, bool):
         raise SkillSpecError(f"{source_file} field 'schema_version' must be an integer")
-    if schema not in SUPPORTED_SCHEMA_VERSIONS:
+    tools: dict[str, dict[str,str]] = {}
+    if schema == 10 and profile:
+        from .agent_tool_catalog import tool_manifest
+        tools = tool_manifest(data)
+    elif schema not in SUPPORTED_SCHEMA_VERSIONS:
         raise SkillSpecError(
             f"Unsupported {source_file} schema_version {schema!r}; this skill requires a newer csk. "
             f"{UPGRADE_HINT}"
@@ -648,10 +655,14 @@ def _parse_validated_manifest(
         _validate_build_layout(snapshot, build_roots, runtime_roots, commands, schema=schema)
     if schema >= 7:
         _validate_repository_commands(build_repositories, commands)
+    dependency_data = data.get("dependencies")
+    if profile and schema == 10 and isinstance(dependency_data,dict):
+        dependency_data = {k:v for k,v in dependency_data.items() if k != "tools"}
     dependencies, requirements, mcp_servers = _parse_dependencies(
-        data.get("dependencies"), schema=schema, source_file=source_file
+        dependency_data, schema=schema, source_file=source_file
     )
     return SkillSpec(
+        tools=tools,
         commands=commands,
         source_file=source_file,
         schema_version=schema,

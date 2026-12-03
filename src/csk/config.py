@@ -7,6 +7,7 @@ import json
 import ipaddress
 import os
 import re
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -24,6 +25,7 @@ from .audit.source_policy import SourcePolicy, SourcePolicyError, parse_source_p
 
 
 SCHEMA_VERSION = 1
+_AGENT_MACHINE_FIELDS = ("schema_version", "environments", "security_posture", "extensions")
 DEFAULT_CONFIG_PATH = Path.home() / ".cocoaskills" / "config.json"
 # Enforced machine configuration read before the user config. An organization
 # distributes this file through device management; keys it lists under 'locked'
@@ -88,6 +90,10 @@ class ConfigError(Exception):
     pass
 
 
+class MalformedConfig(ConfigError):
+    """A corrupt config file. Never include raw JSON or credential-bearing fragments."""
+
+
 @dataclass(frozen=True)
 class ProjectConfig:
     alias: str
@@ -109,6 +115,8 @@ class RegistryConfig:
     url: str
     public_keys: tuple[str, ...] = ()
     enabled: bool = True
+    bootstrap_checkpoint: str | None = None
+    mirror_group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +189,27 @@ class GlobalConfig:
     git: GitConfig = field(default_factory=GitConfig)
     # Legacy feature switches. They are parsed for configuration compatibility.
     experimental: ExperimentalConfig = field(default_factory=ExperimentalConfig)
+    # Optional values supplied only by the system file stay there on later writes.
+    user_file_was_missing: bool = field(default=False, compare=False, repr=False)
+    _inherited_values: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+    # Provenance belongs to the effective read and is never written into the config.
+    posture_sources: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
+    schema_version: int = 1
+    extensions: dict[str, Any] = field(default_factory=dict)
+    environments: dict[str, Any] = field(default_factory=dict)
+    security_posture: str = "permissive"
+
+    _user_machine_fields: dict[str, Any] | None = field(default=None, compare=False, repr=False)
+
+    def agent_policy(self) -> dict[str, Any]:
+        policy = dict(self.environments)
+        if self.security_posture == "hardened":
+            if policy.get("passable_env_names", []) is None:
+                raise ConfigError("passable_env_names_unbounded_refused")
+            policy.setdefault("require_source_signers", True)
+            policy.setdefault("transitive_system_modules", "error")
+        return policy
 
     def trusted_registries(self) -> tuple[RegistryConfig, ...]:
         """Effective registries: built-in defaults plus configured entries.
@@ -240,42 +269,156 @@ def load_source_policy(
     return load_policy(path, reader_revision=reader_revision)
 
 
-def system_config_path() -> Path | None:
+def system_config_path() -> Path:
     override = os.environ.get("CSK_SYSTEM_CONFIG")
-    if override:
-        return Path(override).expanduser()
-    if DEFAULT_SYSTEM_CONFIG_PATH.exists():
-        return DEFAULT_SYSTEM_CONFIG_PATH
-    return None
+    return Path(override).expanduser() if override else DEFAULT_SYSTEM_CONFIG_PATH
+
+
+def config_file_missing(path: Path) -> bool:
+    """Distinguish an absent file from a broken link, wrong type or I/O failure."""
+    try:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # ENOENT can also be a dangling link in an ancestor. Inspect the
+            # nearest named component before treating the missing path as optional.
+            for parent in path.absolute().parents:
+                try:
+                    parent.lstat()
+                except FileNotFoundError:
+                    continue
+                try:
+                    if not stat.S_ISDIR(parent.stat().st_mode):
+                        raise ConfigError(f"Config parent must be a directory: {parent}")
+                except FileNotFoundError as exc:
+                    raise ConfigError(f"Config path has a dangling ancestor: {parent}") from exc
+                return True
+            raise ConfigError(f"Cannot determine config path: {path}")
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0)):
+            try:
+                info = path.stat()
+            except FileNotFoundError as exc:
+                raise ConfigError(f"Config path is a dangling link: {path}") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"Config path must be a regular file: {path}")
+        return False
+    except OSError as exc:
+        raise ConfigError(f"Cannot inspect config path {path}: {exc}") from exc
+
+
+def _read_config_object(path: Path, label: str) -> dict[str, Any] | None:
+    try:
+        data = protocol_json.loads(protocol_json.read_bytes(path))
+    except FileNotFoundError:
+        if config_file_missing(path):
+            return None
+        raise ConfigError(f"{label.capitalize()} config changed during read: {path}")
+    except protocol_json.ProtocolJSONError as exc:
+        raise MalformedConfig(f"Malformed JSON in {label} config {path}: invalid JSON document") from exc
+    except OSError as exc:
+        raise ConfigError(f"Cannot read {label} config {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{label.capitalize()} config must be a JSON object: {path}")
+    return data
+
+
+def _with_system_config(
+    user_data: dict[str, Any], *, quiet: bool, locked_keys: set[str] | None = None
+) -> dict[str, Any]:
+    path = system_config_path()
+    data = _read_config_object(path, "system")
+    if data is None:
+        return user_data
+    merged = _apply_system_config(data, user_data, path, quiet=quiet)
+    if locked_keys is not None:
+        locked_keys.update(data.get("locked", []))
+    return merged
+
+
+_POSTURE_GATE_KEYS = {
+    "security_posture": "security_posture",
+    "audit-mode": "audit",
+    "registry-policy": "audit",
+    "source-allowlist": "allowed_sources",
+    "transitive-system-modules": "environments.transitive_system_modules",
+    "source-signers": "environments.require_source_signers",
+    "mcp-package-allowlist": "environments.mcp_package_allowlist",
+}
+
+
+def _remember_system_defaults(
+    config: GlobalConfig, system_only: set[str],
+) -> GlobalConfig:
+    # Manager profile section 10: `explicit` means the machine file sets the
+    # knob. A value an unlocked system default supplied fills an absent knob,
+    # so it is reported as a default (`profile`), never as explicit.
+    sources = {
+        gate: source for gate, source in config.posture_sources.items()
+        if source != "explicit" or (
+            _POSTURE_GATE_KEYS[gate] not in system_only and _POSTURE_GATE_KEYS[gate].split(".")[0] not in system_only
+        )
+    }
+    if sources != config.posture_sources:
+        config = dataclasses.replace(config, posture_sources=sources)
+    # The frozen file format requires all three of these keys on disk.
+    optional = system_only - {"schema_version", "skills_root", "projects"}
+    if not optional:
+        return config
+    serialized = _serialize_config(config)
+    inherited = {key: serialized[key] for key in optional if key in serialized}
+    return dataclasses.replace(config, _inherited_values=inherited)
+
+
+def default_config(
+    path: Path, *, quiet: bool = False, explicit_fields: frozenset[str] = frozenset()
+) -> GlobalConfig:
+    """Effective first-run configuration, without creating any machine state."""
+    locked_keys: set[str] = set()
+    data = _with_system_config({"schema_version": SCHEMA_VERSION}, quiet=quiet, locked_keys=locked_keys)
+    system_only = data.keys() - explicit_fields
+    data.setdefault("skills_root", str(path.absolute().parent / "skills"))
+    data.setdefault("projects", {})
+    parsed = parse_config(data, path, locked_keys=frozenset(locked_keys))
+    parsed = _remember_system_defaults(parsed, system_only)
+    return dataclasses.replace(parsed, _user_machine_fields={"schema_version": SCHEMA_VERSION})
 
 
 def load_config(path: Path | None = None, *, quiet: bool = False) -> GlobalConfig:
     resolved = path or config_path()
-    try:
-        user_data = protocol_json.loads(protocol_json.read_bytes(resolved))
-    except FileNotFoundError as exc:
-        raise ConfigError(f"Global config not found: {resolved}") from exc
-    except protocol_json.ProtocolJSONError as exc:
-        raise ConfigError(f"Malformed JSON in global config {resolved}: {exc}") from exc
-    if not isinstance(user_data, dict):
-        raise ConfigError("Global config must be a JSON object")
+    user_data = _read_config_object(resolved, "global")
+    if user_data is None:
+        return dataclasses.replace(default_config(resolved, quiet=quiet), user_file_was_missing=True)
+    return validate_effective_config(user_data, resolved, quiet=quiet)
 
-    system_path = system_config_path()
-    if system_path is not None:
-        try:
-            system_data = protocol_json.loads(protocol_json.read_bytes(system_path))
-        except FileNotFoundError:
-            system_data = None
-        except protocol_json.ProtocolJSONError as exc:
-            raise ConfigError(f"Malformed JSON in system config {system_path}: {exc}") from exc
-        if system_data is not None:
-            if not isinstance(system_data, dict):
-                raise ConfigError(f"System config {system_path} must be a JSON object")
-            user_data = _apply_system_config(
-                system_data, user_data, system_path, quiet=quiet
+
+def validate_effective_config(
+    user_data: dict[str, Any], path: Path, *, quiet: bool = False
+) -> GlobalConfig:
+    """Apply machine policy to this user document without reopening its path."""
+    schema = _config_schema(user_data, path)
+    locked_keys: set[str] = set()
+    merged = _with_system_config(user_data, quiet=quiet, locked_keys=locked_keys)
+    if "skills_root" not in user_data:
+        # The on-disk schema still requires this field in the user file.
+        inherited_root = merged.pop("skills_root", None)
+        if inherited_root is not None:
+            # 0.24.1 accepted the system value here; name both files and the fix.
+            value = (json.dumps(inherited_root, ensure_ascii=False)
+                     if isinstance(inherited_root, str) and 0 < len(inherited_root) <= 4096
+                     else "a non-empty string path")
+            raise ConfigError(
+                f"Global config {path} is missing required field 'skills_root'. "
+                f"The system config {system_config_path()} sets skills_root, but schema_version {schema} "
+                f"also requires it in the user config file. Add \"skills_root\": {value} to {path}."
             )
-
-    return parse_config(user_data, resolved)
+    parsed = parse_config(merged, path, locked_keys=frozenset(locked_keys))
+    system_only = merged.keys() - user_data.keys()
+    for key in parsed.environments.keys() - user_data.get("environments", {}).keys():
+        system_only.add(f"environments.{key}")
+    parsed = _remember_system_defaults(parsed, system_only)
+    return dataclasses.replace(
+        parsed, _user_machine_fields={k: user_data[k] for k in _AGENT_MACHINE_FIELDS if k in user_data}
+    )
 
 
 def _apply_system_config(
@@ -293,8 +436,13 @@ def _apply_system_config(
     warning for callers that need a silent config read.
     """
     schema = system_data.get("schema_version")
+    if type(schema) is int and schema == 2:
+        from .agent_config import merge_system
+        return merge_system(system_data, user_data, system_path, quiet)
     if not isinstance(schema, int) or isinstance(schema, bool) or schema != SCHEMA_VERSION:
         raise ConfigError(f"System config {system_path} requires schema_version 1")
+    if "security_posture" in system_data:
+        raise ConfigError(_posture_field_error(f"System config {system_path}"))
     unknown = sorted(set(system_data) - MANAGER_KEYS - {"locked"})
     if unknown:
         joined = ", ".join(repr(item) for item in unknown)
@@ -329,20 +477,47 @@ def _apply_system_config(
     return merged
 
 
-def parse_config(data: dict[str, Any], path: Path) -> GlobalConfig:
-    if not isinstance(data, dict):
-        raise ConfigError("Global config must be a JSON object")
-    _reject_unknown_fields(data, set(MANAGER_KEYS), "top level")
+def _config_schema(data: dict[str, Any], path: Path) -> int:
+    """Validate the document's own revision before a system overlay can raise it."""
     schema = data.get("schema_version")
     if schema is None:
         raise ConfigError("Global config is missing required field 'schema_version'")
     if not isinstance(schema, int) or isinstance(schema, bool):
         raise ConfigError(f"Global config field 'schema_version' must be an integer, got {schema!r}")
-    if schema != SCHEMA_VERSION:
+    if schema not in (1, 2, 3, 5, 6, 9):
         raise ConfigError(
             f"Unsupported config schema_version {schema}; this config requires a newer csk"
         )
+    if schema == 1 and "security_posture" in data:
+        raise ConfigError(_posture_field_error(f"Global config {path}"))
+    allowed = set(MANAGER_KEYS)
+    if schema >= 2:
+        allowed.update(("environments", "security_posture"))
+    if schema == 9:
+        allowed.add("extensions")
+    _reject_unknown_fields(data, allowed, "top level")
+    return schema
 
+
+def parse_config(
+    data: dict[str, Any], path: Path, *, locked_keys: frozenset[str] = frozenset()
+) -> GlobalConfig:
+    if not isinstance(data, dict):
+        raise ConfigError("Global config must be a JSON object")
+    schema = _config_schema(data, path)
+    if schema >= 2:
+        from .agent_config import validate_wire
+        # Existing csk extension fields retain the schema-1 parsers below.
+        changed = {"schema_version", "skills_root", "projects", "environments", "security_posture", "audit_registries"}
+        if schema == 9:
+            from .agent_machine_claude import declaration
+            extensions = data.get("extensions", {})
+            if not isinstance(extensions, dict):
+                raise ConfigError("claude_env_invalid: extensions.claude_env")
+            if "claude_env" in extensions:
+                declaration(extensions["claude_env"])
+            changed.add("extensions")
+        validate_wire(f"manager-config-v{schema}", {k: v for k, v in data.items() if k in changed})
     skills_root_raw = data.get("skills_root")
     if not isinstance(skills_root_raw, str) or not skills_root_raw or len(skills_root_raw) > 4096:
         raise ConfigError("Global config requires non-empty string field 'skills_root'")
@@ -374,7 +549,8 @@ def parse_config(data: dict[str, Any], path: Path) -> GlobalConfig:
     except re.error as exc:
         raise ConfigError(f"Global config field 'worktree_alias_pattern' is not a valid regex: {exc}") from exc
 
-    audit = _parse_audit_config(data.get("audit"))
+    posture = data.get("security_posture", "permissive")
+    audit = _parse_audit_config(data.get("audit"), default_mode="strict" if posture == "hardened" else "advisory")
     builds = _parse_build_config(data.get("builds"))
     git_raw = data.get("git", {})
     if not isinstance(git_raw, dict):
@@ -395,7 +571,7 @@ def parse_config(data: dict[str, Any], path: Path) -> GlobalConfig:
     ):
         raise ConfigError("Global config field 'allowed_sources' must be a list of non-empty strings")
 
-    audit_registries = _parse_audit_registries(data.get("audit_registries"))
+    audit_registries = _parse_audit_registries(data.get("audit_registries"), extended=schema >= 2)
     try:
         build_ssh_rules = build_ssh_module.parse_rules(data.get("build_ssh"))
     except build_ssh_module.BuildSSHError as exc:
@@ -459,7 +635,28 @@ def parse_config(data: dict[str, Any], path: Path) -> GlobalConfig:
             checkout_alias=checkout_alias,
         )
 
+    posture_sources: dict[str, str] = {}
+    for member, gate in (("mode", "audit-mode"), ("registry_policy", "registry-policy")):
+        if "audit" in locked_keys:
+            # A locked audit object replaces all user members, including an absent member.
+            posture_sources[gate] = "lock"
+        elif member in (data.get("audit") or {}):
+            posture_sources[gate] = "explicit"
+    if "security_posture" in data:
+        posture_sources["security_posture"] = "lock" if "security_posture" in locked_keys else "explicit"
+    environments = data.get("environments", {})
+    for member, gate in (
+        ("transitive_system_modules", "transitive-system-modules"),
+        ("require_source_signers", "source-signers"),
+        ("mcp_package_allowlist", "mcp-package-allowlist"),
+    ):
+        if member in environments:
+            posture_sources[gate] = "lock" if f"environments.{member}" in locked_keys else "explicit"
+    if "allowed_sources" in data:
+        posture_sources["source-allowlist"] = "lock" if "allowed_sources" in locked_keys else "explicit"
+
     return GlobalConfig(
+        posture_sources=posture_sources,
         path=path,
         skills_root=Path(skills_root_raw).expanduser(),
         preferred_locale=preferred_locale,
@@ -475,13 +672,19 @@ def parse_config(data: dict[str, Any], path: Path) -> GlobalConfig:
         build_https=build_https_rules,
         builds=builds,
         git=GitConfig(https_ca_bundle=ca_bundle),
+        schema_version=schema,
+        environments=environments,
+        extensions=data.get("extensions", {}),
+        security_posture=posture,
         experimental=experimental,
     )
 
 
 def _serialize_config(config: GlobalConfig) -> dict[str, Any]:
     data: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": config.schema_version,
+        **({"extensions": config.extensions} if config.schema_version == 9 else {}),
+        **({"security_posture": config.security_posture, "environments": config.environments} if config.schema_version >= 2 else {}),
         "skills_root": str(config.skills_root),
         "preferred_locale": config.preferred_locale,
         "default_agents": config.default_agents,
@@ -498,9 +701,14 @@ def _serialize_config(config: GlobalConfig) -> dict[str, Any]:
         },
     }
     audit = _serialize_audit_config(config.audit)
+    default_mode = "strict" if config.security_posture == "hardened" else "advisory"
+    for member, gate in (("mode", "audit-mode"), ("registry_policy", "registry-policy")):
+        value = getattr(config.audit, member)
+        if value != default_mode or gate in config.posture_sources:
+            audit[member] = value
     if audit:
         data["audit"] = audit
-    if config.allowed_sources:
+    if config.allowed_sources or "source-allowlist" in config.posture_sources:
         data["allowed_sources"] = list(config.allowed_sources)
     if config.audit_registries:
         data["audit_registries"] = [
@@ -509,6 +717,8 @@ def _serialize_config(config: GlobalConfig) -> dict[str, Any]:
                 "url": entry.url,
                 "public_keys": list(entry.public_keys),
                 "enabled": entry.enabled,
+                **({"bootstrap_checkpoint": entry.bootstrap_checkpoint} if entry.bootstrap_checkpoint else {}),
+                **({"mirror_group": entry.mirror_group} if entry.mirror_group else {}),
             }
             for entry in config.audit_registries
         ]
@@ -536,9 +746,64 @@ def validate_config(config: GlobalConfig) -> dict[str, Any]:
     return data
 
 
-def save_config(config: GlobalConfig) -> None:
+def _user_config_data(config: GlobalConfig) -> dict[str, Any]:
     data = validate_config(config)
-    _write_json_atomic(config.path, data)
+    for key, inherited in config._inherited_values.items():
+        if data.get(key) == inherited:
+            data.pop(key, None)
+    if config._user_machine_fields is not None:
+        for key in _AGENT_MACHINE_FIELDS:
+            data.pop(key, None)
+        data.update(config._user_machine_fields)
+    # The on-disk revision can be older than the effective system overlay.
+    parse_config(data, config.path)
+    return data
+
+
+def create_config_file(config: GlobalConfig) -> None:
+    """Publish the validated config only if the destination is still vacant."""
+    _write_json_atomic(config.path, _user_config_data(config), only_if_missing=True)
+
+
+def save_config(config: GlobalConfig, *, replace_existing: bool = False) -> None:
+    from .locking import manager_config_write_lock
+    if config.user_file_was_missing:
+        _save_config_locked(config)
+        return
+    with manager_config_write_lock(config.path.parent):
+        if not replace_existing and config._user_machine_fields is not None:
+            current = _read_config_object(config.path, "global")
+            if current is not None:
+                # A profile upgrade may have published a newer policy since this read.
+                _config_schema(current, config.path)
+                config = dataclasses.replace(config, _user_machine_fields={
+                    k: current[k] for k in _AGENT_MACHINE_FIELDS if k in current})
+        _save_config_locked(config)
+
+
+def _save_config_locked(config: GlobalConfig) -> None:
+    try:
+        if config.user_file_was_missing:
+            create_config_file(config)
+        else:
+            _write_json_atomic(config.path, _user_config_data(config))
+    except FileExistsError as exc:
+        if not config.user_file_was_missing:
+            raise
+        raise ConfigError(f"Another command created {config.path}; retry with the current configuration") from exc
+
+
+def ensure_config_file(config: GlobalConfig) -> None:
+    """A registration creates one complete config without replacing an existing one."""
+    if config_file_missing(config.path):
+        try:
+            create_config_file(config)
+        except FileExistsError:
+            load_config(config.path, quiet=True)
+        except OSError as exc:
+            raise ConfigError(f"Cannot create global config at {config.path}: {exc}") from exc
+    else:
+        load_config(config.path, quiet=True)
 
 
 def repair_remove_build_scope(
@@ -553,14 +818,9 @@ def repair_remove_build_scope(
     config has an invalid field outside ``section``.
     """
     resolved = path or config_path()
-    try:
-        user_data = protocol_json.loads(protocol_json.read_bytes(resolved))
-    except FileNotFoundError as exc:
-        raise ConfigError(f"Global config not found: {resolved}") from exc
-    except protocol_json.ProtocolJSONError as exc:
-        raise ConfigError(f"Malformed JSON in global config {resolved}: {exc}") from exc
-    if not isinstance(user_data, dict):
-        raise ConfigError("Global config must be a JSON object")
+    user_data = _read_config_object(resolved, "global")
+    if user_data is None:
+        raise ConfigError(f"Global config not found: {resolved}")
 
     raw_section = user_data.get(section)
     if not isinstance(raw_section, dict) or scope not in raw_section:
@@ -574,26 +834,7 @@ def repair_remove_build_scope(
         repaired.pop(section, None)
 
     def _validate_with_optional_system(candidate: dict[str, Any]) -> None:
-        merged = candidate
-        system_path = system_config_path()
-        if system_path is not None:
-            try:
-                system_data = protocol_json.loads(protocol_json.read_bytes(system_path))
-            except FileNotFoundError:
-                system_data = None
-            except protocol_json.ProtocolJSONError as exc:
-                raise ConfigError(
-                    f"Malformed JSON in system config {system_path}: {exc}"
-                ) from exc
-            if system_data is not None:
-                if not isinstance(system_data, dict):
-                    raise ConfigError(
-                        f"System config {system_path} must be a JSON object"
-                    )
-                merged = _apply_system_config(
-                    system_data, candidate, system_path, quiet=True
-                )
-        parse_config(merged, resolved)
+        parse_config(_with_system_config(candidate, quiet=True), resolved)
 
     remaining_warning: str | None = None
     try:
@@ -661,7 +902,9 @@ def _go_future_families_value(value: Any, label: str) -> str:
     return value
 
 
-def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+def _write_json_atomic(
+    path: Path, data: dict[str, Any], *, only_if_missing: bool = False, label: str = "Config"
+) -> None:
     # Writing the global config is the other way a manager home comes into
     # existence, and Windows only gives a home its private state when the
     # manager stamps the directory it just created.
@@ -681,11 +924,22 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        if only_if_missing:
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
         temporary.unlink(missing_ok=True)
+
+    # Commit the published name and removal of its temporary name together.
+    from .transactions import _sync_directory
+
+    try:
+        _sync_directory(path.parent)
+    except OSError as exc:
+        raise ConfigError(f"{label} published at {path}, but directory sync failed: {exc}") from exc
 
 
 def add_project(
@@ -715,6 +969,10 @@ def add_project(
 def validate_skills_root_for_work(config: GlobalConfig) -> None:
     if config.skills_root.exists() and not config.skills_root.is_dir():
         raise ConfigError(f"skills_root exists but is not a directory: {config.skills_root}")
+    if config.skills_root == config.path.absolute().parent / "skills":
+        from . import locking
+
+        locking.provision_new_manager_home(config.path.parent)
     config.skills_root.mkdir(parents=True, exist_ok=True)
 
 
@@ -745,7 +1003,7 @@ def _bounded_integer(value: Any, field: str, *, minimum: int, maximum: int) -> i
     return value
 
 
-def _parse_audit_registries(raw: Any) -> tuple[RegistryConfig, ...]:
+def _parse_audit_registries(raw: Any, *, extended: bool = False) -> tuple[RegistryConfig, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, list):
@@ -757,7 +1015,7 @@ def _parse_audit_registries(raw: Any) -> tuple[RegistryConfig, ...]:
             raise ConfigError(f"audit_registries[{index}] must be an object")
         _reject_unknown_fields(
             item,
-            {"name", "url", "public_keys", "enabled"},
+            {"name", "url", "public_keys", "enabled"} | ({"bootstrap_checkpoint", "mirror_group"} if extended else set()),
             f"audit_registries[{index}]",
         )
         name = item.get("name")
@@ -782,7 +1040,9 @@ def _parse_audit_registries(raw: Any) -> tuple[RegistryConfig, ...]:
         enabled = item.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ConfigError(f"audit_registries[{index}].enabled must be a boolean")
-        registries.append(RegistryConfig(name=name, url=url, public_keys=tuple(keys), enabled=enabled))
+        registries.append(RegistryConfig(name=name, url=url, public_keys=tuple(keys), enabled=enabled,
+                                         bootstrap_checkpoint=item.get("bootstrap_checkpoint"),
+                                         mirror_group=item.get("mirror_group")))
     return tuple(registries)
 
 
@@ -835,9 +1095,9 @@ def canonical_registry_url(value: str, *, field: str = "registry URL") -> str:
     return canonical
 
 
-def _parse_audit_config(raw: Any) -> AuditConfig:
+def _parse_audit_config(raw: Any, *, default_mode: str = "advisory") -> AuditConfig:
     if raw is None:
-        return AuditConfig()
+        return AuditConfig(mode=default_mode, registry_policy=default_mode)
     if not isinstance(raw, dict):
         raise ConfigError("Global config field 'audit' must be an object")
     _reject_unknown_fields(
@@ -867,7 +1127,7 @@ def _parse_audit_config(raw: Any) -> AuditConfig:
     if not isinstance(enabled, bool):
         raise ConfigError("Global config field 'audit.enabled' must be a boolean")
 
-    mode = raw.get("mode", "advisory")
+    mode = raw.get("mode", default_mode)
     if mode not in {"advisory", "strict"}:
         raise ConfigError("Global config field 'audit.mode' must be advisory or strict")
 
@@ -925,7 +1185,7 @@ def _parse_audit_config(raw: Any) -> AuditConfig:
     except SourcePolicyError as exc:
         raise ConfigError(str(exc)) from exc
 
-    registry_policy = raw.get("registry_policy", "advisory")
+    registry_policy = raw.get("registry_policy", default_mode)
     if registry_policy not in {"advisory", "strict"}:
         raise ConfigError("Global config field 'audit.registry_policy' must be advisory or strict")
 
@@ -978,8 +1238,6 @@ def _serialize_audit_config(audit: AuditConfig) -> dict[str, Any]:
     data: dict[str, Any] = {}
     if audit.enabled:
         data["enabled"] = audit.enabled
-    if audit.mode != "advisory":
-        data["mode"] = audit.mode
     if audit.fail_on != "high":
         data["fail_on"] = audit.fail_on
     if audit.backend != "null":
@@ -999,8 +1257,6 @@ def _serialize_audit_config(audit: AuditConfig) -> dict[str, Any]:
     source_policy = _serialize_source_policy(audit.source_policy)
     if source_policy:
         data["source_policy"] = source_policy
-    if audit.registry_policy != "advisory":
-        data["registry_policy"] = audit.registry_policy
     if audit.snapshot_max_age_seconds != DEFAULT_SNAPSHOT_MAX_AGE_SECONDS:
         data["snapshot_max_age_seconds"] = audit.snapshot_max_age_seconds
     if audit.snapshot_clock_skew_seconds != DEFAULT_SNAPSHOT_CLOCK_SKEW_SECONDS:
@@ -1032,8 +1288,23 @@ def _validate_audit_revocation(value: str, field: str) -> None:
     raise ConfigError(f"Global config field '{field}' must be a SHA256 hash or source:<pattern>")
 
 
+def _posture_field_error(source: str) -> str:
+    # Manager profile section 1: the knob exists from configuration schema 2;
+    # a schema-1 reader runs the permissive posture unconditionally.
+    return (
+        f"{source} field 'security_posture' requires configuration schema 2 or later. "
+        "Upgrade this configuration to schema 2 before setting the field. "
+        "Schema 1 always uses the permissive posture on its own."
+    )
+
+
 def _reject_unknown_fields(data: dict[str, Any], allowed: set[str], label: str) -> None:
     unknown = sorted(set(data) - allowed)
     if unknown:
         joined = ", ".join(repr(item) for item in unknown)
         raise ConfigError(f"Global config field '{label}' has unsupported field(s): {joined}")
+
+
+def agent_permissions_locked() -> bool:
+    from .agent_config import system_locks
+    return "environments.permissions" in system_locks()

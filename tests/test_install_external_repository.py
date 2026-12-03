@@ -181,6 +181,18 @@ def test_cli_external_build_dry_run_matches_real_install_on_fresh_home(
     monkeypatch.setattr(cli.config, "load_config", lambda: cfg)
     monkeypatch.chdir(project)
     _stub_trusted_toolchain(monkeypatch)
+    # Dry runs must hand the Go toolchain boundary a selection that never downloads;
+    # the real install is the positive control that allows the managed download.
+    download_allowed: list[bool] = []
+    stub_session = build_toolchain.establish_toolchain
+
+    def record_session(
+        toolchain_config: build_toolchain.ToolchainConfig,
+    ) -> object:
+        download_allowed.append(toolchain_config.allow_toolchain_download)
+        return stub_session(toolchain_config)
+
+    monkeypatch.setattr(build_toolchain, "establish_toolchain", record_session)
     tool = _git_tool()
     monkeypatch.setattr(installer, "_external_git_tool", lambda *_args, **_kwargs: tool)
 
@@ -255,12 +267,14 @@ def test_cli_external_build_dry_run_matches_real_install_on_fresh_home(
     assert compiled == []
     assert not cache_root.exists()
     assert not marker_path.exists()
+    assert download_allowed == [False]
 
     # Run the real install before comparing, so a false corrupt dry-run is
     # paired with the successful installation that exposed the original bug.
     install_report = invoke()
     assert compiled == ["external-tool"]
     assert marker_path.is_file()
+    assert download_allowed == [False, True]
     assert dry_report == install_report
     assert ": would-preflight-and-build " in dry_report
     marker = install_marker.read_install_marker(marker_path.read_bytes())
@@ -268,6 +282,7 @@ def test_cli_external_build_dry_run_matches_real_install_on_fresh_home(
     assert f"source={admitted[0]} cache={build.cache_key}" in dry_report
 
     cached_report = invoke("--dry-run")
+    assert not any(download_allowed[2:])
     assert ": cache-hit " in cached_report
     assert cached_report.split("source=", 1)[1] == dry_report.split("source=", 1)[1]
     assert admitted == [admitted[0]] * 3

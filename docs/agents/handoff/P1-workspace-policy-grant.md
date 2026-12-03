@@ -1,0 +1,7 @@
+# CIP-0020 §2.1 workspace policy grants
+
+csk env trust policy verify --record FILE --evidence FILE inspects the separate Q1 event carrier. It checks the closed schema, exact checkout and canonical destination, approval issuer/command, policy CCJ-1 digest, expiry, state history and revocation, environment/lane scope, adapter qualification and hook digests. The response separates the hypothetical admitted event from launch_authorized, which is always false. Verification neither reads the native grant journal nor changes a project. Protocol evidence files can describe any issuer, so they cannot themselves grant authority.
+
+csk env trust policy enroll exits nonzero with workspace_trust_policy_enrollment_stub. Replacing this requires an authenticated operator/keeper approval issuer, protected exact registration/destination/known-host evidence and a qualified native hook/trust writer; the owner must identify the deployed authority for those facts. Validate the replacement with revoked, lapsed, changed-path, changed-remote, missing-hook and forged-issuer controls, then an observed native launch. The existing explicit workspace trust commands remain independently scoped.
+
+The 28 positive/negative vector pairs and all 49 independent structural mutations originate in workspace-trust-policy-grant-v1 at 015993d, pinned under tests/fixtures/agent_vectors. tests/test_agent_workspace_policy.py checks public CLI diagnostics, no native writes and the enrollment refusal. These are static runtime-code observations; they do not qualify an adapter.

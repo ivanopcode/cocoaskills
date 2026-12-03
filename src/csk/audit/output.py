@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from .model import TEXT_LIMIT_EVIDENCE
+
 if TYPE_CHECKING:
     from .model import Finding
 
@@ -13,7 +15,7 @@ _PLACEHOLDER = re.compile(r"<withheld len=[0-9]{1,10}>")
 _SYSTEM_PARTS = frozenset({"Library", "Developer", "CommandLineTools", "Applications", "Xcode.app", "Contents", "MacOS", "Toolchains", "XcodeDefault.xctoolchain", "Platforms", "SDKs", "Users", "Cellar", "SKILL.md", "README.md", "LICENSE", "AGENTS.md"})
 _FIXED = frozenset({"none", "repo", "home-config", "shell", "<dynamic>", "<dynamic-url>", "[withheld]", "<withheld>"})
 _REASONS = frozenset({
-    "scan truncated: per-file finding limit reached", "scan skipped: size exceeds text limit",
+    "scan truncated: per-file finding limit reached", TEXT_LIMIT_EVIDENCE,
     "scan skipped: NUL byte (binary content)", "scan skipped: invalid UTF-8",
     "scan skipped: read error", "scan skipped: directory read error",
     "scan skipped: symbolic link", "scan skipped: non-regular file", "minified or bundled text",

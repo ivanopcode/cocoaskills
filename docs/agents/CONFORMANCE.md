@@ -1,0 +1,44 @@
+# Environment corpus coverage
+
+The private bundle pins protocol commit 015993db5b8172b3439ba0b1757a041c0057d6f4. The environment corpus archive contains 1285 files with per-entry SHA-256 in tests/fixtures/agent_vectors/PIN.json. The archive SHA-256 is a5e030205910928eaa74c2aeb57282edea05ef8aed1390c70b5129a3b478033a. The wire schema archive has a separate digest of daaa52505115dd627e333adbc04ea74f826fedea8c08e08ecde93c18eff9b747. Both archives are inert inputs. Released-suite and candidate-suite pins remain the upstream values.
+
+Run the checks from an isolated checkout with its private absolute HOME, XDG and temp directories:
+
+```sh
+python -m pytest -q tests/test_agent_vector_contracts.py tests/test_agent_store_vectors.py tests/test_agent_lock_migration.py tests/test_agent_env_home.py tests/test_agent_profiles_versions.py tests/test_agent_project_context.py tests/test_agent_posture.py
+```
+
+The wire column counts individual expected accept/refuse invocations of csk env validate. These prove document decisions only. The operational column identifies commands, test effects and remaining gaps. Fixture presence does not count as execution. The product has not undergone formal three-platform qualification.
+
+| Family | Pinned files | Wire accept / refuse | Operational evidence and limits |
+|---|---:|---:|---|
+| v1 | 552 | 104 / 377 | 63 version-range install witnesses using fake Git. Eight original context-detector install verdicts. The complete v1 filesystem and transport corpus has additional obligations. |
+| environments-repair-preserve-lock | 1 | 0 / 0 | All ten original operations use the normative lock bytes and public argv, covering usage, current/stale/unprovisioned v1 preservation refusal, v2 no-op and repair, stale-v1 identity migration, competing lock replacement and read-only legacy status under a held lock. The suite verifies the resulting v2 canonical lock pin. |
+| environments-muse-v4 | 69 | 12 / 55 | V4 wire checks. Managed Muse actual argv coverage appears in the next row. |
+| environments-muse-launch-argv | 1 | 0 / 0 | Four original launch rows × two permission modes × both system-prompt settings × both MCP settings. Real CLI exec of a fake vendor for all 32 argv captures. |
+| environment-store-verification-v2 | 5 | 0 / 0 | 129 original runtime/control rows exercise production resolve, repair, dry-run or status using isolated Git, path and synthesized local packages. Entry types, links, permissions and bytes are real plants. wrong-owner cases inject metadata on the named fixture inode. Three multi-member cases verify failure precedence. Strict repair uses the retained same-commit acquisition without transport. 32 additional rows exercise the separate startup-policy evaluator. The remaining 24 are permissive-level operations. The current config and profile lock do not carry a released selector for lowering the live verification floor. No low-level launch or real verification-centre instance has been qualified. |
+| home-leases-v1 | 3 | 198 / 198 | Prepared/bound wire pair checks plus independent inherited-fd process and crash tests. Local custody uses a different lifecycle from the protocol ledger. |
+| managed-home-snapshot-v1 | 93 | 6 / 52 | Manifest and descriptor grammar. Product tests of current-source export, credential/vendor state exclusion, identical replay, extra file rejection and directory mode. Full fault and portability matrix open. |
+| codex-seed-c-v1 | 2 | 0 / 0 | All 22 original fixtures covered. The current CLI drives 11 C provisioning cases plus 9 existing-home repair/status cases. The 2 legacy A/B writer outputs are replayed as historical inputs. Checks include decoded TOML, stable repeated output, original bytes, markers, names, warnings and currentness. |
+| antigravity-managed-home-v1 | 2 | 7 / 13 | V7 wire data plus managed root and file policy in a synthetic home. Plugin residuals and credential refresh have no live evidence. |
+| muse-native-v1 | 28 | 7 / 18 | Proposal wire grammar only. Native keychain credential mode remains a future proposal. |
+| machine-claude-env-v1 | 4 | 31 / 69 | 41 original declarations/projections scored on exact semantic diagnostics, plus actual child-only selection, later re-read, parent preservation and non-Claude non-injection with fake binaries. The native spill-unit witness requires an attended run. |
+| profile-codex-settings-v1 | 3 | 12 / 46 | Wire vocabulary and empty-only package settings. 20 original machine-store inputs exercise native observations and shared/isolated policy through profile installation and env resolve. The eight keychain selections have macOS-qualified expectations. Linux independently checks its earlier backend-unavailable refusal. Nonempty Codex store settings travel in v5. All original precedence simulations are not implemented. |
+| profile-command-path | 5 | 6 / 24 | Receipt shapes and local PATH-admission predicates from 28/51 operational cases. See handoff/P1-command-corpus.md for exact row IDs and pending Slice A decisions. |
+| profile-command-roots-v1 | 4 | 0 / 0 | Local physical controls for 32/71 original root cases, plus retained-root and second-role execution. Separate reference, hook and other arrays are itemized in handoff/P1-command-corpus.md. |
+| profile-generations-v1 | 8 | 0 / 0 | Generation history tests plus inspect-draft verification of all 48 published pair rows, 10 A1 steps, six meta-clauses and 96 unchanged baseline files. Two independent A1 model controls catch premature CAS and duplicate start. Native witnesses remain not-run. See P1-generation-evidence.md. |
+| profile-skill-directories-v1 | 5 | 16 / 40 | Context manifest and lock grammar cases. Complete installed-source path alias and materialization scenarios not translated. |
+| profile-skill-plan-v1 | 5 | 5 / 37 | Plan shapes and local installation/rejection predicates from 29/144 original state/action rows. See handoff/P1-command-corpus.md for actual entry points and scope. |
+| login-readiness-v1 | 41 | 15 / 24 | Login rows and store selection wire cases. Metadata-only file presence and detached-link invariants tested separately. No interactive login evidence. |
+| local-hosted-launches | 2 | 0 / 0 | Three pinned native-no-selection observations match across Claude, Codex and Muse, including a direct no-receiver-lookup witness and a bounded control. Three explicit csk native equivalents are scored separately. The original upstream selector vocabulary and remaining 16 cases have no exact shipped route here. See handoff/P2-hosted-vector-map.md for each case. |
+| local-setup-token-v1 | 4 | 39 / 59 | Standalone schema controls. No enrolled node or secret-delivery qualification. |
+| workspace-trust-v1 | 3 | 14 / 47 | Consent grammar incl. exact path, repository identity and state history checks. Product tests cover add/list/remove, exact launch-origin lapse, multi-environment profile binding, idempotent re-install, individual unbind, profile removal and all-or-none refusals. Native vendor trust projection and provenance outside the local profile-bind command require separate qualification. |
+| workspace-trust-policy-grant-v1 | 4 | 0 / 0 | 28 original operational grant pairs through the read-only policy verifier. Enrollment returns workspace_trust_policy_enrollment_stub until authority and native consent are qualified. |
+| project-context-leaf1-v1 | 431 | 0 / 0 | Separate env project-context CLI tests: 427 source byte witnesses (61 accepted, 366 specific refusals) and 26 mode projections. Closed-data inspection only. |
+| effective-posture-v1 | 5 | 0 / 0 | 26 paired cases and original digest control through the posture CLI. Product requires independent provenance before executable admission. |
+| context-detectors | 2 | 0 / 0 | All 40 original contact cases ran via profile install and first-use global migration, for 80 CLI operations. Each route accepts 14 and refuses 26. The detector owner checked host/file findings and the independent static canary. |
+| provisioning-origin-v1 | 3 | 10 / 56 | All 16 original authority cases through real resolve/repair, with custom caller B, source A, detached links and malformed/orphaned records. Additional origin inspect/adopt tests require trusted binding and confirm metadata-only validation, idempotence and preservation on refusal. |
+
+Total wire decisions: 1597. The test requires the exact document diagnostic for every rejected input. The observed result had 0 mismatches. Dedicated semantic command tests are separate from this count.
+
+As an independent corpus integrity check, the upstream tools/validate.py at 015993d completed in an isolated offline checkout. It reported 75 validated schemas and 1,294 vector files, including the Slice B-a reference, launcher, lifecycle, hook, retention and transaction scenarios. These reference-model results contribute zero additional csk runtime passes. The table above remains the production coverage boundary.

@@ -292,6 +292,8 @@ class Snapshot:
     canonical_bytes: bytes
     digest: str
     tag_verified: bool = False
+    commit_object: bytes = field(default=b"", compare=False, repr=False)
+    tag_object: bytes = field(default=b"", compare=False, repr=False)
 
     def materialize(self, destination: Path) -> None:
         if destination.exists():
@@ -435,11 +437,10 @@ def validate_operator_ssh_credentials(
         ("known_hosts", "SSH known hosts", "file"),
     ):
         path: Path | None = getattr(credentials, field)
-        if sys.platform == "win32" and path is not None:
-            _validate_windows_ssh_literal_path(path)
         if path is None:
             admitted[field] = None
             continue
+        _validate_ssh_literal_path(path)
         if kind == "socket" and os.name == "nt":
             if path != Path(_WINDOWS_SSH_AGENT_PIPE):
                 raise GitAdmissionError(
@@ -458,8 +459,7 @@ def validate_operator_ssh_credentials(
             raise GitAdmissionError(
                 IDENTITY_INVALID, f"{label} is unavailable"
             ) from exc
-        if sys.platform == "win32":
-            _validate_windows_ssh_literal_path(target)
+        _validate_ssh_literal_path(target)
         valid = (
             stat.S_ISSOCK(info.st_mode)
             if kind == "socket"
@@ -520,20 +520,20 @@ def ssh_endpoint(source: RepositorySource) -> tuple[str, str]:
     return host, path
 
 
-def _validate_windows_ssh_literal_path(path: Path) -> None:
+def _validate_ssh_literal_path(path: Path) -> None:
     if "%" in os.fspath(path) or "${" in os.fspath(path):
         raise GitAdmissionError(
             IDENTITY_INVALID,
-            "Windows SSH paths cannot contain '%' or '${': SSH would expand the pinned path",
+            "SSH paths cannot contain '%' or '${': SSH would expand the pinned path",
         )
 
 
 def _ssh_config_path(path: Path) -> str:
     value = os.fspath(path)
+    _validate_ssh_literal_path(path)
     if sys.platform == "win32":
-        _validate_windows_ssh_literal_path(path)
-        return '"' + value.replace("\\", "/").replace('"', '\\"') + '"'
-    return value
+        value = value.replace("\\", "/")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]:
@@ -633,12 +633,8 @@ def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]
         raise GitAdmissionError(
             IDENTITY_INVALID, "SSH authentication material must be absolute"
         )
-    # ssh parses -o values as configuration text: native backslashes are
-    # escapes there. Windows accepts the slash form of its local pipe path.
-    agent_option = (
-        agent_socket.as_posix() if os.name == "nt" and agent_socket is not None
-        else str(agent_socket)
-    )
+    if identity is not None:
+        _validate_ssh_literal_path(identity)
     if identity is not None and agent_socket is not None:
         # The agent holds the private key, and the identity pins which agent key
         # is offered.  Without the pin a populated agent walks every loaded key
@@ -649,7 +645,7 @@ def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]
                 "-o",
                 "IdentitiesOnly=yes",
                 "-o",
-                f"IdentityAgent={agent_option}",
+                "IdentityAgent=" + _ssh_config_path(agent_socket),
                 "-i",
                 os.fspath(identity),
             )
@@ -673,7 +669,7 @@ def exact_ssh_command(policy: SSHPolicy, argv: Sequence[str]) -> tuple[str, ...]
                 "-o",
                 "IdentityFile=none",
                 "-o",
-                f"IdentityAgent={agent_option}",
+                "IdentityAgent=" + _ssh_config_path(agent_socket),
             )
         )
     else:
@@ -1125,6 +1121,7 @@ def resolve_network_ref(
     *,
     limits: Limits = Limits(),
     connection: NetworkEndpoint | None = None,
+    select_version_tag: Callable[[tuple[str, ...]], str] | None = None,
 ) -> LockedCommit:
     """Resolve one tag or branch to its advertised commit, bounded.
 
@@ -1153,6 +1150,10 @@ def resolve_network_ref(
             IDENTITY_INVALID, "network ref kind or name is invalid"
         )
     wanted = f"refs/tags/{ref_value}" if ref_kind == "tag" else f"refs/heads/{ref_value}"
+    if select_version_tag is not None:
+        if ref_kind != "tag":
+            raise GitAdmissionError(IDENTITY_INVALID, "version selection requires tag transport")
+        wanted = "refs/tags/v*"
     remote_url = source.git if connection is None else connection.remote_url
     _preflight_ssh(source, tool)
     with (
@@ -1230,6 +1231,26 @@ def resolve_network_ref(
             limits=_remaining_limits(limits, deadline),
         )
         _remaining_limits(limits, deadline)
+        if select_version_tag is not None:
+            if len(output) > _LS_REMOTE_MAX_BYTES:
+                raise GitAdmissionError(OBJECT_SEMANTICS_INVALID, "version advertisement is oversized")
+            direct: dict[str, bytes] = {}
+            for line in output.splitlines():
+                oid, sep, raw = line.partition(b"\t")
+                if not sep or not raw.startswith(b"refs/tags/v"):
+                    raise GitAdmissionError(OBJECT_SEMANTICS_INVALID, "version advertisement is malformed")
+                if not raw.isascii() or raw.endswith(b"^{}"):
+                    continue
+                tag = raw[len(b"refs/tags/"):].decode("ascii")
+                if tag in direct or not re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
+                    raise GitAdmissionError(OBJECT_SEMANTICS_INVALID, "version advertisement is ambiguous")
+                direct[tag] = line
+            selected_tag = select_version_tag(tuple(direct))
+            if selected_tag not in direct or not is_valid_ref_name(selected_tag):
+                raise GitAdmissionError(IDENTITY_INVALID, "version is not an advertised tag")
+            ref_value = selected_tag
+            wanted = "refs/tags/" + selected_tag
+            output = direct[selected_tag] + b"\n"
         advertised = _parse_ls_remote(output, wanted=wanted, ref_kind=ref_kind)
         if ref_kind == "branch":
             return advertised
@@ -2300,7 +2321,9 @@ def _prove_repository(
 ) -> Snapshot:
     with _ObjectReader(tool, environment, paths, object_format, limits) as reader:
         commit = _peel_commit(reader, selected, exact_tag, limits.max_tag_depth)
-        tree = _parse_commit(reader.read(commit), object_format)
+        raw_commit = reader.read(commit)
+        tag_bytes = reader.read(selected).data if selected != commit else b""
+        tree = _parse_commit(raw_commit, object_format)
         files: list[SnapshotFile] = []
         _walk_tree(reader, tree, "", 0, limits, {}, files)
     files.sort(key=lambda item: item.path.encode("utf-8"))
@@ -2309,6 +2332,8 @@ def _prove_repository(
         object_format=object_format,
         commit=commit,
         files=tuple(files),
+        commit_object=raw_commit.data,
+        tag_object=tag_bytes,
         canonical_bytes=canonical,
         digest="sha256:" + hashlib.sha256(canonical).hexdigest(),
     )

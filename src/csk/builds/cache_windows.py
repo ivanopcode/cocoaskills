@@ -118,6 +118,7 @@ _FILE_RENAME_INFORMATION_CLASS: Final = 10
 
 _TOKEN_QUERY: Final = 0x0008
 _TOKEN_USER_CLASS: Final = 1
+_TOKEN_OWNER_CLASS: Final = 4
 _ERROR_SUCCESS: Final = 0
 _ERROR_FILE_NOT_FOUND: Final = 2
 _ERROR_PATH_NOT_FOUND: Final = 3
@@ -1517,6 +1518,20 @@ def _object_state(handle: _Handle) -> _ObjectState:
 
 @lru_cache(maxsize=1)
 def _current_user_sid() -> str:
+    return _token_sid(_TOKEN_USER_CLASS, "current user SID")
+
+
+@lru_cache(maxsize=1)
+def _token_default_owner_sid() -> str:
+    """The owner Windows assigns to objects this process creates.
+
+    It is the user SID for an ordinary token. An elevated token of an
+    Administrators member defaults to BUILTIN\\Administrators instead.
+    """
+    return _token_sid(_TOKEN_OWNER_CLASS, "default owner SID")
+
+
+def _token_sid(information_class: int, label: str) -> str:
     api = _api()
     token = ctypes.c_void_p()
     if not api.advapi32.OpenProcessToken(
@@ -1529,23 +1544,24 @@ def _current_user_sid() -> str:
         required = ctypes.c_uint32()
         api.advapi32.GetTokenInformation(
             token,
-            _TOKEN_USER_CLASS,
+            information_class,
             None,
             0,
             ctypes.byref(required),
         )
         error = _last_error()
         if error != _ERROR_INSUFFICIENT_BUFFER or required.value == 0:
-            raise _windows_error(error, "cannot size the current user SID")
+            raise _windows_error(error, f"cannot size the {label}")
         buffer = ctypes.create_string_buffer(required.value)
         if not api.advapi32.GetTokenInformation(
             token,
-            _TOKEN_USER_CLASS,
+            information_class,
             buffer,
             required.value,
             ctypes.byref(required),
         ):
-            raise _windows_error(_last_error(), "cannot read the current user SID")
+            raise _windows_error(_last_error(), f"cannot read the {label}")
+        # TOKEN_USER and TOKEN_OWNER both begin with the SID pointer.
         token_user = ctypes.cast(buffer, ctypes.POINTER(_TokenUser)).contents
         return _sid_string(int(token_user.user.sid))
     finally:
@@ -1686,16 +1702,26 @@ def _read_aces(dacl_pointer: int) -> tuple[_Ace, ...]:
     return tuple(aces)
 
 
-def _validate_manager_home_security(handle: _Handle) -> None:
+def _validate_manager_home_security(
+    handle: _Handle, *, required_access: int = _MANAGER_HOME_REQUIRED_ACCESS, label: str = "manager home"
+) -> None:
     snapshot = _security_snapshot(handle)
     current_sid = _current_user_sid()
-    if snapshot.owner_sid != current_sid:
+    # Only the user, SYSTEM and Administrators may hold mutation rights (the
+    # DACL checks below), and an owner can always rewrite the DACL, so the
+    # owner must be one of them or the token's default owner. Which one it is
+    # depends on the token that created the object: an elevated token gives
+    # its objects BUILTIN\Administrators, while a normal token and a Git Bash
+    # or Cygwin session give theirs the user SID. A ledger written from an
+    # elevated shell stays readable from the others. The DACL checks still
+    # require the manager's own grant.
+    trusted = {current_sid, _SYSTEM_SID, _ADMINISTRATORS_SID}
+    if snapshot.owner_sid not in trusted and snapshot.owner_sid != _token_default_owner_sid():
         raise _UntrustedState(
-            "manager home owner does not match the current manager principal"
+            f"{label} owner does not match the current manager principal"
         )
     if not snapshot.dacl_present:
-        raise _UntrustedState("manager home has an absent or null DACL")
-    trusted = {current_sid, _SYSTEM_SID, _ADMINISTRATORS_SID}
+        raise _UntrustedState(f"{label} has an absent or null DACL")
     manager_grants = 0
     for ace in snapshot.aces:
         if ace.ace_type in {
@@ -1715,14 +1741,14 @@ def _validate_manager_home_security(handle: _Handle) -> None:
                 and (not inherit_only or inheritable)
             ):
                 raise _UntrustedState(
-                    "manager home grants mutation rights to an untrusted principal"
+                    f"{label} grants mutation rights to an untrusted principal"
                 )
     if (
-        manager_grants & _MANAGER_HOME_REQUIRED_ACCESS
-        != _MANAGER_HOME_REQUIRED_ACCESS
+        manager_grants & required_access
+        != required_access
     ):
         raise _UntrustedState(
-            "manager home does not grant the manager principal required control"
+            f"{label} does not grant the manager principal required control"
         )
 
 

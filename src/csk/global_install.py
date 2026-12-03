@@ -47,6 +47,7 @@ from .builds import source as build_source
 from .builds import toolchain as build_toolchain
 from .config import DEFAULT_AGENTS, GlobalConfig
 from .source_identity import SourceIdentityError, canonical_source_identity
+from .snapshot import is_link
 from .sources import publish as source_publish
 
 
@@ -130,24 +131,48 @@ def _collect_retained(
     """Read the installed state of every global skill outside the selection."""
 
     skills_root = global_skills_root(csk_home)
-    if not skills_root.exists():
+    try:
+        root_info = skills_root.lstat()
+    except FileNotFoundError:
         return RetainedGlobalSkills()
+    except OSError as exc:
+        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: {exc}") from exc
+    if is_link(root_info) or not stat.S_ISDIR(root_info.st_mode):
+        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: expected a directory")
     selected = set(selected_names)
     names: set[str] = set()
     context_names: list[str] = []
     commands: dict[str, str] = {}
     references: set[tuple[str, str]] = set()
-    for child in sorted(skills_root.iterdir()):
+    try:
+        children = sorted(skills_root.iterdir())
+    except OSError as exc:
+        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: {exc}") from exc
+    for child in children:
         if child.name.startswith(".") or child.name in selected:
             continue
-        if not child.is_dir() and not child.is_symlink():
+        try:
+            child_info = child.lstat()
+        except OSError as exc:
+            raise GlobalInstallError(f"Cannot inspect retained global skill at {child}: {exc}") from exc
+        if is_link(child_info):
+            raise GlobalInstallError(f"Cannot inspect retained global skill through a link: {child}")
+        if not stat.S_ISDIR(child_info.st_mode):
             continue
-        # A directory with an unreadable marker is still retained: a selective
-        # run must never delete state it did not resolve.
         names.add(child.name)
-        marker = _read_installed_marker(child / ".csk-install.json")
-        if marker is None:
-            continue
+        marker_path = child / ".csk-install.json"
+        try:
+            try:
+                marker_mode = marker_path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(marker_mode):
+                raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: expected a regular file")
+            marker = install_marker.read_install_marker(protocol_json.read_bytes(marker_path, follow_symlinks=False))
+        except (OSError, install_marker.InstallMarkerError) as exc:
+            raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: {exc}") from exc
+        if marker.name != child.name:
+            raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: skill name mismatch")
         # Schema-2 markers carry a typed package instead of a legacy commit
         # and reference no legacy runtime directory; the skill itself stays
         # retained through names.
@@ -306,9 +331,9 @@ def init(csk_home: Path, *, default_agents: list[str] | None = None) -> Path:
     skills.mkdir(parents=True, exist_ok=True)
     bin_dir.mkdir(parents=True, exist_ok=True)
     env_files.write_global_env_files(csk_home)
-    if not path.exists():
+    if not manifest._skillfile_present(path):
         agents = list(default_agents or DEFAULT_AGENTS)
-        _write_json(path, {"schema_version": 1, "agents": agents, "skills": []})
+        _write_json(path, {"schema_version": 1, "agents": agents, "skills": []}, expected=None)
     return path
 
 
@@ -327,7 +352,7 @@ def add_decl(
     if ref_kind not in {"tag", "branch", "revision"}:
         raise GlobalInstallError("global skill must specify tag, branch, or revision")
     path = init(csk_home, default_agents=default_agents)
-    data = _read_global_payload(path)
+    original, data = _read_global_payload(path)
     skills = data.setdefault("skills", [])
     if not isinstance(skills, list):
         raise GlobalInstallError("Global Skillfile field 'skills' must be a list")
@@ -345,14 +370,14 @@ def add_decl(
     if not replaced:
         skills.append(decl)
     manifest.parse_manifest(data, path, scope="global")
-    _write_json(path, data)
+    _write_json(path, data, expected=original)
 
 
 def remove_decl(csk_home: Path, name: str) -> None:
     path = global_skillfile(csk_home)
-    if not path.exists():
+    if not manifest._skillfile_present(path):
         raise GlobalInstallError(f"Global Skillfile not found: {terminal_text(path)}\n  Run 'csk global init' first.")
-    data = _read_global_payload(path)
+    original, data = _read_global_payload(path)
     skillfile_deprecations.require_writable(data)
     skills = data.get("skills")
     if not isinstance(skills, list):
@@ -362,12 +387,12 @@ def remove_decl(csk_home: Path, name: str) -> None:
         raise GlobalInstallError(f"Global skill not declared: {terminal_text(name)}")
     data["skills"] = kept
     manifest.parse_manifest(data, path, scope="global")
-    _write_json(path, data)
+    _write_json(path, data, expected=original)
 
 
 def load_manifest(csk_home: Path) -> manifest.ProjectManifest:
     path = global_skillfile(csk_home)
-    if not path.exists():
+    if not manifest._skillfile_present(path):
         raise GlobalInstallError(f"Global Skillfile not found: {terminal_text(path)}\n  Run 'csk global init' first.")
     loaded = manifest.load_manifest(global_root(csk_home), scope="global")
     if loaded is None:
@@ -396,11 +421,11 @@ def install(
     options: installer.InstallOptions | None = None,
     only: Sequence[str] | None = None,
 ) -> GlobalResult:
+    installer.require_install_posture(config)
     options = options or installer.InstallOptions()
     operator_search_path = build_toolchain.capture_operator_search_path()
     operator_ssh_credentials = installer._capture_operator_ssh_credentials(options)
     operator_https_token = installer._capture_operator_https_token()
-    generation_probe = _global_generation_probe(config)
     csk_home = config.path.parent
     attempts = 2 if options.dry_run else 3
     operation_lock = (
@@ -410,8 +435,14 @@ def install(
     )
     with operation_lock:
         for attempt in range(attempts):
+            registered = _global_consumers_for_plan(csk_home)
+            generation_probe = _global_generation_probe(config, registered)
             try:
                 expected_generation = generation_probe.capture()
+                if registered is not None and registered != _global_consumers_for_plan(csk_home):
+                    raise build_planner.BuildPlanningError(
+                        "concurrent_state_change", "consumer registry changed while capturing the global install plan"
+                    )
                 result = _install_once(
                     config,
                     options=options,
@@ -420,6 +451,7 @@ def install(
                     operator_https_token=operator_https_token,
                     generation_probe=generation_probe,
                     expected_generation=expected_generation,
+                    registered=registered,
                     only=only,
                 )
                 break
@@ -437,7 +469,9 @@ def install(
         else:
             raise AssertionError("unreachable global planning retry state")
 
-    if not options.dry_run and not result.failed:
+    if registered is None and not result.failed:
+        result.messages.append("global: retaining existing runtimes because consumer membership could not be verified")
+    if not options.dry_run and not result.failed and registered is not None:
         try:
             with locking.ManagerHomeLock(csk_home) as home_lock:
                 gc.collect_runtime(config, csk_home, guard=home_lock)
@@ -464,6 +498,7 @@ def _install_once(
     operator_search_path: build_toolchain.OperatorSearchPath,
     operator_ssh_credentials: git_admission.OperatorSSHCredentials | None = None,
     operator_https_token: installer.OperatorHTTPSToken | None = None,
+    registered: list[Path] | None,
     generation_probe: build_planner.GenerationProbe,
     expected_generation: Mapping[str, str],
     only: Sequence[str] | None = None,
@@ -479,10 +514,20 @@ def _install_once(
             global_manifest,
             skills=_select_declarations(global_manifest, only),
         )
+        retained_direct = {}
+        if only:
+            selected_names = {decl.name for decl in selected_manifest.skills}
+            for decl in global_manifest.skills:
+                if decl.name in selected_names:
+                    continue
+                marker = _read_installed_marker(global_skills_root(csk_home) / decl.name / ".csk-install.json")
+                if marker is not None and closure.PROJECT_EDGE in (marker.requirers or ()):
+                    retained_direct[decl.name] = decl
         with ExitStack() as stack:
             nodes = _build_nodes(
                 config,
                 selected_manifest,
+                retained_direct=retained_direct,
                 options=options,
                 stack=stack,
                 result=result,
@@ -581,6 +626,7 @@ def _install_once(
                 build_planner.plan_builds(
                     build_providers,
                     manager_home=csk_home,
+                    allow_toolchain_download=not options.dry_run,
                     operator_search_path=operator_search_path,
                     go_future_families=config_module.resolve_go_future_families(
                         config.builds
@@ -638,6 +684,7 @@ def _install_once(
                 config,
                 nodes,
                 agents,
+                registered=registered,
                 retained=retained,
             )
             target_preimages = installer._capture_target_preimages(
@@ -722,6 +769,7 @@ def _global_materialization_targets(
     nodes: list[closure.ClosureNode],
     agents: list[str],
     *,
+    registered: list[Path] | None,
     retained: RetainedGlobalSkills = RetainedGlobalSkills(),
 ) -> tuple[
     tuple[installer._MaterializationTarget, ...],
@@ -775,13 +823,14 @@ def _global_materialization_targets(
     runtime_references = _global_runtime_references_for_plan(
         config,
         nodes,
+        registered=registered,
         retained=retained,
     )
     if shims.require_real_managed_dir(
         runtime_root,
         label="Runtime directory",
         allow_missing=True,
-    ):
+    ) and runtime_references is not None:
         for skill_dir in runtime_root.iterdir():
             if not skill_dir.is_dir() or skill_dir.is_symlink():
                 continue
@@ -899,8 +948,11 @@ def _global_runtime_references_for_plan(
     config: GlobalConfig,
     nodes: list[closure.ClosureNode],
     *,
+    registered: list[Path] | None,
     retained: RetainedGlobalSkills = RetainedGlobalSkills(),
-) -> set[tuple[str, str]]:
+) -> set[tuple[str, str]] | None:
+    if registered is None:
+        return None
     references = {
         (node.name, node.resolved.commit) for node in nodes
     }
@@ -920,7 +972,7 @@ def _global_runtime_references_for_plan(
                 resolved / ".agents" / "skills"
             )
         )
-    for consumer in consumers.load_consumers(csk_home):
+    for consumer in registered:
         resolved = consumer.resolve()
         if resolved in seen_projects or not resolved.exists():
             continue
@@ -1290,12 +1342,8 @@ def _stage_global_materialization(
         staged_home,
         activation_home=csk_home,
     )
-    _prune_staged_global_runtime(
-        config,
-        nodes,
-        staged_home / "runtime",
-        retained=retained,
-    )
+    # Runtime removals use the same admitted targets as the live transaction.
+    # The private runtime copy is discarded after desired members are published.
     desired.update(
         adapters.stage_project_adapter_targets(
             staging_root / "adapters",
@@ -1339,38 +1387,6 @@ def _stage_global_materialization(
     return desired, messages, dispatch_commands
 
 
-def _prune_staged_global_runtime(
-    config: GlobalConfig,
-    nodes: list[closure.ClosureNode],
-    staged_runtime: Path,
-    *,
-    retained: RetainedGlobalSkills = RetainedGlobalSkills(),
-) -> None:
-    references = _global_runtime_references_for_plan(
-        config,
-        nodes,
-        retained=retained,
-    )
-    if not shims.require_real_managed_dir(
-        staged_runtime,
-        label="Runtime directory",
-        allow_missing=True,
-    ):
-        return
-    for skill_dir in list(staged_runtime.iterdir()):
-        if not skill_dir.is_dir() or skill_dir.is_symlink():
-            continue
-        for commit_dir in list(skill_dir.iterdir()):
-            if (
-                commit_dir.is_dir()
-                and not commit_dir.is_symlink()
-                and (skill_dir.name, commit_dir.name) not in references
-            ):
-                shutil.rmtree(commit_dir)
-        if not any(skill_dir.iterdir()):
-            skill_dir.rmdir()
-
-
 def update(
     config: GlobalConfig,
     *,
@@ -1378,6 +1394,7 @@ def update(
 ) -> GlobalResult:
     result = GlobalResult()
     try:
+        installer.require_install_posture(config)
         global_manifest = load_manifest(config.path.parent)
         # Fetch-only, like 'csk update': no closure is resolved, so the global
         # root keeps its registry entries, including the dependency spellings
@@ -1387,7 +1404,9 @@ def update(
         for decl in global_manifest.skills:
             if decl.git is not None:
                 guard.note(_spelling(decl.git, base), f"{global_manifest.path} (global)")
-        for decl in _select_declarations(global_manifest, only):
+        selected = _select_declarations(global_manifest, only)
+        result.messages.extend(installer.update_registry_posture(config, [decl.name for decl in selected]))
+        for decl in selected:
             try:
                 declared = None if decl.git is None else git_ops.declared_fetch_url(decl.git, base)
                 if declared is not None:
@@ -1462,6 +1481,7 @@ def _build_nodes(
     options: installer.InstallOptions,
     stack: ExitStack,
     result: GlobalResult,
+    retained_direct: Mapping[str, manifest.SkillDecl] | None = None,
 ) -> list[closure.ClosureNode]:
     # One canonical-URL guard for every resolution below: all global
     # declarations count, also when a failing one is isolated.
@@ -1485,6 +1505,7 @@ def _build_nodes(
             fetched_repos=set(),
             stack=stack,
             check_system_commands=check_system_commands,
+            retained_direct=retained_direct,
             spelling_guard=guard,
         )
 
@@ -1538,8 +1559,16 @@ def _recheck_generation(
         )
 
 
+def _global_consumers_for_plan(csk_home: Path) -> list[Path] | None:
+    """An unknown history protects every runtime while dispatch publishes migration refusals."""
+    try:
+        return consumers.load_consumers(csk_home)
+    except ValueError:
+        return None
+
+
 def _global_generation_probe(
-    config: GlobalConfig,
+    config: GlobalConfig, registered: list[Path] | None,
 ) -> build_planner.FilesystemGenerationProbe:
     csk_home = config.path.parent
     root = global_root(csk_home)
@@ -1550,7 +1579,7 @@ def _global_generation_probe(
     )
     consumer_skill_roots = tuple(
         consumer / ".agents" / "skills"
-        for consumer in consumers.load_consumers(csk_home)
+        for consumer in (registered or ())
     )
     return build_planner.FilesystemGenerationProbe(
         (
@@ -1561,7 +1590,7 @@ def _global_generation_probe(
             root / "env.ps1",
             root / "env.sh",
             csk_home / "hybrid" / "skills",
-            consumers.registry_path(csk_home),
+            *((consumers.registry_path(csk_home),) if registered is not None else ()),
             *project_skill_roots,
             *consumer_skill_roots,
             csk_home / "audit",
@@ -1608,17 +1637,20 @@ def _plans_with_available_dependencies(
             return available
 
 
-def _read_global_payload(path: Path) -> dict[str, Any]:
+def _read_global_payload(path: Path) -> tuple[bytes, dict[str, Any]]:
     try:
-        data = protocol_json.loads(protocol_json.read_bytes(path))
+        raw = protocol_json.read_bytes(path, follow_symlinks=False)
+        data = protocol_json.loads(raw)
+    except OSError as exc:
+        raise GlobalInstallError(f"Cannot read global Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     except protocol_json.ProtocolJSONError as exc:
         raise GlobalInstallError(f"Malformed JSON in global Skillfile {terminal_text(path)}: {terminal_text(exc)}") from exc
     if not isinstance(data, dict):
         raise GlobalInstallError(f"Global Skillfile must contain a JSON object: {terminal_text(path)}")
-    return data
+    return raw, data
 
 
-def _write_json(path: Path, data: dict[str, Any]) -> None:
+def _write_json(path: Path, data: dict[str, Any], *, expected: bytes | None) -> None:
     skillfile_deprecations.require_writable(data)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest._write_skillfile_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n", expected=expected)

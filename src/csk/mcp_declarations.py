@@ -647,7 +647,7 @@ def _command_kind(base: str) -> str | None:
 
 def is_recognized_runner(command: str) -> bool:
     """Whether stdio consent can describe a recognized runner recipe."""
-    return _command_kind(_normalize_command(command)) in {"npx", "uvx", "uv", "manager", "unrecognized"}
+    return _command_kind(_normalize_command(command)) in {"npx", "uvx"}
 
 
 def _check_argument_launchers(args: tuple[str, ...], path: str) -> None:

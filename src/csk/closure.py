@@ -243,6 +243,7 @@ def build_closure(
     ref_comparator: Callable[[ClosureNode, _Pending], str] | None = None,
     check_system_commands: bool = True,
     declaration_bases: Mapping[str, Path] | None = None,
+    retained_direct: Mapping[str, manifest.SkillDecl] | None = None,
     spelling_guard: canonical_urls.SpellingGuard | None = None,
 ) -> list[ClosureNode]:
     """Expand direct skills and their requirements into an ordered closure.
@@ -293,8 +294,8 @@ def build_closure(
     bases = declaration_bases or {}
     fetched_repos = fetched_repos if fetched_repos is not None else set()
     label = spelling_guard.label if spelling_guard is not None else ""
-    pending: list[_Pending] = [
-        _Pending(
+    def direct(decl: manifest.SkillDecl) -> _Pending:
+        return _Pending(
             name=decl.name,
             git=decl.git,
             ref=decl.ref,
@@ -308,14 +309,23 @@ def build_closure(
                 else f"{project_manifest.path}{f' ({label})' if label else ''}"
             ),
         )
-        for decl in project_manifest.skills
-    ]
+
+    pending = [direct(decl) for decl in project_manifest.skills]
+    dormant = dict(retained_direct or {})
     if spelling_guard is not None:
         for queued in pending:
             spelling_guard.note(queued.spelling(), queued.place)
 
     while pending:
         item = pending.pop(0)
+        retained = dormant.pop(item.name, None)
+        if retained is not None:
+            # Reaching a previously active direct provider reintroduces its complete declaration.
+            # The ordinary unification checks still compare the consumer's required ref and source.
+            pending.insert(0, item)
+            item = direct(retained)
+            if spelling_guard is not None:
+                spelling_guard.note(item.spelling(), item.place)
         if node_resolver is None and item.git is not None:
             git_ops.validate_git_url(item.git)
         node = nodes.get(item.name)
@@ -687,6 +697,7 @@ def _snapshot_for(
                 commit,
             )
             try:
+                snapshot.check_snapshot_parent(config.path.parent, candidate)
                 info = candidate.lstat()
             except FileNotFoundError:
                 if stack is None:
@@ -709,7 +720,7 @@ def _snapshot_for(
                     f"Raw snapshot cannot be inspected for {source} at "
                     f"{commit}: {candidate}"
                 ) from exc
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            if not snapshot.is_real_directory(info):
                 raise ClosureError(
                     f"Raw snapshot is not a real directory for {source} at "
                     f"{commit}: {candidate}"

@@ -1,0 +1,5 @@
+# Effective posture
+
+The pinned effective-posture/1 contract EPA01–EPA06 defines byte identity, resolved selectors, independently observed qualification and lane authority, admitted profile binding and protected path/lease provenance. EPA-C1 reserves actual start for a consumer with protected inputs. The project-context leaf-1 grammar describes mandatory permission, memory and native-source exclusion facts, but the pinned revision certifies no deployed provider for native-project or strict. Future synthetic qualification never authorizes execution.
+
+Expose separate read-only resolution and verification commands. Resolution derives requested mode/permission and the exact suffix, record digests, launch-state and optional prepared lease relation from evidence. Verification validates the exact bytes before checking cross-record relations. File inputs support audits and conformance witnesses, never production lane approval. Refuse a requested negotiated run before home repair, profile/lease writes and any provider process until a qualified protected consumer exists. Ordinary native launch keeps its separately specified D0018 permission semantics.

@@ -1,0 +1,163 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+import pytest
+
+from csk import cli, config
+
+FIXTURES = Path(__file__).parent / "fixtures/agent_vectors"
+with zipfile.ZipFile(FIXTURES / "corpus.zip") as archive:
+    rows = json.loads(archive.read("machine-claude-env-v1/cases.json"))
+
+
+# The original input bytes, including duplicate names and escaped spellings, must produce the exact diagnostic.
+@pytest.mark.parametrize("row", rows, ids=lambda r:r["id"])
+def test_machine_input(tmp_path, capsys, row):
+    inp = tmp_path / "input"
+    inp.write_bytes(row["input_json"].encode())
+    args = ["env","claude-env","inspect",str(inp)]
+    if row["entry"] == "projection":
+        args += ["--projection"]
+    rc = cli.main(args)
+    output = capsys.readouterr()
+    if row["want"] == "accept":
+        assert rc == 0
+    else:
+        assert rc == 2 and output.err.strip() == "error: " + row["want"] + ": extensions.claude_env"
+        assert not output.out
+
+
+# Two real CLI exec paths, with fake vendors, show per-launch re-read and no cross-target injection.
+def test_machine_child_projection(tmp_path, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("Entry-point test executes synthetic POSIX binaries")
+    package, home, project = [tmp_path / part for part in ("role","operator","project")]
+    for path in (package, home, project):
+        path.mkdir(mode=0o700)
+    csk_config = home / ".cocoaskills/config.json"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CSK_CONFIG", str(csk_config))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "system.json"))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
+    monkeypatch.setenv("BASH_MAX_OUTPUT_LENGTH","ambient")
+    monkeypatch.chdir(project)
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    for name in ("claude","codex"):
+        exe = bins / name
+        exe.write_text("#!" + sys.executable + "\nimport os\nprint(os.environ.get('BASH_MAX_OUTPUT_LENGTH','absent'))\n")
+        exe.chmod(0o700)
+    monkeypatch.setenv("PATH", str(bins) + os.pathsep + os.environ["PATH"])
+    (package / "agent-context.json").write_text('{"name":"role","schema_version":1,"version":"1.0.0"}')
+    assert cli.main(["profile","install",str(package)]) == 0
+    assert cli.main(["env","config","set","current_profile",'"role"']) == 0
+    probe = tmp_path / "selection"
+    def vendor(env):
+        result = subprocess.run([sys.executable,"-m","csk","run",env],capture_output=True,check=False,timeout=15)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.decode().strip()
+    for number in ("8000","65536"):
+        probe.write_text(json.dumps({"BASH_MAX_OUTPUT_LENGTH":number}))
+        assert cli.main(["env","claude-env","set",str(probe)]) == 0
+        assert vendor("claude_code") == number and vendor("codex_cli") == "ambient"
+        assert os.environ["BASH_MAX_OUTPUT_LENGTH"] == "ambient"
+    assert csk_config.with_name("config.json.schema-2.bak").exists()
+    original = json.loads(csk_config.read_bytes())["extensions"]
+    config.save_config(config.load_config(csk_config))
+    assert json.loads(csk_config.read_bytes())["extensions"] == original
+
+
+# Invalid machine bytes fail before projecting a value and never leak the injected key in diagnostics.
+def test_malformed_machine(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "config.json"
+    path.write_text('{"schema_version":9,"extensions":{"claude_env":{"secret-fixture":"x","secret-fixture":"y"}}}')
+    monkeypatch.setenv("CSK_CONFIG", str(path))
+    assert cli.main(["env","claude-env","status"]) != 0
+    err = capsys.readouterr().err
+    assert "malformed JSON in config" in err and "secret-fixture" not in err
+
+with zipfile.ZipFile(FIXTURES / "corpus.zip") as archive:
+    codex = json.loads(archive.read("profile-codex-settings-v1/vectors.json"))["cases"]
+
+
+# Machine-owned store policy must agree with native authority for shared homes;
+# disagreements refuse before creating a home or reading/changing synthetic credential bytes.
+@pytest.mark.parametrize("row",[r for r in codex if r["name"].startswith("storage-")],ids=lambda r:r["name"])
+def test_codex_machine_policy(tmp_path, monkeypatch, capsys, row):
+    if os.name != "posix":
+        pytest.skip("Managed homes currently require POSIX")
+    role, home = tmp_path / "source", tmp_path / "operator"
+    role.mkdir()
+    native = home / ".codex"
+    native.mkdir(parents=True, mode=0o700)
+    cfg = home / ".cocoaskills/config.json"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CSK_CONFIG", str(cfg))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "system.json"))
+    monkeypatch.chdir(tmp_path)
+    (role / "agent-context.json").write_text('{"name":"role","schema_version":2,"version":"1.0.0","codex_settings":{}}')
+    assert cli.main(["profile","install",str(role)]) == 0
+    inputs = row["input"]
+    if inputs["native"] == "read-failure":
+        (native / "config.toml").mkdir()
+    elif inputs["native"] == "parse-failure":
+        (native / "config.toml").write_bytes(b"not [valid TOML")
+    elif inputs["native"] != "absent":
+        (native / "config.toml").write_text("cli_auth_credentials_store = " + json.dumps(inputs["native"]))
+    auth = native / "auth.json"
+    auth.write_text("fixture")
+    auth.chmod(0o600)
+    for key, val in (("credential_store",inputs["credential_store"]),("isolation",inputs["mode"])):
+        assert cli.main(["env","config","set",key,json.dumps({"role":{"codex_cli":val}})]) == 0
+    capsys.readouterr()
+    rc = cli.main(["env","resolve","codex_cli","--profile","role","--repair"])
+    out = capsys.readouterr()
+    expected = row["expected"]["outcome"]
+    if sys.platform == "linux" and inputs["credential_store"] == "keychain":
+        # This unqualified backend is refused before examining the native
+        # selector. These Linux observations are platform refusals, not
+        # successful execution of the corpus's Keychain routing cases.
+        expected = "environment_credential_store_unsupported"
+    managed = cfg.parent / "environments/homes/role/codex_cli"
+    if expected.startswith("admit-"):
+        assert rc == 0, out.err
+        frag = json.loads(out.out)
+        assert frag["fragment"] == "launch-env-fragment-v5"
+        assert frag["codex_settings"] == {"cli_auth_credentials_store":"keyring" if inputs["credential_store"]=="keychain" else "file"}
+        if expected == "admit-native-file":
+            assert (managed / "auth.json").readlink() == auth
+        else:
+            assert not (managed / "auth.json").exists()
+    else:
+        if expected == "refuse-before-link-or-invocation":
+            expected = "environment_credential_unsupported" if inputs["native"] == "unrecognized" else "environment_seed_unreadable"
+        assert rc != 0 and expected in out.err and out.out == ""
+        assert not managed.exists()
+    assert auth.read_text() == "fixture"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Checks the actual Linux admission boundary")
+def test_linux_never_admits_unqualified_keychain(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    home = tmp_path / "operator"
+    home.mkdir()
+    cfg = home / ".cocoaskills/config.json"
+    monkeypatch.setenv("HOME",str(home))
+    monkeypatch.setenv("CSK_CONFIG",str(cfg))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG",str(tmp_path/"system.json"))
+    monkeypatch.chdir(project)
+    (project/"agent-context.json").write_text('{"name":"role","schema_version":1,"version":"1.0.0"}')
+    assert cli.main(["profile","install",str(project)]) == 0
+    assert cli.main(["env","config","set","credential_store",'{"role":{"codex_cli":"keychain"}}']) == 0
+    capsys.readouterr()
+    assert cli.main(["env","resolve","codex_cli","--profile","role","--repair"]) != 0
+    result = capsys.readouterr()
+    assert not result.out and "environment_credential_store_unsupported" in result.err
+    assert not (cfg.parent/"environments/homes/role/codex_cli").exists()
+    assert cli.main(["env","config","set","credential_store",'{"role":{"codex_cli":"file"}}']) == 0
+    assert cli.main(["env","resolve","codex_cli","--profile","role","--repair"]) == 0

@@ -1,0 +1,3 @@
+# Project-context leaf-1 verification
+
+protocol/project-context.md and the project-context-leaf1-v1 manifest identify thirteen closed record grammars, semantic cross-field bounds, a full CCJ-1 identity and source-mode policy. A single record does not authorize a checkout. A read-only verifier validates complete files against the pinned local schema registry, with the true-end amendment for inherited patterns. The mode projector only renders a supplied observation set. Native-project discloses project sources not isolated, and strict requires independently proven source exclusion in addition to permission and memory controls. The executable path continues to reject unsupported negotiated isolation before starting a provider.

@@ -1,0 +1,5 @@
+# Turn receipt design
+
+Use one pair of private pipes and one writer. A correlated control response, a completed thread creation, or a non-streaming pi state admits initial work. Bind the affirmative completion to the same session and turn where the protocol carries both. An early completion, EOF, refusal, unsolicited request or ambiguous response parks the process. A successful write to stdin proves no model work. A positive result under a fake server proves the parser and the ordering only.
+
+Codex follows the protocol state transitions in swarma-session-host/internal/codexadapter/protocol.go (0.167.0). Pi 0.84.2 documents agent_settled as the final boundary after retries and compaction. For ACP v1 use initialize then session/new or negotiated session/load, and require end_turn on the correlated session/prompt response. Client filesystem and terminal capabilities remain empty. The native agy stream reference in a2a docs/antigravity-station.md requires an established successful result as the idle witness. Prefer its native ACP server for a fresh station. Distinguish mail from permission requests and GUI observation from delivery.

@@ -107,7 +107,7 @@ def test_config_parses_and_round_trips_audit_settings(tmp_path):
 
 def test_config_schema_mismatch_fails(tmp_path):
     with pytest.raises(config.ConfigError):
-        config.parse_config({"schema_version": 2, "skills_root": "x", "projects": {}}, tmp_path / "config.json")
+        config.parse_config({"schema_version": 999, "skills_root": "x", "projects": {}}, tmp_path / "config.json")
 
 
 def test_config_requires_projects_field(tmp_path):

@@ -4435,6 +4435,8 @@ def _observe_private_builds(
     effects_before: dict[str, dict[str, _TamperNode | None]] | None = None
     effects_after: dict[str, dict[str, _TamperNode | None]] | None = None
     private_failure_active = False
+    # Witness capture failures, named if the phase is not observed.
+    capture_errors: list[str] = []
     events: list[str] = []
     effect_events: list[str] = []
     persistent_mutations: list[str] = []
@@ -4543,27 +4545,36 @@ def _observe_private_builds(
     def observed_private_builds(*args: Any, **kwargs: Any) -> Any:
         nonlocal before, after, effects_before, effects_after
         nonlocal private_failure_active
-        before = _persistent_tamper_state(
-            watched,
-            excluded_roots=coordination_roots,
-        )
-        effects_before = {
-            label: _persistent_tamper_state(paths)
-            for label, paths in effect_surfaces.items()
-        }
+        try:
+            before = _persistent_tamper_state(
+                watched,
+                excluded_roots=coordination_roots,
+            )
+            effects_before = {
+                label: _persistent_tamper_state(paths)
+                for label, paths in effect_surfaces.items()
+            }
+        except BaseException as exc:
+            capture_errors.append(f"before: {exc!r}")
+            raise
         private_failure_active = True
         try:
             return real_private_builds(*args, **kwargs)
         finally:
-            effects_after = {
-                label: _persistent_tamper_state(paths)
-                for label, paths in effect_surfaces.items()
-            }
-            after = _persistent_tamper_state(
-                watched,
-                excluded_roots=coordination_roots,
-            )
-            private_failure_active = False
+            try:
+                effects_after = {
+                    label: _persistent_tamper_state(paths)
+                    for label, paths in effect_surfaces.items()
+                }
+                after = _persistent_tamper_state(
+                    watched,
+                    excluded_roots=coordination_roots,
+                )
+            except BaseException as exc:
+                capture_errors.append(f"after: {exc!r}")
+                raise
+            finally:
+                private_failure_active = False
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         _install_fake_build_pipeline(
@@ -4630,7 +4641,14 @@ def _observe_private_builds(
         )
         result = installer.install(cfg)[0]
     if before is None or after is None or effects_before is None or effects_after is None:
-        raise AssertionError("private-build failure phase was not observed")
+        # Name why: the install result and any witness capture error
+        # distinguish an early install refusal from an unreadable witness.
+        raise AssertionError(
+            "private-build failure phase was not observed: "
+            f"status={result.status!r} errors={result.errors!r} "
+            f"messages={result.messages!r} effects={effect_events!r} "
+            f"events={events!r} capture_errors={capture_errors!r}"
+        )
     operation_removed = bool(operation_roots) and all(not path.exists() for path in operation_roots)
     protocol_events = [
         event
@@ -4864,7 +4882,9 @@ def _observe_recovery(
             f"{point}:{target.identifier if target else '-'}"
         ),
     )
-    real_resume = transactions.TransactionEngine._resume
+    # recover() replays each journal through _resume_locked under its recovery
+    # scope (R10); observe that per-journal seam, not the commit-time _resume.
+    real_resume = transactions.TransactionEngine._resume_locked
 
     def observed_resume(
         engine_value: transactions.TransactionEngine,
@@ -4878,7 +4898,7 @@ def _observe_recovery(
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(
             transactions.TransactionEngine,
-            "_resume",
+            "_resume_locked",
             observed_resume,
         )
         triggering_lock = locking.ProjectLock(home, triggering)
@@ -6443,7 +6463,7 @@ def _patch_different_toolchain(
         algorithm=toolchain.TOOLCHAIN_ALGORITHM,
         content_sha256="sha256:" + "b" * 64,
         go_relpath=toolchain.GO_RELPATH,
-        go_version=f"go version go1.27.3 {target.goos}/{target.goarch}",
+        go_version=f"go version go1.27.4 {target.goos}/{target.goarch}",
     )
 
     class Session:

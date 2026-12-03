@@ -122,6 +122,7 @@ class Resolution:
     result: str
     attestation: Attestation | None
     warnings: tuple[str, ...] = ()
+    unreachable_urls: frozenset[str] = frozenset()
 
 
 # fetch(url, source_identity, commit, content_sha256) -> list of raw record dicts
@@ -286,6 +287,8 @@ def resolve(
     verification are ignored with a warning.
     """
     warnings: list[str] = []
+    unreachable: set[str] = set()
+    revoked: Attestation | None = None
     audited: Attestation | None = None
     deprecated: Attestation | None = None
     for registry in registries:
@@ -295,10 +298,12 @@ def resolve(
         try:
             payloads = fetch(registry.url, source_identity, commit, content_sha256)
         except RegistryError as exc:
+            unreachable.add(registry.url)
             warnings.append(f"registry {registry.name} unavailable: {exc}")
             continue
         stale_urls: Any = getattr(fetch, "stale_urls", set())
         if isinstance(stale_urls, set) and registry.url in stale_urls:
+            unreachable.add(registry.url)
             warnings.append(f"registry {registry.name} records came from a stale offline cache")
         for payload in payloads:
             try:
@@ -319,17 +324,18 @@ def resolve(
                 key_id=record.key_id,
                 record=record.raw,
             )
-            if record.status == STATUS_REVOKED:
-                return Resolution(RESULT_REVOKED, attestation, tuple(warnings))
+            if record.status == STATUS_REVOKED and revoked is None:
+                revoked = attestation
             if record.status == STATUS_AUDITED and audited is None:
                 audited = attestation
             elif record.status == STATUS_DEPRECATED and deprecated is None:
                 deprecated = attestation
-    if audited is not None:
-        return Resolution(RESULT_AUDITED, audited, tuple(warnings))
-    if deprecated is not None:
-        return Resolution(RESULT_DEPRECATED, deprecated, tuple(warnings))
-    return Resolution(RESULT_UNKNOWN, None, tuple(warnings))
+    for result, evidence in (
+        (RESULT_REVOKED, revoked), (RESULT_AUDITED, audited), (RESULT_DEPRECATED, deprecated)
+    ):
+        if evidence is not None:
+            return Resolution(result, evidence, tuple(warnings), frozenset(unreachable))
+    return Resolution(RESULT_UNKNOWN, None, tuple(warnings), frozenset(unreachable))
 
 
 def verify_snapshot(snapshot: dict[str, Any], pinned_keys: tuple[str, ...]) -> bool:

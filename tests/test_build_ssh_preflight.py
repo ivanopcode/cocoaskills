@@ -6,6 +6,7 @@ import shlex
 
 import pytest
 
+from conftest import make_config
 from csk import build_ssh, cli, config, git_admission, installer
 from csk.build_repository import LockedCommit, parse_repository_source
 from csk.sources import diagnostics, transport
@@ -152,9 +153,10 @@ def test_preflight_precedes_network(monkeypatch, tmp_path, resolve, state):
 # Doctor is observational: forbid config writes, prompts and any probe beyond
 # the bounded metadata runner. OS filtering and token caveats remain visible.
 @pytest.mark.parametrize('platform,label', [('darwin', 'macOS:'), ('linux', 'Linux ('), ('win32', 'Windows (')])
-def test_doctor_read_only_and_os_filter(monkeypatch, capsys, platform, label):
+def test_doctor_read_only_and_os_filter(tmp_path, monkeypatch, capsys, platform, label):
+    cfg = make_config(tmp_path, tmp_path / "skills", tmp_path / "project")
     monkeypatch.setattr(build_ssh.sys, 'platform', platform)
-    monkeypatch.setattr(config, 'load_config', lambda **kwargs: SimpleNamespace(build_ssh=()))
+    monkeypatch.setattr(config, 'load_config', lambda **kwargs: cfg)
     def forbidden(*a, **k):
         pytest.fail('doctor attempted mutation or interaction')
     monkeypatch.setattr(config, 'save_config', forbidden)

@@ -360,8 +360,7 @@ selection:
   RECOMMENDED, per curator-spec#22. The agent holds the private key and the
   named `.pub` pins which single key is offered.
 
-Create the global config with `csk bootstrap` before managing the map
-(see the [first-setup steps](ssh-key-setup.md#first-setup)). Manage it with:
+The first addition creates the machine config. Bootstrap is optional. Manage the map with:
 
 ```sh
 csk config build-ssh add gitlab.example.com/portals/infra \

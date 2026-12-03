@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -777,6 +778,23 @@ class ManagerHomeLock(_ExclusiveFileLock):
         if _STATE.home is not self or not process_holds_home:
             raise LockError("manager-home lock is not held by this execution thread")
         super().assert_held()
+
+
+def held_manager_home_lock(home: Path) -> ManagerHomeLock | None:
+    """Reuse this thread's witness for the same home without reacquiring its lock."""
+    held = _STATE.home
+    if held is not None:
+        held.assert_held()
+        if held.home_identity != canonical_manager_home_identity(home):
+            raise LockOrderError("this thread holds a different manager-home lock")
+    return held
+
+
+def manager_config_write_lock(home: Path) -> ManagerHomeLock | nullcontext[None]:
+    """Reuse this thread's witnessed manager transaction for config writes."""
+    if held_manager_home_lock(home) is not None:
+        return nullcontext()
+    return ManagerHomeLock(home)
 
 
 class GlobalLock(ManagerHomeLock):

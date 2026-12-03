@@ -1,0 +1,47 @@
+# Independent review of the private station candidate
+
+**Verdict at inspection: changes required.** Static inspection covered the working tree based on 1e2c83047648ceb6d4aa6ff538677182e4fbe2ee, including untracked source. Line references identify the pre-fix code. The review used source, tests, the architecture, plan and restore instructions. No vendor, session, credential store, published artifact or test suite was exercised. This is a separate review invocation. A different model identity was not established.
+
+## Verified implementation bugs
+
+| Location | Finding and consequence | Acceptance witness for repair |
+| --- | --- | --- |
+| src/csk/station_runtime.py:245 and src/csk/station_host.py:169 | External delivery accepts a null result or a different valid session ID. The host marks the batch applied and can persist the other ID. The next continuation then targets that conversation. The existing external resume test always returns the same ID. | A plugin returning a different ID, or omitting the required session receipt, leaves the batch unknown and preserves the previous ID. The matching receipt still succeeds. |
+| src/csk/station_runtime.py:130 | Headless pi returns the caller-selected ID solely on a successful process exit, before reading any provider output. This marks even a zero-output exit as applied. | A positive result binds the response to the requested session and turn. An empty or mismatched response leaves the item unresolved. If this interface cannot supply that evidence, refuse the route before delivery and document pi-rpc separately. |
+| src/csk/station_runtime.py:101 | Headless Antigravity copies the entire durable mailbox frame into the new process's command-line arguments. A message received through a private plugin then becomes visible to processes or instrumentation permitted to inspect argv. | Deliver a synthetic marker through a private input channel. Inspect both argv and the protocol receipt with a fake vendor. If this mode has no suitable private input, reject before spawn. |
+| src/csk/station_hooks.py:63 | When an owned hook changes, the loop target replaces the receipt dictionary with the previous hook object. The subsequent assignment adds an event to that object and publishes it as the receipt. Its top-level hooks key fails the next install's receipt validation. An interpreter or installation path change suffices. | Rotate a previously manager-owned command, retain adjacent operator hooks and verify that the updated receipt has exactly the owned event groups. A third install must succeed without edits. The foreign-identical hook test covers a different branch. |
+
+## Release artifact and provenance
+
+**Verified fact.** The raw historical Git commit at 1e2c83047648ceb6d4aa6ff538677182e4fbe2ee has only tree, parent, author and committer headers. Its tree is c5deaba8af96bdcf56607beb0f28437a86de1438. The base commit carries no embedded signature. A signed implementation history remains outstanding.
+
+**Verification gap.** The commands at docs/agents/RESTORE.md:9–16 compare the restored index with the tree ref supplied by the same bundle. This checks internal consistency. A privately retained, independently communicated base and tree ID plus artifact SHA-256 checksums can establish that the recovered bytes match the owner's copy. A co-located checksum file alone cannot authenticate authorship. Use fail-fast restore instructions and check the known base and result tree, including a second clean restoration from the patch. A complete tree and patch are suitable private recovery artifacts pending authorized signing and review. This inspection did not independently re-create either restored checkout.
+
+## Follow-up inspection of the repaired working tree
+
+All four original failure cases are addressed in source. The host now validates both a nonempty session receipt and the previous ID before recording success (station_host.py:168). Headless pi reads a structured session and completion, and Antigravity receives one JSON line over stdin (station_receipts.py:26 and station_runtime.py:103). Hook rotation retains the original receipt dictionary (station_hooks.py:63). The new fixtures in tests/test_station_receipts.py cover matching and missing receipts, mixed sessions, private input and repeated hook installation. They were inspected without execution.
+
+Two additional operational failures remain in this revision.
+
+- **Verified pre-launch state bug.** At src/csk/station_host.py:279–284, the database records the host as active before attempting the persistent reservation. Failure to create that reservation exits outside the cleanup handler. No runner has started, but subsequent startup rejects the active row at line 273 and archival rejects it at station_store.py:254. Make a definite pre-spawn failure clear the active row while retaining any unresolved reservation after an ambiguous transaction. Check that an injected reservation failure leaves the station restartable and calls no plugin lifecycle operation.
+- **Verified resource bound bug.** At src/csk/station_runtime.py:104–129, stdout flows directly into an unrestricted temporary file on the station filesystem. The 8 MiB limit is checked only after child exit. A noisy child can exhaust the partition, including space needed for the durable queue. Bound output while the process runs. An over-limit producer must stop under existing child custody and leave the operation unknown. A bounded successful receipt must still apply.
+
+**Packaging status at inspection.** The interim out/csk-agents.bundle lists tree 43834226024a940e789451a05d8e72febe30a670. The tree listing contains none of src/csk/station_receipts.py, tests/test_station_receipts.py, docs/agents/RESTORE.md or this review. Rebuild the bundle and binary patch after all final source and handoff changes. Check the fixed base and tree IDs and compare restored worktrees from both transport forms. The older bundle cannot establish delivery of the reviewed fixes. The restore block at docs/agents/RESTORE.md:5–16 also needs fail-fast execution and verification of the independently known base.
+
+## Closure of the reservation and output findings
+
+The pre-spawn active-row finding is closed in the reviewed source. At src/csk/station_host.py:282–307 the host reserves before publishing active, records successful acquisition, and skips runner.stop when startup has not begun. The reservation refusal fixture checks the exception and empty active row. Its raising stop sentinel alone does not prove absence of a stop call because the production cleanup catches that exception. Explicitly recording calls would strengthen that assertion.
+
+The disk-exhaustion finding is also closed in source. At src/csk/station_pipes.py:44–53 the selector reads at most one byte beyond the remaining allowance and rejects overflow while the producer is running. Headless stdout uses a pipe. The handler at src/csk/station_runtime.py:129–132 attempts termination and leaves the queue item unresolved. The bounded-pipe fixture inspects rejection before child exit and performs its own teardown.
+
+A related recovery issue remains. On an oversized reply or pipe timeout, the error handler calls Headless.stop, which sets self.stopping permanently (station_runtime.py:145). After confirmed child and group exit, status reports idle (line 68). The operator can reconcile for retry, but each subsequent delivery then raises NoStart because the stop flag is still set (line 105). A clean station restart resets this flag. Before advertising in-place retry, distinguish failure cleanup from operator shutdown or report the restart requirement through status. The evidence here is static inspection only. Final artifact verification belongs to the packaging owner.
+
+## Producer verification after the final recheck
+
+The overflow/timeout path terminates the offending child without setting the host's permanent shutdown flag. A commanded shutdown reports down or parked. test_headless_overflow_retry exceeded the actual 8 MiB limit, inspected the parked unknown outcome, reconciled it with the original attempt, and successfully completed a retry in the same host (one passing case). The earlier 30-test receipt and entry-point rerun passed after the fixture transaction was committed before reservation. Final bundle and patch restorations are separate packaging checks in evidence/restore.txt.
+
+## Independent closure of headless retry and restore procedure check
+
+**Headless retry finding closed in source.** The error path at src/csk/station_runtime.py:133 now calls _terminate(closing=False). Only a requested shutdown sets the permanent flag at line 151. The fixture at tests/test_station_receipts.py:140 exercises overflow, an unknown item, operator reconciliation and a successful retry between one station up and one station down. It does not sample the host PID. This review inspected the fixture without executing it.
+
+**Restore provenance.** At inspection, docs/agents/RESTORE.md:6 enables fail-fast shell execution, and line 16 checks the full historical base ID. Line 17 checks the fetched tree against TREE.txt, which line 9 reads from beside the bundle. This establishes consistency with the manifest supplied in that directory. Independent provenance requires comparing that value with the owner's separately retained tree ID. The script as inspected does not require the independent input. No bundle restoration was performed in this review.

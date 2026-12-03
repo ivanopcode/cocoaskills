@@ -1,0 +1,5 @@
+# Native hook review
+
+The Claude launch adds a manager-built settings argument and rejects an existing settings override. The Codex path merges manager entries into the protected managed-home hooks document, records a receipt and publishes through the common transaction engine. A callback verifies the native process lock, event and hashed epoch before consulting the durable station queue. Silent or repeated Stop callbacks cannot keep a turn alive after the watermark advances. The hook uses the established station mailbox and emits no terminal input.
+
+One issue to resolve is the receipt's adoption of an identical pre-existing hook. In the current merge loop, a group already in an operator-owned list can be recorded as manager-owned even when no group was added. Later upgrade can then remove that user's pre-existing group. Record only inserted entries or refuse unowned identical groups on first adoption. Verify that an unrelated user hook and its ordering survive both install and upgrade. Limit opaque enrollments to managed paths; a stable identifier or matching command string alone cannot transfer ownership.

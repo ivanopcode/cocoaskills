@@ -1994,6 +1994,152 @@ def test_rollback_refuses_to_overwrite_unknown_current_bytes_and_keeps_journal(
     assert live.read_text(encoding="utf-8") == "foreign-success"
 
 
+# Interrupted publication preserves the rejected bytes and keeps enough state for a later retry.
+@pytest.mark.parametrize(
+    "crash_point,changed,reason",
+    [
+        ("after_backup", "live", "target has both backup and unknown live bytes"),
+        ("after_install", "live", "unknown bytes appeared before install"),
+        ("after_backup", "staged", "staged target changed"),
+        ("target_committed", "live", "committed target changed"),
+        ("before_cleanup", "live", "cleanup refused changed target"),
+    ],
+)
+def test_recovery_refuses_changed_publication_bytes(tmp_path, crash_point, changed, reason):
+    home = tmp_path / "home"
+    live = _write(tmp_path / "live", "old")
+    desired = _write(tmp_path / "source", "new")
+
+    def interrupt(point, target):
+        if point == crash_point:
+            raise SimulatedCrash(point)
+
+    with ManagerHomeLock(home) as lock:
+        engine = TransactionEngine(home, fault_hook=interrupt)
+        plan = _plan("txn-bytes", tmp_path, _target("10-context", "skill", live, desired))
+        prepared = engine.prepare(lock, plan)
+        record = prepared.targets[0]
+        assert record.staged_path is not None
+        backup = Path(record.backup_path)
+        staged = Path(record.staged_path)
+        rollback = Path(record.rollback_path)
+        journal = engine.journal_root / "txn-bytes.json"
+        with pytest.raises(SimulatedCrash, match=crash_point):
+            engine.commit(lock, "txn-bytes")
+
+        changed_path = live if changed == "live" else staged
+        prior = changed_path.read_bytes() if changed_path.exists() else None
+        changed_path.write_bytes(b"unrecorded")
+        recovering = TransactionEngine(home)
+        with pytest.raises(
+            transactions.TransactionIncompleteError, match=reason + ": 10-context/skill"
+        ) as raised:
+            recovering.recover(lock)
+        cleanup = crash_point == "before_cleanup"
+        assert raised.value.code == ("transaction_cleanup_deferred" if cleanup else "transaction_rollback_deferred")
+        assert journal.is_file()
+        assert changed_path.read_bytes() == b"unrecorded"
+        assert not rollback.exists()
+        if changed == "staged":
+            # Rollback already restored the preimage when it noticed the foreign staged file at cleanup.
+            assert live.read_bytes() == b"old" and not backup.exists()
+        else:
+            assert backup.read_bytes() == b"old"
+            if crash_point == "after_backup":
+                assert staged.read_bytes() == b"new"
+            else:
+                assert not staged.exists()
+
+        if prior is None:
+            changed_path.unlink()
+        else:
+            changed_path.write_bytes(prior)
+        recovering.recover(lock)
+        assert live.read_bytes() == (b"new" if cleanup else b"old")
+        assert not any(path.exists() for path in (journal, backup, staged, rollback))
+
+
+# Rollback restores only the recorded backup, with the recorded sidecar and an empty destination.
+@pytest.mark.parametrize(
+    "changed,reason",
+    [
+        ("backup", "backup changed before rollback"),
+        ("rollback", "rollback sidecar contains unknown bytes"),
+        ("destination", "rollback refused to overwrite live bytes"),
+    ],
+)
+def test_rollback_rechecks_interrupted_restore(tmp_path, monkeypatch, changed, reason):
+    home = tmp_path / "home"
+    live = _write(tmp_path / "live", "old")
+    desired = _write(tmp_path / "source", "new")
+
+    def interrupt_commit(point, target):
+        if point == "after_install":
+            raise SimulatedCrash(point)
+
+    with ManagerHomeLock(home) as lock:
+        engine = TransactionEngine(home, fault_hook=interrupt_commit)
+        plan = _plan("txn-restore", tmp_path, _target("10-context", "skill", live, desired))
+        prepared = engine.prepare(lock, plan)
+        record = prepared.targets[0]
+        assert record.staged_path is not None
+        backup = Path(record.backup_path)
+        staged = Path(record.staged_path)
+        rollback = Path(record.rollback_path)
+        journal = engine.journal_root / "txn-restore.json"
+        with pytest.raises(SimulatedCrash, match="after_install"):
+            engine.commit(lock, "txn-restore")
+        rename = transactions._native_rename_no_replace
+
+        def interrupt_restore(source, destination):
+            if source == backup and destination == live:
+                raise SimulatedCrash("before restore")
+            rename(source, destination)
+
+        recovering = TransactionEngine(home)
+        with monkeypatch.context() as patch:
+            patch.setattr(transactions, "_native_rename_no_replace", interrupt_restore)
+            with pytest.raises(SimulatedCrash, match="before restore"):
+                recovering.rollback(lock, "txn-restore")
+
+        assert not live.exists() and not staged.exists()
+        assert backup.read_bytes() == b"old" and rollback.read_bytes() == b"new"
+        if changed != "destination":
+            (backup if changed == "backup" else rollback).write_bytes(b"unrecorded")
+        before = (journal.read_bytes(), backup.read_bytes(), rollback.read_bytes())
+        with monkeypatch.context() as patch:
+            if changed == "destination":
+                # Model a writer at the final destination recheck, after the first observation found it absent.
+                digest = transactions._target_digest
+
+                def observe(target, path):
+                    value = digest(target, path)
+                    if path == rollback and not live.exists():
+                        live.write_bytes(b"unrecorded")
+                    return value
+
+                patch.setattr(transactions, "_target_digest", observe)
+            with pytest.raises(
+                transactions.TransactionIncompleteError, match=reason + ": 10-context/skill"
+            ) as raised:
+                recovering.recover(lock)
+        assert raised.value.code == "transaction_rollback_deferred"
+        assert (journal.read_bytes(), backup.read_bytes(), rollback.read_bytes()) == before
+        assert not staged.exists()
+        if changed == "destination":
+            assert live.read_bytes() == b"unrecorded"
+            live.unlink()
+        else:
+            assert not live.exists()
+            if changed == "backup":
+                backup.write_bytes(b"old")
+            else:
+                rollback.write_bytes(b"new")
+        recovering.recover(lock)
+        assert live.read_bytes() == b"old"
+        assert not any(path.exists() for path in (journal, backup, staged, rollback))
+
+
 def test_corrupt_journal_cannot_redirect_recovery_sidecars(tmp_path: Path):
     home = tmp_path / "home"
     live = _write(tmp_path / "live", "old")

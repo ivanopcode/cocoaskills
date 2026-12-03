@@ -638,6 +638,9 @@ def test_credential_reads_go_through_git_on_every_platform(
 def test_credential_calls_disable_interactive_prompting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Fills keep helpers available but suppress ambient and Git-configured prompt programs.
+    monkeypatch.setenv("GIT_ASKPASS", "fixture-askpass")
+    monkeypatch.setenv("SSH_ASKPASS", "fixture-askpass")
     seen: dict[str, str] = {}
 
     class _Completed:
@@ -645,6 +648,7 @@ def test_credential_calls_disable_interactive_prompting(
         stdout = b""
 
     def fake_run(argv, **kwargs):  # type: ignore[no-untyped-def]
+        assert ("-c", "core.askPass=") in zip(argv, argv[1:])
         seen.update(kwargs["env"])
         return _Completed()
 
@@ -652,6 +656,7 @@ def test_credential_calls_disable_interactive_prompting(
     assert build_https.read_host_credentials("gitlab.example.com") is None
     assert seen["GIT_TERMINAL_PROMPT"] == "0"
     assert seen["GCM_INTERACTIVE"] == "never"
+    assert seen["GIT_ASKPASS"] == seen["SSH_ASKPASS"] == ""
 
 
 def test_operator_home_is_pinned_for_the_helper_lookup(

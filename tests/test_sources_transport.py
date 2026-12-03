@@ -498,6 +498,11 @@ class _LiveSshd:
         self._log = (root / "sshd.log").open("wb")
         args = [
             os.fspath(sshd),
+            # Own the listening address and configuration even on a machine with custom sshd defaults.
+            "-f",
+            os.devnull,
+            "-o",
+            "ListenAddress=127.0.0.1",
             "-D",
             "-e",
             "-p",
@@ -1974,7 +1979,7 @@ def test_transport_provenance_stays_out_of_lock_and_package_identity() -> None:
         result.snapshot.digest,
         CompilerIdentity(
             content_sha256="sha256:" + "a" * 64,
-            go_version="go1.27.3",
+            go_version="go1.27.4",
             go_relpath="bin/go",
             goos="darwin",
             goarch="arm64",

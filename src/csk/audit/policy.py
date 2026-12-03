@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .model import Decision, Finding, Severity
+from .model import TEXT_LIMIT_EVIDENCE, Decision, Finding, Severity
 
 
 _SEVERITY_RANK = {
@@ -12,9 +12,20 @@ _SEVERITY_RANK = {
 }
 
 
+def incomplete(findings: tuple[Finding, ...]) -> bool:
+    """Resource limits left part of the input or its findings unexamined."""
+    return any(
+        finding.id in {"audit.request.too-large", "static.opaque.finding-limit"}
+        or (finding.id == "static.opaque.unanalyzable-artifact" and finding.evidence == TEXT_LIMIT_EVIDENCE)
+        for finding in findings
+    )
+
+
 def decide(findings: tuple[Finding, ...], *, mode: str, fail_on: str) -> Decision:
     if not findings:
         return Decision.ALLOW
+    if mode == "strict" and incomplete(findings):
+        return Decision.BLOCK
     if mode != "strict" or fail_on == "off":
         return Decision.WARN
     threshold = _threshold_rank(fail_on)

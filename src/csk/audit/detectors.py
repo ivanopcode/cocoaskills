@@ -9,7 +9,7 @@ import os
 import re
 import shlex
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from itertools import chain, islice
 from pathlib import Path
@@ -17,12 +17,17 @@ from urllib.parse import urlparse
 
 from .secret_values import MAX_FINDINGS_PER_FILE, detect_and_mask, finding_limit, mask_output_text, sanitize_findings
 from .capabilities import CapabilityManifest
-from .model import SECRET_REASONS, CapabilityViolation, Finding, Location, Severity, Surface
+from .model import SECRET_REASONS, TEXT_LIMIT_EVIDENCE, CapabilityViolation, Finding, Location, Severity, Surface
 
 
 MAX_TEXT_BYTES = 1_000_000
 SECRET_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "PASS", "KEY", "PRIVATE")
 
+_PYTHON_INTERPRETER = re.compile(r"pythonw?(?:[0-9]+(?:\.[0-9]+)*)?")
+_PIPE_RHS = re.compile(r"\s*([^|&;()<>\n]*)")
+_WRAPPER_FLAGS = {"env": {"-i", "--ignore-environment", "-S"},
+                  "sudo": {"-n", "--non-interactive", "-E", "--preserve-env", "-H"}}
+_WRAPPER_OPTIONS = {"env": {"-u", "--unset"}, "sudo": {"-u", "--user", "-g", "--group"}}
 _PYTHON_SHELL_TRUE_RE = re.compile(r"\bshell\s*=\s*True\b")
 _URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
 _ENV_RE = re.compile(
@@ -91,7 +96,10 @@ def _file_findings(rel_path: str, text: str, capabilities: CapabilityManifest, m
     yield from secrets
     if any(f.id == 'static.opaque.finding-limit' for f in secrets):
         return
-    python_source = Path(rel_path).suffix.lower() in {'.py', '.pyw', '.pyi'} or re.match(r'#![^\n]*\bpython[0-9.]*\b', text) is not None
+    python_source = Path(rel_path).suffix.lower() in {".py", ".pyw", ".pyi"}
+    if not python_source and text.startswith("#!"):
+        first_line = text.partition("\n")[0]
+        python_source = _PYTHON_INTERPRETER.fullmatch(_literal_command(first_line[2:])) is not None
     tree = _parse_python(text) if python_source else None
     for finding in chain(_detect_curl_pipe(rel_path, text), _detect_python_shell_true(rel_path, text),
                          _detect_network_urls(rel_path, text, capabilities),
@@ -124,7 +132,7 @@ def _iter_text_files(snapshot: Path) -> Iterable[tuple[str, str] | Finding]:
                 yield _opaque_finding(rel_path, "scan skipped: non-regular file")
                 continue
             if metadata.st_size > MAX_TEXT_BYTES:
-                yield _opaque_finding(rel_path, "scan skipped: size exceeds text limit")
+                yield _opaque_finding(rel_path, TEXT_LIMIT_EVIDENCE)
                 continue
             with path.open("rb") as stream:
                 raw = protocol_json._read_bounded(stream, MAX_TEXT_BYTES)
@@ -133,7 +141,7 @@ def _iter_text_files(snapshot: Path) -> Iterable[tuple[str, str] | Finding]:
             yield _opaque_finding(rel_path, "scan skipped: read error")
             continue
         if len(raw) > MAX_TEXT_BYTES:
-            yield _opaque_finding(rel_path, "scan skipped: size exceeds text limit")
+            yield _opaque_finding(rel_path, TEXT_LIMIT_EVIDENCE)
             continue
         if b"\x00" in raw:
             yield _opaque_finding(rel_path, "scan skipped: NUL byte (binary content)")
@@ -163,23 +171,107 @@ def _walk_files(snapshot: Path) -> Iterable[Path | Finding]:
                 yield path
 
 
+def _literal_words(command: str) -> Iterator[str]:
+    """Read literal words in linear time, including quoted parts of the same word."""
+    word: list[str] = []
+    quote = ""
+    escaped = False
+    started = False
+    for char in command:
+        if escaped:
+            if quote == '"' and char not in '"\\`$\n':
+                word.append("\\")
+            if char != "\n":
+                word.append(char)
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+            else:
+                word.append(char)
+        elif char in "'\"":
+            quote = char
+        elif char.isspace():
+            if started:
+                yield "".join(word)
+                word.clear()
+                started = False
+            continue
+        else:
+            word.append(char)
+        started = True
+    if started and not (quote or escaped):
+        yield "".join(word)
+
+
+def _literal_command(command: str) -> str:
+    """Read a literal command name through supported env and sudo prefixes."""
+    words = _literal_words(command)
+    wrapper = ""
+    for word in words:
+        if wrapper:
+            if word == "--":
+                wrapper = ""
+                continue
+            if word in _WRAPPER_FLAGS[wrapper]:
+                continue
+            if word.partition("=")[0] in _WRAPPER_OPTIONS[wrapper]:
+                if "=" not in word:
+                    next(words, None)
+                continue
+            if wrapper == "env" and re.match(r"[A-Za-z_][A-Za-z_0-9]*=", word):
+                continue
+        name = word.rpartition("/")[2] if word.startswith("/") else word
+        if name in _WRAPPER_FLAGS:
+            wrapper = name
+            continue
+        return name
+    return ""
+
+
+def _is_pipe_interpreter(command: str) -> bool:
+    name = _literal_command(command)
+    return name in {"sh", "bash", "zsh"} or _PYTHON_INTERPRETER.fullmatch(name) is not None
+
+
+def _example_quote(prefix: str) -> str:
+    """Find the surrounding quote on a prose or source-code example."""
+    quote = ""
+    for match in re.finditer(r"""\\.|['"`]""", prefix):
+        mark = match.group()
+        if mark == quote:
+            quote = ""
+        elif not quote and len(mark) == 1:
+            quote = mark
+    return quote
+
+
 def _detect_curl_pipe(rel_path: str, text: str) -> Iterable[Finding]:
     newlines = [i for i, char in enumerate(text) if char == "\n"]
-    # Each segment is inspected once, rather than rescanning its suffix per curl.
+    # Each segment is bounded by the next command operator, regardless of how
+    # many source words or pipelines occur on the same line.
     for segment in re.finditer(r"[^|;\n]+", text):
         end = segment.end()
-        if end == len(text) or text[end] != '|':
+        if end == len(text) or text[end] != "|":
             continue
-        target = re.compile(r"\s*(?:sh|bash|zsh|python)\b").match(text, end + 1)
         source = re.search(r"\b(?:curl|wget)\b", segment.group())
-        if target and source:
-            start = segment.start() + source.start()
-            yield (_finding(
-                finding_id="static.shell.curl-pipe", category="shell-pipe-install",
-                severity=Severity.HIGH, rel_path=rel_path, text=text, start=start,
-                evidence=text[start:target.end()],
-                line=bisect_left(newlines, start) + 1,
-            ))
+        if source is None:
+            continue
+        target = _PIPE_RHS.match(text, end + (2 if text.startswith("|&", end) else 1))
+        assert target is not None
+        command = target[1]
+        if not _is_pipe_interpreter(command):
+            quote = _example_quote(segment.group()[:source.start()])
+            if not quote or quote not in command or not _is_pipe_interpreter(command.partition(quote)[0]):
+                continue
+        start = segment.start() + source.start()
+        yield _finding(
+            finding_id="static.shell.curl-pipe", category="shell-pipe-install",
+            severity=Severity.HIGH, rel_path=rel_path, text=text, start=start,
+            evidence="curl | sh", line=bisect_left(newlines, start) + 1,
+        )
 
 
 def _detect_python_shell_true(rel_path: str, text: str) -> Iterable[Finding]:

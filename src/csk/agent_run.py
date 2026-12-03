@@ -1,0 +1,263 @@
+"""Apply an in-process environment fragment and enter the selected runtime."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+from . import agent_env, agent_models, config, protocol_json
+from .agent_config import validate_wire
+from .agent_env_adapters import ADAPTERS, PROMPT_CHANNELS, home_env, mcp_file, codex_overrides
+from .agent_profiles import load_profile
+
+def _defaults(root: Path, env_id: str) -> dict[str, Any]:
+    try:
+        data = protocol_json.loads(protocol_json.read_bytes(root / "launch-defaults.json", follow_symlinks=False))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or data.keys() != {"schema_version", "defaults"} or not isinstance(data["defaults"], dict):
+        raise ValueError("defaults_config_invalid")
+    selections = {}
+    for key, original in data["defaults"].items():
+        if not isinstance(original, dict) or not original or key not in ADAPTERS:
+            raise ValueError("defaults_config_invalid")
+        fields = dict(original)
+        if fields.pop("permissions", "native") not in {"native", "yolo"}:
+            raise ValueError("defaults_config_invalid")
+        if fields:
+            selections[key] = fields
+    agent_models.validate({"schema_version": data["schema_version"], "models": selections})
+    return dict(data["defaults"].get(env_id, {}))
+
+
+def _managed_file(home: Path, name: str) -> str:
+    path = Path(name)
+    if not path.is_absolute() or not path.is_relative_to(home) or path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError("environment_launch_surface_invalid")
+    return str(path)
+
+
+def _channels(fragment: dict[str, Any], home: Path, argv: list[str], env: dict[str, str], *, prompt: bool, mcp: bool) -> None:
+    ident = fragment["environment"]
+    if prompt and "system_prompt" in fragment:
+        section = fragment["system_prompt"]
+        if section["channels"] != PROMPT_CHANNELS.get(ident):
+            raise ValueError("environment_launch_channel_invalid")
+        path = _managed_file(home, section["path"])
+        first = section["channels"][0]
+        if first["kind"] == "config-key":
+            argv.extend(["-c", first["key"] + "=" + json.dumps(path)])
+        else:
+            argv.extend([first["flag"], path])
+    if mcp and "mcp" in fragment:
+        section = fragment["mcp"]
+        relative, _, descriptor = mcp_file(ident, {})
+        path = _managed_file(home, section["path"])
+        if section["channels"] != [descriptor] or Path(path) != home / relative:
+            raise ValueError("environment_launch_channel_invalid")
+        if any(not env.get(name) for name in section["env_names"]):
+            raise ValueError("environment_required_variable_missing")
+        if descriptor["kind"] == "flag":
+            argv.extend([descriptor["flag"], descriptor.get("name", path), *descriptor.get("with", [])])
+        elif descriptor["kind"] == "variable":
+            env[descriptor["variable"]] = path
+
+
+def _mode(fragment: dict[str, Any], explicit: str | None, default: str | None, native: list[str]) -> str:
+    policy = fragment.get("permissions", {})
+    if policy.get("locked"):
+        if "yolo" in (explicit, default):
+            raise ValueError("environment_permissions_locked")
+        return "native"
+    mode = explicit
+    if not mode and policy.get("source") == "profile":
+        mode = policy["mode"]
+    if not mode:
+        interactive = (sys.stdin.isatty() and sys.stdout.isatty() and not {"CI", "GITHUB_ACTIONS"}.intersection(os.environ)
+                       and not {"-p", "--print", "exec", "run", "serve", "app-server", "--mode"}.intersection(native))
+        mode = default or ("yolo" if interactive else "native")
+    if mode == "yolo" and not policy:
+        raise ValueError("permission_policy_unsupported")
+    return mode
+
+
+def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None = None,
+                effort: str | None = None, permissions: str | None = None,
+                native_args: list[str] | None = None, system_prompt: bool = True, mcp: bool = True,
+                protocol_selection: dict[str, Any] | None = None, managed: bool = False) -> tuple[list[str], dict[str, str]]:
+    revision = fragment.get("fragment")
+    if revision not in {f"launch-env-fragment-v{n}" for n in (1, 2, 3, 4, 5, 7, 9)}:
+        raise ValueError("environment_fragment_unsupported")
+    if revision != "launch-env-fragment-v9" and ("command_root" in fragment or fragment.get("path_prepend")):
+        raise ValueError("profile_command_root_invalid")
+    validate_wire(revision, fragment)
+    ident, profile = fragment["environment"], fragment["profile"]["name"]
+    home = agent_env.managed_home(csk_home, ident, profile)
+    if fragment["env"] != home_env(ident, home):
+        raise ValueError("environment_fragment_home_invalid")
+    if fragment.get("home") and fragment["home"] != {"transport": "flag", "path": str(home)}:
+        raise ValueError("environment_fragment_home_invalid")
+    native = list(native_args or [])
+    settings = load_profile(csk_home,profile,ident)
+    advertised = {k:fragment[k] for k in ("path_prepend","command_root") if k in fragment}
+    if (settings["pin"] != "sha256:"+fragment["profile"]["lock_sha256"] or
+            advertised != settings["command_fragment"]):
+        raise ValueError("profile_command_root_invalid")
+    machine = _defaults(csk_home, ident)
+    choice = {**machine, **settings.get("models", {}).get(ident, {})}
+    mode = _mode(fragment, permissions, machine.get("permissions"), native)
+    from .agent_command_path import assemble
+    selected_root = None
+    if fragment.get("path_prepend") or fragment.get("command_root"):
+        from .agent_profiles import verify_command_root
+        selected_root = verify_command_root(csk_home, fragment, profile_data=settings)
+    base_path, final_path = assemble(csk_home, selected_root, os.environ.get("PATH",""), managed=managed)
+    executable = shutil.which(ADAPTERS[ident].executable,path=base_path) if base_path else None
+    if executable is None:
+        raise ValueError("environment_executable_missing")
+    argv = [str(Path(executable).absolute())]
+    env = dict(os.environ)
+    env.update(fragment["env"])
+    env["PATH"] = final_path
+    if ident == "antigravity":
+        argv.extend(["--gemini_dir", str(home)])
+    if ident == "muse" and native[:1] in (["exec"], ["serve"]):
+        argv.append(native.pop(0))
+    if fragment.get("root_context", {}).get("exclusive"):
+        if ident != "muse" or "serve" in argv:
+            raise ValueError("environment_root_context_unsupported")
+        argv.extend(["--no-foreign-personal-context"] if "exec" in argv else ["-c", "context.foreign_personal_skills=false"])
+    if ident == "muse" and revision in {"launch-env-fragment-v1", "launch-env-fragment-v2", "launch-env-fragment-v3"}:
+        raise ValueError("environment_fragment_unsupported")
+    store = codex_overrides(fragment)
+    native_options = native[:native.index("--")] if "--" in native else native
+    assignments = []
+    for i, token in enumerate(native_options):
+        if token in {"-c", "--config"} and i + 1 < len(native_options):
+            assignments.append(native_options[i + 1])
+        elif token.startswith("--config="):
+            assignments.append(token.partition("=")[2])
+        elif token.startswith("-c") and not token.startswith("--"):
+            assignments.append(token[2:].lstrip("="))
+    for key, value in store.items():
+        if ident != "codex_cli" or key != "cli_auth_credentials_store" or value not in {"file", "keyring"}:
+            raise ValueError("environment_credential_conflict")
+        if any(setting.partition("=")[0].strip().strip("\"'") == key for setting in assignments):
+            raise ValueError("environment_credential_conflict")
+        argv.extend(["-c", key + "=" + json.dumps(value)])
+    if ident == "antigravity" and any(arg.split("=", 1)[0].lstrip("-") in {"gemini-dir", "gemini_dir"} for arg in native):
+        raise ValueError("environment_fragment_home_invalid")
+    _channels(fragment, home, argv, env, prompt=system_prompt, mcp=mcp)
+    groups = settings.get("providers", {}).get(ident, {})
+    if groups:
+        agent_models.admit_provider_names(settings, ident, config.load_config(quiet=True).agent_policy())
+    for entry in groups.values():
+        if not env.get(entry["env_name"]):
+            raise ValueError("profile_provider_variable_missing")
+    selected = model or choice.get("model")
+    native_model = any(v in ("--model", "-m") or v.startswith(("--model=", "-m=")) for v in native_options)
+    if selected and not native_model:
+        provider, bare = agent_models.provider_selection(ident, selected, groups)
+        if provider and bare is not None:
+            selected = provider + "/" + bare
+    effort = effort or choice.get("effort")
+    if protocol_selection is not None:
+        protocol_selection.update(model=selected, effort=effort)
+        if ident == "codex_cli" and selected and "/" in selected:
+            provider, _, bare = selected.partition("/")
+            if provider in groups:
+                if bare not in groups[provider]["models"]:
+                    raise ValueError("profile_provider_model_unknown")
+                protocol_selection.update(model=bare, provider=provider)
+        selected = effort = None
+    if selected and not native_model:
+        parts = selected.split("/", 1)
+        if ident == "codex_cli" and len(parts) == 2 and parts[0] in groups:
+            if parts[1] not in groups[parts[0]]["models"]:
+                raise ValueError("profile_provider_model_unknown")
+            argv.extend(["-c", "model_provider=" + json.dumps(parts[0]), "--model", parts[1]])
+        else:
+            argv.extend([ADAPTERS[ident].model_flag, selected])
+    effort_flag = ADAPTERS[ident].effort_flag
+    if ident == "codex_cli":
+        native_effort = any(item.partition("=")[0].strip() == "model_reasoning_effort" for item in assignments)
+    else:
+        effort_names = {effort_flag, "--effort"} if ident == "muse" else {effort_flag}
+        native_effort = any(arg.partition("=")[0] in effort_names for arg in native_options)
+    if effort and not native_effort:
+        argv.extend([effort_flag, "model_reasoning_effort=" + json.dumps(effort) if ident == "codex_cli" else effort])
+    if mode == "yolo":
+        bypass = ADAPTERS[ident].yolo_flag
+        if not bypass:
+            raise ValueError("permission_policy_unsupported")
+        argv.append(bypass)
+    from .agent_machine_claude import apply
+    apply(csk_home, ident, env)
+    return argv + native, env
+
+
+def run(args: argparse.Namespace) -> int:
+    from .agent_posture import admit_requested
+    admit_requested(args)
+    suffix = args.native_args
+    options = suffix[:suffix.index("--")] if "--" in suffix else suffix
+    if (args.env_id == "claude_code" and (
+            any(opt.partition("=")[0] in {"--bg", "--background"} for opt in options)
+            or options[:1] == ["respawn"])
+            or args.env_id == "antigravity" and options[:2] == ["remote-control", "start"]):
+        raise ValueError("environment_detached_lease_unverified")
+    root = config.config_path().parent.absolute()
+    station = None
+    if getattr(args, "station", None):
+        from . import agent_native
+        station = agent_native.select(root, args)
+    fragment = agent_env.resolve_environment(root, args.env_id, args.profile, repair=True)
+    profile = fragment["profile"]["name"]
+    with agent_env.home_lease(root, args.env_id, profile) as lease:
+        if agent_env.resolve_environment(root, args.env_id, profile) != fragment:
+            raise ValueError("environment_generation_changed")
+        argv, environment = launch_plan(root, fragment, model=args.model, effort=args.effort,
+                                        permissions=args.permissions, native_args=args.native_args,
+                                        system_prompt=args.system_prompt, mcp=args.mcp)
+        if args.check:
+            checked = agent_models.check_catalogue(args.env_id, argv, environment, fragment)
+            print(json.dumps({"environment": args.env_id, "profile": profile, "model_checked": checked}))
+            return 0
+        if os.name == "posix":
+            os.set_inheritable(lease, True)
+            binding = agent_native.bind(*station, fragment, argv, environment, suffix=args.native_args) if station else contextlib.nullcontext()
+            with binding:
+                if station:
+                    os.chdir(station[1]["project"])
+                from .agent_env_trust import record_launch
+                record_launch(root, args.env_id, Path.cwd())
+                from .agent_process_lease import bind_process
+                bind_process(root, fragment, os.getpid(), "csk-run")
+                os.execve(argv[0], argv, environment)
+        with subprocess.Popen(argv, env=environment) as child:
+            try:
+                return child.wait()
+            except KeyboardInterrupt:
+                return child.wait()
+
+
+def register_run(subparsers: Any) -> None:
+    parser = subparsers.add_parser("run", help="Launch a native managed environment")
+    from .agent_posture import register_launch
+    register_launch(parser)
+    parser.add_argument("env_id", choices=sorted(ADAPTERS))
+    parser.add_argument("--profile")
+    parser.add_argument("--station", help="Bind a native launch to a local station record")
+    parser.add_argument("--permissions", choices=("native", "yolo"))
+    parser.add_argument("--model")
+    parser.add_argument("--effort")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--system-prompt", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--mcp", action=argparse.BooleanOptionalAction, default=True)
+    parser.set_defaults(agent_handler=run, native_args=[])

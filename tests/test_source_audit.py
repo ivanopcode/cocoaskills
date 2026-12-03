@@ -3010,3 +3010,57 @@ def test_stored_report_real_filesystem_refusal(tmp_path: Path, defect: str) -> N
     else:
         assert target.read_bytes() == before
         assert validate() is not None
+
+
+# Matching and policy identity normalize whitespace around accepted source patterns.
+def test_spaced_source_revocation_matches_and_has_one_policy_digest():
+    from csk.audit.pipeline import revocation_reason_for
+
+    spaced, plain = "source:  sample-* ", "source:sample-*"
+    assert _policy(revocations=[spaced]).digest() == _policy(revocations=[plain]).digest()
+    for item in (spaced, plain):
+        assert revocation_reason_for(revocations=[item], content_sha256=None,
+                                     source="sample-one", git=None) == "source sample-*"
+        assert revocation_reason_for(revocations=[item], content_sha256=None,
+                                     source="other", git=None) is None
+
+
+def test_dry_run_uses_real_pin_and_staged_report(tmp_path: Path) -> None:
+    # Strict legacy checks read the operator's current pin and leave that evidence unchanged.
+    strict = _policy(mode="strict")
+    _, staging, package, content, _ = _recorded(tmp_path, decision=Decision.REQUIRE_PIN, schema_version=2, policy=strict)
+    real = tmp_path / "real-home"
+    lookup = dict(csk_home=staging, trust_home=real, policy=strict, package=package, content_sha256=content)
+    with pytest.raises(SourceAuditError) as refused:
+        source_audit.validate_stored_report(**lookup)
+    assert refused.value.code == source_audit.CODE_DECISION_REFUSED and not real.exists()
+    audit_trust.pin_content_hash(real, content, reason="test", pinned_by="test")
+    path = audit_trust.trust_path(real, content)
+    before = path.read_bytes()
+    assert source_audit.validate_stored_report(**lookup).decision == Decision.ALLOW
+    assert path.read_bytes() == before and not audit_trust.trust_path(staging, content).exists()
+
+
+# U6-p16: source admission recomputes incomplete collection after a stored advisory verdict.
+@pytest.mark.parametrize("witness", ["finding-limit", "text-limit", "request-size"])
+def test_stored_coverage_limits_refuse_strict_off(tmp_path, witness):
+    from csk.audit import detectors, secret_values
+
+    finding = {
+        "finding-limit": secret_values.finding_limit("fixture"),
+        "text-limit": detectors._opaque_finding("fixture", "scan skipped: size exceeds text limit"),
+        "request-size": audit_pipeline._too_large_finding(2, 1),
+    }[witness]
+    policy = _policy(fail_on="off")
+    _, home, package, content, _ = _recorded(tmp_path, decision=Decision.WARN, findings=(finding,), policy=policy)
+    def check(active):
+        return source_audit.validate_stored_report(
+            csk_home=home, package=package, content_sha256=content, policy=active,
+        )
+    path = source_audit.source_audit_report_path(home, content)
+    before = path.read_bytes()
+    assert check(policy).decision == Decision.WARN
+    with pytest.raises(SourceAuditError, match="recomputed decision under current policy is block") as exc:
+        check(replace(policy, mode="strict"))
+    assert exc.value.code == source_audit.CODE_DECISION_REFUSED
+    assert path.read_bytes() == before

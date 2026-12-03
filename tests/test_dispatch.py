@@ -7076,8 +7076,10 @@ def test_d7_never_installed_project_gets_plain_empty_scope(
     assert proc.stdout.startswith("GLOBAL-G")
 
 
+# U6-p12: a global migration preserves every runtime on uncertain history and refuses bare fallback.
+@pytest.mark.parametrize("history", ["invalid-json", "mixed-nul", "linked-empty", "wrong-schema", "duplicate-key", "unreadable"])
 def test_d7_malformed_consumers_refuses_unknown_history(
-    tmp_path, skills_root, csk_home
+    tmp_path, skills_root, csk_home, history
 ):
     """D7: an unreadable consumers record refuses; it never falls back.
 
@@ -7093,7 +7095,35 @@ def test_d7_malformed_consumers_refuses_unknown_history(
     ``_dispatch_runtime.select_command``.
     """
     project = make_project(tmp_path, "fresh")
-    (csk_home / "consumers.json").write_text("{malformed", encoding="utf-8")
+    record = csk_home / "consumers.json"
+    target = tmp_path / "external-history"
+    valid_empty = b'{"schema_version":1,"consumers":[]}'
+    if history == "linked-empty":
+        target.write_bytes(valid_empty)
+        record.symlink_to(target)
+    else:
+        record.write_bytes({
+            "invalid-json": b"{malformed",
+            "mixed-nul": json.dumps({"schema_version": 1, "consumers": [str(project), "/x\0y"]}).encode(),
+            "unreadable": valid_empty,
+            "wrong-schema": b'{"schema_version":2,"consumers":[]}',
+            "duplicate-key": b'{"schema_version":1,"consumers":["/old"],"consumers":[]}',
+        }[history])
+    original = record.read_bytes()
+    if history == "unreadable":
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            pytest.skip("requires POSIX permission bits")
+        record.chmod(0)
+    from csk import shims, skillspec, snapshot
+
+    repo, commit = _make_command_skill(skills_root, "unregistered", {"retained": "STILL-HERE"}, tag="v1")
+    frozen = snapshot.get_snapshot(csk_home, "unregistered", repo, commit)
+    retained = shims.install_runtime_command(
+        csk_home=csk_home, skill_name="unregistered", commit=commit, snapshot=frozen,
+        command=skillspec.load_skill_spec(frozen).commands["retained"],
+    )
+    runtime_dir = shims.runtime_directory(csk_home, "unregistered", commit)
+    original_runtime = retained.read_bytes()
     _make_command_skill(
         skills_root, "skill-g", {"gtool": "GLOBAL-G"}, tag="v1"
     )
@@ -7112,6 +7142,7 @@ def test_d7_malformed_consumers_refuses_unknown_history(
     )
     result = global_install.install(cfg)
     assert not result.errors, result.errors
+    assert any("retaining existing runtimes" in message for message in result.messages)
     assert any("consumers record" in message for message in result.messages), (
         result.messages
     )
@@ -7124,6 +7155,18 @@ def test_d7_malformed_consumers_refuses_unknown_history(
     assert "before dispatch records existed" in proc.stderr, proc.stderr
     assert "'csk install'" in proc.stderr, proc.stderr
     assert "GLOBAL-G" not in proc.stdout.splitlines(), proc.stdout
+    if history == "unreadable":
+        record.chmod(0o600)
+    assert record.read_bytes() == original
+    assert record.is_symlink() == (history == "linked-empty")
+    assert retained.read_bytes() == original_runtime
+    if history == "linked-empty":
+        record.unlink()
+        assert target.read_bytes() == valid_empty
+    record.write_bytes(valid_empty)
+    assert not global_install.install(cfg).errors
+    assert not runtime_dir.exists()
+
 
 
 @pytest.mark.parametrize(
@@ -7354,29 +7397,30 @@ def _require_hdiutil() -> None:
         pytest.skip("needs macOS hdiutil for case-sensitive images")
 
 
-def _attach_apfsx_volume(label: str) -> tuple[str, str]:
-    """Attach a 256MB case-sensitive APFS ramdisk; return (device, mount).
-
-    Callers must detach the device in a finally block.
-    """
-    proc = subprocess.run(
-        ["hdiutil", "attach", "-nomount", "ram://524288"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    device = proc.stdout.strip().split()[-1]
+def _attach_apfsx_volume(label: str, scratch: Path) -> tuple[str, str]:
+    """Mount an owned case-sensitive image below the fixture root."""
+    image = scratch / f"{label}.sparseimage"
+    mount = scratch / f"{label}-mount"
+    mount.mkdir(mode=0o700)
     subprocess.run(
-        ["diskutil", "eraseDisk", "APFSX", label, device],
-        capture_output=True,
-        text=True,
-        check=True,
+        ["hdiutil", "create", "-quiet", "-size", "256m", "-type", "SPARSE",
+         "-fs", "Case-sensitive APFS", "-volname", label, str(image)],
+        stdin=subprocess.DEVNULL, capture_output=True, check=True,
     )
-    mount = f"/Volumes/{label}"
-    assert _dispatch_runtime.volume_case_insensitive(
-        mount, manager_home=os.path.expanduser("~")
-    ) is False, f"{mount} is not case-sensitive"
-    return device, mount
+    subprocess.run(
+        ["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(mount), str(image)],
+        stdin=subprocess.DEVNULL, capture_output=True, check=True,
+    )
+    try:
+        assert os.path.ismount(mount)
+        assert _dispatch_runtime.volume_case_insensitive(
+            str(mount), manager_home=os.path.expanduser("~")
+        ) is False, f"{mount} is not case-sensitive"
+    except BaseException:
+        subprocess.run(["hdiutil", "detach", str(mount)], capture_output=True, check=True)
+        raise
+    # hdiutil accepts the exact owned mount path as its detach selector.
+    return str(mount), str(mount)
 
 
 def test_d1_case_sensitive_sibling_uses_global_natively(
@@ -7394,7 +7438,7 @@ def test_d1_case_sensitive_sibling_uses_global_natively(
     """
     _require_hdiutil()
     label = f"cskd1-{os.getpid()}"
-    device, mount = _attach_apfsx_volume(label)
+    device, mount = _attach_apfsx_volume(label, tmp_path)
     try:
         root = init_git_repo(Path(mount) / "DeltaCaseRoot")
         write_files(
@@ -7480,7 +7524,7 @@ def test_d4_stale_record_never_vetoes_other_volume_natively(
     """
     _require_hdiutil()
     label = f"cskd4-{os.getpid()}"
-    device, mount = _attach_apfsx_volume(label)
+    device, mount = _attach_apfsx_volume(label, tmp_path)
     try:
         project = make_project(tmp_path, "proj")
         _make_command_skill(
@@ -8107,7 +8151,7 @@ def test_r4_cross_volume_root_inode_is_not_containment_natively(
     """
     _require_hdiutil()
     label = f"cskr4-{os.getpid()}"
-    device, mount = _attach_apfsx_volume(label)
+    device, mount = _attach_apfsx_volume(label, tmp_path)
     try:
         if os.stat(mount).st_ino != os.stat("/").st_ino:
             pytest.skip("no native root-inode coincidence on this host")

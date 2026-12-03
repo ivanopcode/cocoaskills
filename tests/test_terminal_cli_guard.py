@@ -6,8 +6,8 @@ import sys
 
 import pytest
 
-from csk import cli
-from csk.terminal import TerminalWriter, shell_word, terminal_document
+from csk import cli, snapshot_retention
+from csk.terminal import TerminalWriter, shell_word, terminal_document, terminal_text
 from test_terminal_build_ssh import doctor_operation, FIELDS, VALUES
 
 
@@ -87,7 +87,52 @@ ADMISSION_BASELINE = {
 
 # Each new operation registers executable coverage, not an admission exemption.
 # The parametrized test below runs every registered scenario with all plants.
-OPERATIONAL_COVERAGE = {('config', 'build-ssh', 'doctor'): doctor_operation}
+def prune_operation(tmp_path, monkeypatch, capsys, field, value):
+    marker = "data-" + value
+    error = field == "warning"
+    report = snapshot_retention.Report(True, {})
+    if error:
+        report.warnings.append(marker)
+    else:
+        report.entries.append({"source": marker, "commit": "a" * 40,
+                               "action": "retain", "reason": "grace"})
+    def read_only(config, policy, *, dry_run):
+        assert dry_run
+        return report, not error
+    monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setattr(cli.gc, "prune_snapshots", read_only)
+    assert cli.main(["cache", "prune", "--dry-run"]) == int(error)
+    captured = capsys.readouterr()
+    if error:
+        assert captured.err == f"cache prune: {terminal_text(marker)}\n" and not captured.out
+    else:
+        assert captured.out == f"retain {terminal_text(marker)}@{'a' * 40} (grace)\n" and not captured.err
+    assert cli.main(["cache", "prune", "--dry-run", "--json"]) == int(error)
+    wire = json.loads(capsys.readouterr().out)
+    received = wire["warnings"][0] if error else wire["entries"][0]["source"]
+    return received == marker and not (tmp_path / "config.json").exists()
+
+
+def hook_operation(tmp_path, monkeypatch, capsys, field, marker):
+    home = tmp_path / "home"
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    # Keep arbitrary terminal bytes in the record data, including Windows-illegal path characters.
+    from csk import hook_trust
+    path = tmp_path / marker / ".agents" / "env.sh"
+    record = hook_trust.Record(str(path), "a" * 64, "operator", "2026-12-01T12:00:00Z")
+    monkeypatch.setattr(hook_trust, "records", lambda home: {str(path): record})
+    monkeypatch.setattr(hook_trust, "mutate", lambda home, candidate, revoke: record)
+    args = ["hook", field] if field == "approvals" else ["hook", field, str(path)]
+    assert cli.main(args) == 0
+    captured = capsys.readouterr()
+    return terminal_text(path) in captured.out and not captured.err
+
+
+OPERATIONAL_COVERAGE = {
+    **{("hook", command): (hook_operation, (command,)) for command in ("approve", "approvals", "revoke")},
+    ('config', 'build-ssh', 'doctor'): (doctor_operation, FIELDS),
+    ('cache', 'prune'): (prune_operation, ('source', 'warning')),
+}
 
 
 def require_operation_coverage():
@@ -97,11 +142,12 @@ def require_operation_coverage():
 
 # Real dispatch/config and metadata-boundary inputs prove this new operation
 # escapes data before layout; each field has a nearby unchanged ordinary control.
-@pytest.mark.parametrize("command", OPERATIONAL_COVERAGE)
-@pytest.mark.parametrize("field", FIELDS)
+@pytest.mark.parametrize(("command", "field"), [
+    (command, field) for command, (_, fields) in OPERATIONAL_COVERAGE.items() for field in fields
+])
 @pytest.mark.parametrize("value", VALUES)
 def test_reviewed_operational_output(tmp_path, monkeypatch, capsys, command, field, value):
-    assert OPERATIONAL_COVERAGE[command](tmp_path, monkeypatch, capsys, field, value)
+    assert OPERATIONAL_COVERAGE[command][0](tmp_path, monkeypatch, capsys, field, value)
 
 
 # A command added to any parser must fail closed until its operation is reviewed.
