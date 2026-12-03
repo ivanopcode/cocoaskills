@@ -95,6 +95,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, csk running elevated accepts a manager home and shell-hook approval
+  file owned by its token's default owner (`BUILTIN\Administrators`), the owner
+  Windows gives the files csk creates there; permissions are still checked.
+
 - Posture rows report a value that an unlocked system default supplies as
   `profile`, not `explicit`, and report both audit rows as `lock` when the
   system file locks `audit`, as the manager profile defines provenance.

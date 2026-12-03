@@ -292,6 +292,32 @@ def test_windows_approval_dacl(monkeypatch, other_access):
         native._validate_manager_home_security(None, required_access=native._READ_CONTROL, label=hook_trust.STATE_FILE)
 
 
+# R3: on Windows the manager home and approval ledger may be owned by the user
+# SID or by the token's default owner (BUILTIN\\Administrators for an elevated
+# token, the owner Windows gives objects csk itself creates). Any other owner is
+# refused, and the DACL checks still apply to the default-owner case.
+@pytest.mark.parametrize(("owner", "other_write", "accepted"), [
+    ("user", False, True), ("token-default", False, True), ("other", False, False), ("token-default", True, False),
+])
+def test_windows_approval_owner(monkeypatch, owner, other_write, accepted):
+    from csk.builds import cache_windows as native
+
+    user, administrators = "S-1-5-21-100", "S-1-5-32-544"
+    owners = {"user": user, "token-default": administrators, "other": "S-1-5-21-300"}
+    aces = [native._Ace(native._ACCESS_ALLOWED_ACE_TYPE, 0, native._GENERIC_ALL, user)]
+    if other_write:
+        aces.append(native._Ace(native._ACCESS_ALLOWED_ACE_TYPE, 0, native._GENERIC_WRITE, "S-1-5-21-200"))
+    snapshot = native._SecuritySnapshot(owners[owner], True, False, tuple(aces))
+    monkeypatch.setattr(native, "_current_user_sid", lambda: user)
+    monkeypatch.setattr(native, "_token_default_owner_sid", lambda: administrators)
+    monkeypatch.setattr(native, "_security_snapshot", lambda handle: snapshot)
+    if accepted:
+        native._validate_manager_home_security(None, required_access=native._READ_CONTROL, label=hook_trust.STATE_FILE)
+    else:
+        with pytest.raises(native._UntrustedState, match="owner does not match|grants mutation"):
+            native._validate_manager_home_security(None, required_access=native._READ_CONTROL, label=hook_trust.STATE_FILE)
+
+
 # The file system decides whether two project spellings name one grant or two distinct grants.
 @pytest.mark.parametrize("historical", [False, True])
 def test_physical_project_spelling(tmp_path, historical):
