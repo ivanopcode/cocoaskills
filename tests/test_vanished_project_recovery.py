@@ -338,9 +338,11 @@ def test_independent_journals_recover_after_multiple_failures(tmp_path):
     assert live.read_bytes() == b"new" and not (engine.journal_root / "zzz.json").exists()
 
 
-# U7-p19: a path restored after the operator rollback's final boundary check keeps the journal tomb;
-# automatic recovery later finishes that already decided removal.
-def test_reappearing_repository_preserves_removal_tomb(tmp_path):
+# U7-p19 / M3: once the operator rollback has given the project up, a path that reappears before
+# the final unlink is neither inspected nor touched: the rollback completes and the unrelated file
+# stays. Reappearance before anything is given up still stops the rollback
+# (test_reappearing_project_stops_operator_rollback_between_targets).
+def test_reappearing_path_after_give_up_is_left_alone(tmp_path):
     project = make_project(tmp_path)
     home, desired = tmp_path / "manager", tmp_path / "desired"
     desired.write_bytes(b"new")
@@ -354,14 +356,63 @@ def test_reappearing_repository_preserves_removal_tomb(tmp_path):
 
     engine._fault_hook = reappear
     with locking.ManagerHomeLock(home) as guard:
-        with pytest.raises(transactions.TransactionError, match="reappeared"):
-            engine.rollback(guard, "transaction")
-        assert (project / "unrelated").read_bytes() == b"keep"
-        assert [p.name for p in engine.journal_root.iterdir()] == ["transaction.json.delete"]
-        project.rename(tmp_path / "restored-unrelated")
-        engine._fault_hook = None
+        engine.rollback(guard, "transaction")
+    assert [p.name for p in project.iterdir()] == ["unrelated"]
+    assert (project / "unrelated").read_bytes() == b"keep"
+    assert not list(engine.journal_root.iterdir())
+
+
+# M3: an operator rollback of a missing project stops (power loss) after it gave the project up,
+# then the original checkout returns. Automatic recovery finishes an already decided removal tomb;
+# otherwise it reports transaction_rollback_deferred and changes nothing, and the operator command
+# completes. Afterwards no journal blocks installs, the outside target is consistent, and the
+# returned checkout is byte-identical to its state on return: given-up files are neither deleted
+# nor adopted. Limit: the checkout returns by rename, so it is the original directory.
+@pytest.mark.parametrize("crash", ["cleanup_journaled", "journal_tombed", "before_journal_unlink"])
+@pytest.mark.parametrize(("point", "phase"), [
+    ("prepared", "prepared"), ("target_committed", "committing"), ("before_cleanup", "cleanup"),
+])
+def test_checkout_returning_after_interrupted_operator_rollback(tmp_path, crash, point, phase):
+    volume = tmp_path / "volume"
+    project = make_project(volume)
+    home, desired, outside = tmp_path / "manager", tmp_path / "source", tmp_path / "external"
+    desired.write_bytes(b"new")
+    engine = _prepare(home, project, desired, point, outside=outside, worktree_file=True)
+    journal, = engine.journal_root.iterdir()
+    assert json.loads(journal.read_bytes())["phase"] == phase
+    away = tmp_path / "away"
+    volume.rename(away)
+
+    def stop(where, target):
+        if where == crash:
+            raise Interrupted
+
+    engine._fault_hook = stop
+    with locking.ManagerHomeLock(home) as guard, pytest.raises(Interrupted):
+        engine.rollback(guard, "transaction")
+    engine._fault_hook = None
+    away.rename(volume)
+    returned = _tree(project)
+    with locking.ManagerHomeLock(home) as guard:
+        if crash == "cleanup_journaled":
+            with pytest.raises(transactions.TransactionIncompleteError) as deferred:
+                engine.recover(guard)
+            assert deferred.value.code == "transaction_rollback_deferred"
+            assert f"Given up: {project}" in str(deferred.value)
+            assert "rerun csk recover --rollback transaction" in str(deferred.value)
+            assert _tree(project) == returned
+            with pytest.raises(transactions.TransactionError, match="recovery_required"):
+                engine.require_recovered(guard)
+            outcome = engine.rollback(guard, "transaction")
+            assert outcome.missing_projects == ((str(project), str(project / ".git")),)
+        else:
+            engine.recover(guard)
+        engine.require_recovered(guard)
         engine.recover(guard)
     assert not list(engine.journal_root.iterdir())
+    assert _tree(project) == returned
+    assert outside.read_bytes() == (b"new" if phase == "cleanup" else b"external preimage")
+    assert not list(tmp_path.glob(".csk-txn-*"))
 
 
 # A retained transaction still owns its preimages. A later overlapping plan waits for repair.

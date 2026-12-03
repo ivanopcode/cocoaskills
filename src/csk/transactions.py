@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, NamedTuple, Protocol, cast
@@ -206,6 +206,10 @@ class Journal:
     targets: list[JournalTarget]
     cleanup_sidecars: list[JournalCleanupSidecar]
     pending_rename_thaw: RenameThawRecord | None = None
+    # Recorded worktree and Git common directory paths that an operator
+    # rollback gave up. Their files are never inspected, deleted or adopted
+    # again, even when the checkout returns. Omitted from the record when empty.
+    detached_roots: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -252,6 +256,8 @@ class TransactionEngine:
         self._active_home_identity: str | None = None
         self._vanished_roots: tuple[Path, ...] = ()
         self._vanished_projects: tuple[tuple[Path, Path], ...] = ()
+        self._detached_roots: tuple[Path, ...] = ()
+        self._operator_rollback = False
 
     def prepare(self, lock: HomeLockWitness, plan: TransactionPlan) -> Journal:
         lock.assert_held()
@@ -530,6 +536,10 @@ class TransactionEngine:
                             # sidecar was removed, or relinquished by an operator
                             # rollback. Finishing it discards no project state.
                             self._finish_journal_removal(journal)
+                        elif journal.detached_roots:
+                            # An operator rollback already gave the project up;
+                            # only the same operator command may finish it.
+                            raise self._interrupted_rollback_error(journal)
                         elif self._vanished_projects:
                             # A missing path never proves deletion: the project may
                             # be moved, renamed or on an unmounted volume. Only
@@ -586,18 +596,17 @@ class TransactionEngine:
         with self._mutex, self._witness_scope(lock):
             journal, deleting = self._load_journal_record(transaction_id)
             committed = journal.phase == "cleanup" and not deleting
-            if committed:
+            if committed and not journal.detached_roots:
                 try:
                     missing = self._missing_projects(journal)
                 except TransactionError:
                     missing = ()
                 if not missing:
                     raise TransactionError("installation already committed; rerun csk install to finish cleanup")
+            self._operator_rollback = True
             try:
                 with self._recovery_scope(journal):
-                    relinquished = () if deleting else tuple(
-                        (str(worktree), str(root)) for worktree, root in self._vanished_projects
-                    )
+                    relinquished = () if deleting else self._relinquished_pairs(journal)
                     if deleting:
                         self._finish_journal_removal(journal)
                     elif journal.phase == "preparing":
@@ -608,8 +617,34 @@ class TransactionEngine:
                         self._rollback(journal)
             except Exception as exc:
                 raise self._incomplete_error(journal, exc) from exc
+            finally:
+                self._operator_rollback = False
             return RollbackOutcome(committed=committed, missing_projects=relinquished)
 
+    def _relinquished_pairs(self, journal: Journal) -> tuple[tuple[str, str], ...]:
+        pairs: list[tuple[str, str]] = []
+        roots = {str(root) for root in self._vanished_roots}
+        for target in journal.targets:
+            payload = target.publication_recheck
+            if not payload or payload.get("kind") not in {"git-common-exclude", "git-common-exclude-block"}:
+                continue
+            pair = (str(payload.get("project")), str(payload.get("root")))
+            if (pair[0] in roots or pair[1] in roots) and pair not in pairs:
+                pairs.append(pair)
+        return tuple(pairs)
+
+    def _interrupted_rollback_error(self, journal: Journal) -> TransactionIncompleteError:
+        """Describe a journal whose operator rollback stopped after giving the project up."""
+        transaction_id = journal.transaction_id
+        action = "finish its cleanup" if journal.phase == "cleanup" else "finish the rollback"
+        return TransactionIncompleteError("transaction_rollback_deferred", journal.phase, "\n".join([
+            f"An operator rollback of journal {transaction_id} stopped after it gave up the recorded project.",
+            f"Recovery journal={self._journal_path(transaction_id)}; phase={journal.phase}",
+            *(f"  Given up: {root}" for root in journal.detached_roots),
+            "Recovery changed nothing. csk never inspects, deletes or adopts files below a given-up path, "
+            "even when the project is present again.",
+            f"Remedy: rerun csk recover --rollback {transaction_id} to {action}.",
+        ]))
     def _missing_project_error(self, journal: Journal) -> TransactionIncompleteError:
         """Describe a journal kept because its recorded project path is missing."""
         transaction_id = journal.transaction_id
@@ -798,14 +833,17 @@ class TransactionEngine:
     def _recovery_scope(self, journal: Journal) -> Iterator[None]:
         """Recognize whole missing namespaces only while recovering a validated record."""
         projects = self._missing_projects(journal)
+        detached = tuple(Path(root) for root in journal.detached_roots)
         self._vanished_projects = projects
-        self._vanished_roots = tuple(dict.fromkeys(root for pair in projects for root in pair))
+        self._detached_roots = detached
+        self._vanished_roots = tuple(dict.fromkeys([*(root for pair in projects for root in pair), *detached]))
         try:
             with self._shared_exclude_locks(journal):
                 yield
         finally:
             self._vanished_roots = ()
             self._vanished_projects = ()
+            self._detached_roots = ()
 
     @staticmethod
     def _missing_projects(journal: Journal) -> tuple[tuple[Path, Path], ...]:
@@ -845,16 +883,35 @@ class TransactionEngine:
     def _target_vanished(self, target: JournalTarget) -> bool:
         # Sidecars and their tombs are validated siblings of the live target.
         # Recheck both roots before relinquishing any of their recorded state.
+        parent = Path(target.live_path).parent
+        if any(parent.is_relative_to(root) for root in self._detached_roots):
+            # Already given up: never inspect it again, even if it returned.
+            return True
         if not self._vanished_roots or not any(
-            Path(target.live_path).parent.is_relative_to(root) for root in self._vanished_roots
+            parent.is_relative_to(root) for root in self._vanished_roots
         ):
             return False
         self._check_vanished_roots()
         return True
 
     def _check_vanished_roots(self) -> None:
-        if any(not _directory_provably_absent(root) for root in self._vanished_roots):
+        if any(not _directory_provably_absent(root)
+               for root in self._vanished_roots if root not in self._detached_roots):
             raise TransactionCorruptionError("Recorded worktree or Git common directory reappeared during recovery")
+
+    def _detach_vanished(self, journal: Journal) -> None:
+        """Record, with the save that gives a missing project up, that it is given up.
+
+        Only the operator rollback may do this. After that save the roots are
+        final: re-entry never runs their hooks or reappearance checks and
+        never deletes or adopts their files.
+        """
+        if not self._operator_rollback:
+            raise TransactionCorruptionError("automatic recovery cannot give up a missing project")
+        roots = sorted({*journal.detached_roots, *(str(root) for root in self._vanished_roots)}, key=_utf8_key)
+        if roots != journal.detached_roots:
+            journal.detached_roots = roots
+            self._detached_roots = tuple(Path(root) for root in roots)
 
     @contextmanager
     def _shared_exclude_locks(self, journal: Journal) -> Iterator[None]:
@@ -1189,6 +1246,7 @@ class TransactionEngine:
         self._assert_mutation_witness()
         if self._target_vanished(target):
             if target.state not in {"pending", "rolled_back"}:
+                self._detach_vanished(journal)
                 target.state = "rolled_back"
                 self._save_journal(journal)
             return
@@ -1601,6 +1659,7 @@ class TransactionEngine:
         ):
             raise TransactionCorruptionError("invalid journal schema or transaction id")
         _validate_text(journal.project_identity, "journal project identity")
+        self._validate_detached_roots(journal)
         if journal.phase not in {
             "preparing",
             "prepared",
@@ -1802,6 +1861,23 @@ class TransactionEngine:
         self._validate_cleanup_sidecars(journal)
         self._validate_pending_rename_thaw(journal)
 
+    @staticmethod
+    def _validate_detached_roots(journal: Journal) -> None:
+        """Only recorded worktree or Git common directory paths can be given up."""
+        roots = journal.detached_roots
+        recorded = {
+            value
+            for target in journal.targets
+            if target.publication_recheck is not None
+            and target.publication_recheck.get("kind") in {"git-common-exclude", "git-common-exclude-block"}
+            for value in (target.publication_recheck.get("project"), target.publication_recheck.get("root"))
+            if isinstance(value, str)
+        }
+        if (not isinstance(roots, list) or roots != sorted(set(roots), key=_utf8_key)
+                or any(not isinstance(root, str) or root not in recorded or not Path(root).is_absolute()
+                       for root in roots)):
+            raise TransactionCorruptionError("journal detached roots are invalid")
+
     def _validate_pending_rename_thaw(self, journal: Journal) -> None:
         record = journal.pending_rename_thaw
         if record is None:
@@ -1896,6 +1972,7 @@ class TransactionEngine:
         self._assert_mutation_witness()
         target = journal.targets[record.target_index]
         if self._target_vanished(target):
+            self._detach_vanished(journal)
             journal.pending_rename_thaw = None
             self._save_journal(journal)
             return
@@ -2156,6 +2233,7 @@ class TransactionEngine:
             if self._target_vanished(target):
                 # The containing directory and all of its children are absent.
                 # Record that observation before cleaning any remaining sidecars.
+                self._detach_vanished(journal)
                 if journal.phase == "cleanup" and role == "backup":
                     target.backup_digest = ABSENT_DIGEST
                 cleanup_sidecars.append(JournalCleanupSidecar(
@@ -2218,6 +2296,7 @@ class TransactionEngine:
             if cleanup.state == "removed":
                 continue
             if self._target_vanished(target):
+                self._detach_vanished(journal)
                 cleanup.state = "removed"
                 cleanup.writable_index = len(_cleanup_writable_order(cleanup.entries))
                 cleanup.writable_active = False
@@ -4848,6 +4927,8 @@ def _journal_bytes(journal: Journal) -> bytes:
     payload = asdict(journal)
     if journal.pending_rename_thaw is None:
         payload.pop("pending_rename_thaw", None)
+    if not journal.detached_roots:
+        payload.pop("detached_roots", None)
     return (
         json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -4867,11 +4948,16 @@ def _journal_from_dict(raw: object) -> Journal:
         "targets",
         "cleanup_sidecars",
     }
-    if not isinstance(raw, dict) or set(raw) not in (
+    if not isinstance(raw, dict) or set(raw) - {"detached_roots"} not in (
         base_fields,
         base_fields | {"pending_rename_thaw"},
     ):
         raise ValueError("journal fields are invalid")
+    detached_roots = raw.get("detached_roots", [])
+    if not isinstance(detached_roots, list) or not detached_roots and "detached_roots" in raw or not all(
+        isinstance(value, str) for value in detached_roots
+    ):
+        raise ValueError("journal detached roots are invalid")
     pending_rename_thaw: RenameThawRecord | None = None
     if "pending_rename_thaw" in raw:
         thaw_raw = raw["pending_rename_thaw"]
@@ -4960,6 +5046,7 @@ def _journal_from_dict(raw: object) -> Journal:
         targets=targets,
         cleanup_sidecars=cleanup_sidecars,
         pending_rename_thaw=pending_rename_thaw,
+        detached_roots=detached_roots,
     )
 
 
