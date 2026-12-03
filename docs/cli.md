@@ -1464,7 +1464,14 @@ the same executable. Package content and the caller's PATH cannot select the lau
 On macOS and Linux (amd64 and arm64), csk can download the official Go 1.27.4
 archive after checking the explicit selection, the validated stored toolchain and
 the compatible installation at each of these fixed roots in order:
-`/opt/homebrew/opt/go/libexec`, `/usr/local/go`, `/usr/lib/go`, `/usr/local/opt/go/libexec`. It verifies
+`/opt/homebrew/opt/go/libexec`, `/usr/local/go`, `/usr/lib/go`, `/usr/local/opt/go/libexec`.
+A fixed root is used only when its launcher, its `bin` directory, the resolved root and
+every ancestor directory up to `/`, on both the fixed path and the resolved target, are
+owned by root or the current user and are not writable by group or other users.
+Otherwise csk prints `go-v1 go_root_skipped` with the root, the offending path and the
+reason, and continues with the next root. Homebrew prefixes are often group-writable
+(`/opt/homebrew/opt`, `/opt/homebrew/Cellar`); to use such a Go anyway, select it
+explicitly, for example `CSK_GO=/opt/homebrew/opt/go/libexec/bin/go`. It verifies
 the entire archive digest before extraction. The manager publishes the toolchain at
 `<csk-home>/tools/store/go/1.27.4/<os>-<arch>/go` alongside a private csk receipt.
 `CSK_NO_AUTO_TOOLCHAIN=1` disables the download and still allows a validated stored

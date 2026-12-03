@@ -30,7 +30,7 @@ def archive(extra=None):
 
 
 @pytest.fixture
-def offline(tmp_path, monkeypatch):
+def offline(tmp_path, monkeypatch, request):
     if os.name == "nt":
         pytest.skip("automatic provisioning is limited to the pinned POSIX platforms")
     # Every download is a bounded local byte stream; accidental networking fails this test file.
@@ -39,6 +39,11 @@ def offline(tmp_path, monkeypatch):
     monkeypatch.setattr(provision.urllib.request, "build_opener",
                         lambda *args: pytest.fail("network requested by an offline provision test"))
     monkeypatch.setattr(provision, "HOST_ROOTS", ())
+    # Fixed-root fixtures live below the private tmp_path; its shared ancestors (such as /tmp)
+    # belong to the host, so the ownership walk ends at tmp_path and fixture modes ignore the umask.
+    monkeypatch.setattr(provision, "_OWNERSHIP_WALK_TOP", tmp_path)
+    request.addfinalizer(lambda previous=os.umask(0o022): os.umask(previous))
+    toolchain.reset_go_future_warning_state()
     payload = archive()
     pin = provision.Pin("linux-amd64", hashlib.sha256(payload).hexdigest())
     downloads = []
@@ -631,6 +636,96 @@ def test_unusable_host_metadata_yields_to_next_trusted_root(offline, monkeypatch
     finally:
         sys.set_int_max_str_digits(original)
     assert downloads == [] and not home.exists()
+
+
+# A qualified fixed root is skipped, with a diagnostic naming the path and reason, when another
+# account could change its launcher, bin directory, physical root, a physical ancestor or the
+# directory holding the fixed link; the next fixed root is selected. Restoring the mode is the
+# positive control: the same root is selected again and nothing is reported.
+@pytest.mark.parametrize(("weak", "bit"), [
+    ("launcher", stat.S_IWGRP), ("bin", stat.S_IWOTH), ("root", stat.S_IWGRP),
+    ("physical-ancestor", stat.S_IWOTH), ("link-directory", stat.S_IWGRP),
+], ids=["launcher-group", "bin-other", "root-group", "physical-ancestor-other", "link-directory-group"])
+def test_fixed_root_writable_by_other_accounts_is_skipped(offline, monkeypatch, tmp_path, capsys, weak, bit):
+    home, _, _, downloads = offline
+    cellar = tmp_path / "vendor" / "Cellar"
+    physical = cellar / "go"
+    first = host_tree(physical)
+    links = tmp_path / "links"
+    links.mkdir()
+    fixed = links / "go"
+    fixed.symlink_to(physical, target_is_directory=True)
+    second = tmp_path / "second"
+    good = host_tree(second)
+    weakened = {"launcher": first, "bin": first.parent, "root": physical,
+                "physical-ancestor": cellar, "link-directory": links}[weak]
+    mode = stat.S_IMODE(weakened.stat().st_mode)
+    weakened.chmod(mode | bit)
+    monkeypatch.setattr(provision, "HOST_ROOTS", (fixed, second))
+    assert provision.select(home, allow_download=False) == (good, False)
+    reported = capsys.readouterr().err
+    who = "its group" if bit == stat.S_IWGRP else "other users"
+    assert f"go_root_skipped: skipping the fixed Go root {fixed} because {weakened} is writable by {who}" in reported
+    weakened.chmod(mode)
+    toolchain.reset_go_future_warning_state()
+    assert provision.select(home, allow_download=False) == (first, False)
+    assert capsys.readouterr().err == ""
+    assert downloads == [] and not home.exists()
+
+
+# An account other than root and the current user owning the chain also disqualifies the root;
+# the owner seam stands in for a foreign account. The diagnostic repeats once per operation only.
+def test_fixed_root_owned_by_another_account_is_skipped(offline, monkeypatch, tmp_path, capsys):
+    home, _, _, downloads = offline
+    root = tmp_path / "foreign"
+    launcher = host_tree(root)
+    monkeypatch.setattr(provision, "HOST_ROOTS", (root,))
+    foreign = os.geteuid() + 1
+    with monkeypatch.context() as patch:
+        patch.setattr(provision, "_trusted_owners", lambda: frozenset({0, foreign}))
+        for _ in range(2):
+            with pytest.raises(toolchain.ToolchainError) as exc:
+                provision.select(home, allow_download=False)
+            assert exc.value.code == "go_toolchain_missing"
+    reported = capsys.readouterr().err
+    assert reported.count("go_root_skipped") == 1
+    assert f"{launcher} is owned by uid {os.geteuid()}, not by root or the current user" in reported
+    assert provision.select(home, allow_download=False) == (launcher, False)
+    assert downloads == [] and not home.exists()
+
+
+# A chain directory whose ownership cannot be read (a race or lost search permission, injected here)
+# is never treated as protected: the root is skipped with a diagnostic and the next root is used.
+def test_fixed_root_with_unreadable_ownership_is_skipped(offline, monkeypatch, tmp_path, capsys):
+    home, _, _, downloads = offline
+    cellar = tmp_path / "vendor" / "Cellar"
+    first = host_tree(cellar / "go")
+    good = host_tree(tmp_path / "second")
+    monkeypatch.setattr(provision, "HOST_ROOTS", (cellar / "go", tmp_path / "second"))
+    lstat = Path.lstat
+
+    def unreadable(path, *args, **kwargs):
+        if path == cellar:
+            raise PermissionError(13, "Permission denied", str(path))
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", unreadable)
+        assert provision.select(home, allow_download=False) == (good, False)
+    reported = capsys.readouterr().err
+    assert f"skipping the fixed Go root {cellar / 'go'} because its ownership cannot be inspected" in reported
+    assert provision.select(home, allow_download=False) == (first, False)
+    assert downloads == [] and not home.exists()
+
+
+# Production walks every ancestor up to the filesystem root, and root plus the current user are the trusted owners.
+@pytest.mark.skipif(os.name == "nt", reason="fixed Go roots are POSIX paths")
+def test_fixed_root_walk_covers_every_ancestor():
+    assert provision._OWNERSHIP_WALK_TOP == Path("/")
+    assert provision._trusted_owners() == frozenset({0, os.geteuid()})
+    assert provision._walk_to_top(Path("/opt/homebrew/opt/go/libexec")) == [
+        Path(p) for p in ("/opt/homebrew/opt/go/libexec", "/opt/homebrew/opt/go", "/opt/homebrew/opt",
+                          "/opt/homebrew", "/opt", "/")]
 
 
 # With no home, preflight still protects packages and admits a physical host root without writing.

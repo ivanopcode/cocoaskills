@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Go 1.27.4 release on macOS and Linux (amd64 and arm64). Set `CSK_GO` or
   `GOROOT` to select an installation, including on Windows. Go 1.26 requires
   at least 1.26.11. Set `CSK_NO_AUTO_TOOLCHAIN=1` to disable downloads.
+  A system installation is reused only when no account other than root and the
+  current user can write to it or any of its parent directories; otherwise csk
+  reports `go_root_skipped` and continues with the next source.
 
 - csk can initialize, install and inspect projects before creating a machine configuration.
   Configuration writes create a validated schema-1 file on first use. The optional

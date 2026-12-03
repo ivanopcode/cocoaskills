@@ -21,6 +21,7 @@ from typing import IO, BinaryIO
 from urllib.parse import urlsplit
 
 from .. import locking, protocol_json
+from ..terminal import terminal_text
 from . import toolchain
 
 VERSION = "1.27.4"
@@ -42,6 +43,9 @@ HOST_ROOTS = (
     Path("/usr/lib/go"),
     Path("/usr/local/opt/go/libexec"),
 )
+# A fixed root's ownership walk ends after this directory. Production walks every
+# ancestor up to the filesystem root; tests end the walk at a scratch directory they own.
+_OWNERSHIP_WALK_TOP = Path("/")
 
 
 @dataclass(frozen=True)
@@ -297,6 +301,46 @@ def _publish(
     return selected
 
 
+def _trusted_owners() -> frozenset[int]:
+    return frozenset({0, os.geteuid()})
+
+
+def _walk_to_top(path: Path) -> list[Path]:
+    walk = [path]
+    while path != _OWNERSHIP_WALK_TOP and path.parent != path:
+        path = path.parent
+        walk.append(path)
+    return walk
+
+
+def _shared_write(path: Path) -> str | None:
+    """Return why an account other than root or the current user could change ``path``."""
+    info = path.lstat()
+    if info.st_uid not in _trusted_owners():
+        return f"{path} is owned by uid {info.st_uid}, not by root or the current user"
+    if stat.S_ISLNK(info.st_mode):
+        # Only the containing directory, checked separately, can replace a link.
+        return None
+    if info.st_mode & stat.S_IWGRP:
+        return f"{path} is writable by its group"
+    if info.st_mode & stat.S_IWOTH:
+        return f"{path} is writable by other users"
+    return None
+
+
+def _unprotected_host_root(candidate: Path, root: Path, launcher: Path) -> str | None:
+    """Check the launcher, its bin directory, the physical root and both ancestor chains."""
+    checked: set[Path] = set()
+    for path in (launcher, launcher.parent, *_walk_to_top(root), *_walk_to_top(candidate)):
+        if path in checked:
+            continue
+        checked.add(path)
+        reason = _shared_write(path)
+        if reason is not None:
+            return reason
+    return None
+
+
 def _trusted_host_go() -> Path | None:
     """Read release evidence at fixed roots; the closed driver subsequently checks the binary."""
     for candidate in HOST_ROOTS:
@@ -326,8 +370,20 @@ def _trusted_host_go() -> Path | None:
         except ValueError:
             # The interpreter can impose a lower digit limit than the metadata byte budget.
             continue
-        if patch >= int(floor.rsplit(".", 1)[1]):
-            return launcher
+        if patch < int(floor.rsplit(".", 1)[1]):
+            continue
+        try:
+            unprotected = _unprotected_host_root(candidate, root, launcher)
+        except OSError as exc:
+            unprotected = f"its ownership cannot be inspected ({exc})"
+        if unprotected is not None:
+            toolchain.note_go_selection(
+                f"go-v1 go_root_skipped: skipping the fixed Go root {terminal_text(candidate)} "
+                f"because {terminal_text(unprotected)}; set CSK_GO or GOROOT to select a Go "
+                "installation explicitly"
+            )
+            continue
+        return launcher
     return None
 
 

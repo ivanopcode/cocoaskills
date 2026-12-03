@@ -392,6 +392,7 @@ class ToolchainConfig:
 
 _future_go_warning_emitted = False
 _future_go_warning_lock = threading.Lock()
+_go_selection_notes: set[str] = set()
 
 
 def reset_go_future_warning_state() -> None:
@@ -400,6 +401,21 @@ def reset_go_future_warning_state() -> None:
     global _future_go_warning_emitted
     with _future_go_warning_lock:
         _future_go_warning_emitted = False
+        _go_selection_notes.clear()
+
+
+def note_go_selection(message: str) -> None:
+    """Print one Go selection diagnostic once per csk CLI operation.
+
+    Planning and establishment both select Go, so the same skipped source is
+    reported once rather than once per selection pass.
+    """
+
+    with _future_go_warning_lock:
+        if message in _go_selection_notes:
+            return
+        _go_selection_notes.add(message)
+    print(message, file=sys.stderr)
 
 
 def _warn_untested_go_family(family: str, go_path: Path) -> None:
