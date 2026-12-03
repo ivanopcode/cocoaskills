@@ -360,7 +360,13 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
         leftovers = sorted(p for p in root.iterdir() if snapshot.REMOVAL_TOMB.fullmatch(p.name))
     except (OSError, ValueError) as exc:
         report.warnings.append(str(exc))
-        failures.append(str(exc))
+        try:
+            linked_root = is_link(root.lstat())
+        except OSError:
+            linked_root = False
+        if not linked_root:
+            # A linked cache root is preserved on purpose; anything else failed.
+            failures.append(str(exc))
         return report, False
     entries, warnings = snapshot.iter_snapshot_entries(home)
     report.warnings.extend(warnings)

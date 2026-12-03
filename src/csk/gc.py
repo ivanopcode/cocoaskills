@@ -18,6 +18,7 @@ from . import (
     locking,
     protocol_json,
     published_trees,
+    snapshot,
     snapshot_retention as retention,
     transactions,
 )
@@ -163,7 +164,9 @@ def _collect_locked(
     )
     stats.runtime_removed = runtime_removed
     stats.warnings.extend(runtime_warnings)
-    if not runtime_warnings:
+    if runtime_warnings:
+        stats.warnings.append("snapshot sweep skipped because runtime entries were retained")
+    else:
         # In-process GC can be called by a publisher holding a prepared journal.
         # Its owner retains recovery authority; defer this sweep in that case.
         try:
@@ -349,6 +352,10 @@ def _collect_marker_root(
             info = child.lstat()
         except OSError as exc:
             warnings.append(f"cannot inspect skill entry {child}: {exc}")
+            continue
+        if stat.S_ISREG(info.st_mode) and not retention.is_link(info):
+            # A plain file (Finder metadata, a README) cannot hold an install
+            # marker, so it adds no reference and leaves the mark complete.
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             warnings.append(f"skill entry is not a real directory: {child}")
@@ -644,6 +651,8 @@ def _collect_runtime_entries(
             warnings.append(f"runtime entry retained at {skill_dir}: {exc}")
             failures.append(warnings[-1])
             continue
+        if _ignored_metadata(skill_dir.name, skill_info):
+            continue
         if stat.S_ISLNK(skill_info.st_mode) or not stat.S_ISDIR(skill_info.st_mode):
             warnings.append(f"runtime entry retained because it is not a real directory: {skill_dir}")
             continue
@@ -656,6 +665,8 @@ def _collect_runtime_entries(
             except OSError as exc:
                 warnings.append(f"runtime generation retained at {commit_dir}: {exc}")
                 failures.append(warnings[-1])
+                continue
+            if _ignored_metadata(commit_dir.name, commit_info):
                 continue
             if stat.S_ISLNK(commit_info.st_mode) or not stat.S_ISDIR(
                 commit_info.st_mode
@@ -691,6 +702,11 @@ def _collect_runtime_entries(
                 engine.commit(guard, plan.transaction_id)
                 removed += 1
     return removed, warnings
+
+
+def _ignored_metadata(name: str, info: os.stat_result) -> bool:
+    """Finder metadata files are not store entries (snapshot.IGNORED_METADATA_NAMES)."""
+    return name in snapshot.IGNORED_METADATA_NAMES and stat.S_ISREG(info.st_mode) and not retention.is_link(info)
 
 
 def sweep_orphans(directory: Path) -> None:

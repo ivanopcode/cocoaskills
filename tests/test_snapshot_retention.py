@@ -857,3 +857,55 @@ def test_path_and_handle_stats_compare_like_with_like(tmp_path, monkeypatch, win
     with pytest.raises(ValueError, match="changed while opening"):
         retention.read_reference(path, expected)
     assert not revision.still_at(path)
+
+
+# M5: harmless foreign entries do not stop collection. Finder metadata in the runtime store or a
+# project store, and a plain file such as a README in the global store, add no reference: gc removes
+# the unreachable snapshot and exits 0 without "skipped" or "incomplete" warnings. A symlinked dev
+# skill stays an uncertain reference (links are never followed), a plain file in runtime/ stays a
+# retained runtime entry, and a linked cache root stays preserved; all three keep the snapshot,
+# warn, and exit 0 because retention by policy is not a cleanup failure.
+@pytest.mark.parametrize(("layout", "collected", "warning"), [
+    ("clean", True, None),
+    ("runtime-ds-store", True, None),
+    ("project-ds-store", True, None),
+    ("global-readme", True, None),
+    ("symlinked-dev-skill", False, "mark phase was incomplete"),
+    ("runtime-plain-file", False, "snapshot sweep skipped"),
+    ("linked-cache-root", False, "not a real directory"),
+])
+def test_gc_tolerates_harmless_foreign_entries(cfg, tmp_path, monkeypatch, capsys, layout, collected, warning):
+    from csk.config import save_config
+
+    home = cfg.path.parent
+    save_config(cfg)
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    project = next(iter(cfg.projects.values())).path
+    tree = _snap(tmp_path / "elsewhere" if layout == "linked-cache-root" else home)
+    if layout == "runtime-ds-store":
+        (home / "runtime").mkdir()
+        (home / "runtime" / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    elif layout == "project-ds-store":
+        (project / ".agents" / "skills").mkdir(parents=True)
+        (project / ".agents" / "skills" / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    elif layout == "global-readme":
+        (home / "global" / "skills").mkdir(parents=True)
+        (home / "global" / "skills" / "README.md").write_text("notes\n")
+    elif layout == "symlinked-dev-skill":
+        dev = tmp_path / "dev" / "my-local-skill"
+        dev.mkdir(parents=True)
+        (project / ".agents" / "skills").mkdir(parents=True)
+        (project / ".agents" / "skills" / "my-local-skill").symlink_to(dev, target_is_directory=True)
+    elif layout == "runtime-plain-file":
+        (home / "runtime").mkdir()
+        (home / "runtime" / "notes.txt").write_text("mine\n")
+    elif layout == "linked-cache-root":
+        (home / "cache").symlink_to(tmp_path / "elsewhere" / "cache", target_is_directory=True)
+    code = cli.main(["gc"])
+    err = capsys.readouterr().err
+    assert code == 0, err
+    assert tree.exists() is not collected, err
+    if warning is None:
+        assert "gc: warning:" not in err, err
+    else:
+        assert warning in err, err
