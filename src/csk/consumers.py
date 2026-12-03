@@ -29,8 +29,7 @@ def load_consumers(csk_home: Path) -> list[Path]:
     the home itself and the registry must be real, link-free entries.
     """
     path = registry_path(csk_home)
-    home = Path(os.path.abspath(csk_home))
-    readable = registry_path(Path(os.path.realpath(home.parent)) / home.name)
+    readable = registry_path(snapshot_retention.trusted_root(csk_home))
 
     def invalid(detail: str) -> ValueError:
         return ValueError(

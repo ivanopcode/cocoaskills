@@ -98,6 +98,19 @@ def decisions(entries: list[Entry], certain: bool, now_ns: int,
     return sorted(rows, key=lambda row: (row[0].source.encode(), row[0].commit.encode()))
 
 
+def trusted_root(path: Path) -> Path:
+    """Resolve aliases above a manager home or project root, never the root itself.
+
+    A link above the root names the configured location (macOS ``/var`` and
+    ``/tmp``, Fedora Atomic ``/home``, a user alias). The root entry and every
+    path below it keep the link-free proof of :func:`directory_chain`.
+    """
+    absolute = Path(os.path.abspath(path))
+    if absolute.parent == absolute:
+        return absolute
+    return Path(os.path.realpath(absolute.parent)) / absolute.name
+
+
 def directory_chain(path: Path) -> bool:
     """Prove every component of an absolute directory path, allowing true absence."""
     if not path.is_absolute() or ".." in path.parts:

@@ -15,6 +15,7 @@ import pytest
 from conftest import make_config
 from csk import cli, consumers, gc, install_marker, locking, snapshot, snapshot_retention as retention, transactions
 from csk.sources import lock as source_lock
+from csk import config as csk_config
 
 VECTORS = Path(__file__).parent / "fixtures" / "snapshot-retention.json"
 CASES = json.loads(VECTORS.read_bytes())["cases"]
@@ -752,3 +753,64 @@ def test_gc_runtime_failure_versus_policy_retention(cfg, monkeypatch, capsys, fa
     assert code == expected, err
     assert f"gc: warning: injected runtime {fault}" in err
     assert (generation / "bin").read_bytes() == b"#!/bin/sh\n"
+
+
+def _alias_spelling(tmp_path, kind):
+    """A spelling of tmp_path through a link above it: our own, or a system one such as /tmp or /var."""
+    if kind == "user-alias":
+        real = tmp_path / "real"
+        real.mkdir()
+        (tmp_path / "alias").symlink_to(real, target_is_directory=True)
+        return real, tmp_path / "alias"
+    for system in (Path("/tmp"), Path("/var")):
+        if system.is_symlink():
+            target = Path(os.path.realpath(system))
+            if tmp_path.is_relative_to(target):
+                return tmp_path, system / tmp_path.relative_to(target)
+    pytest.skip("no system link above the test directory on this host")
+
+
+# R2: a manager home and a registered project reached through a link above them (a user alias,
+# or a system link such as macOS /tmp and /var or Fedora Atomic /home) are collected normally:
+# no reference uncertainty, the unreachable snapshot is removed, the referenced one stays, exit 0.
+# Links inside the home or a project stay refused (next test). Limit: the system case runs only on
+# hosts where the test directory lies below such a link.
+@pytest.mark.parametrize("kind", ["user-alias", "system-alias"])
+def test_gc_through_alias_above_home_and_project(tmp_path, skills_root, monkeypatch, capsys, kind):
+    real, alias = _alias_spelling(tmp_path, kind)
+    locking.provision_new_manager_home(real / "manager")
+    project = real / "checkout"
+    (project / ".agents" / "skills").mkdir(parents=True)
+    config = make_config(alias / "manager", skills_root, alias / "checkout")
+    csk_config.save_config(config)
+    monkeypatch.setenv("CSK_CONFIG", str(config.path))
+    kept = _snap(real / "manager")
+    dropped = _snap(real / "manager", OTHER)
+    (project / "Skillfile.lock.json").write_bytes(_lock_bytes())
+    code = cli.main(["gc"])
+    err = capsys.readouterr().err
+    assert "uncertain" not in err and "not a real directory" not in err, err
+    assert code == 0, err
+    assert kept.is_dir() and not dropped.exists()
+
+
+# R2 negatives: the alias above is accepted, but a link inside the home or inside a project is
+# not. A linked .agents in a registered project leaves the reference set uncertain, so nothing is
+# removed; the warning names the link.
+def test_links_below_trusted_roots_stay_refused(tmp_path, skills_root, monkeypatch, capsys):
+    real, alias = _alias_spelling(tmp_path, "user-alias")
+    locking.provision_new_manager_home(real / "manager")
+    project = real / "checkout"
+    project.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "skills").mkdir(parents=True)
+    (project / ".agents").symlink_to(elsewhere, target_is_directory=True)
+    config = make_config(alias / "manager", skills_root, alias / "checkout")
+    csk_config.save_config(config)
+    monkeypatch.setenv("CSK_CONFIG", str(config.path))
+    dropped = _snap(real / "manager", OTHER)
+    code = cli.main(["gc"])
+    err = capsys.readouterr().err
+    assert "uncertain" in err and "not a real directory" in err, err
+    assert code == 0 and dropped.is_dir()
+

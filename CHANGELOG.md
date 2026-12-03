@@ -75,6 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Recover independent transactions after a project disappears and identify journals that need manual repair.
 
+- A manager home or project below a system or user link, such as macOS `/tmp` and `/var` or Fedora Atomic `/home`, works again for installs and `csk gc`. Links inside the manager home or a project are still refused.
+
 - Report obstructed user command directories when selecting a fallback.
 
 - Resolve relative hybrid project paths at registration.

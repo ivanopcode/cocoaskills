@@ -139,6 +139,7 @@ def _collect_locked(
         raise ValueError("build GC grace must be a finite non-negative duration")
 
     stats = GcStats()
+    csk_home = retention.trusted_root(csk_home)
     references, warnings, known, alive, orphan_roots = _scan_references(config, csk_home, guard)
     for root in orphan_roots:
         sweep_orphans(root)
@@ -209,6 +210,8 @@ def _scan_references(
 ) -> tuple[_References, list[str], list[Path], list[Path], list[Path]]:
     references = _References()
     warnings: list[str] = []
+    # Aliases above the home or a project name its location; links below stay refused.
+    home = retention.trusted_root(home)
     try:
         retention.directory_chain(home)
         known = _load_consumers_strict(home)
@@ -216,10 +219,13 @@ def _scan_references(
         known = []
         warnings.append(f"consumer registry is uncertain; retaining referenced state: {exc}")
 
-    scope_roots = {project.path: project.path / ".agents" / "skills"
-                   for project in config.projects.values()}
+    scope_roots: dict[Path, Path] = {}
+    for project in config.projects.values():
+        root = retention.trusted_root(project.path)
+        scope_roots[root] = root / ".agents" / "skills"
     for consumer in known:
-        scope_roots[consumer] = consumer / ".agents" / "skills"
+        root = retention.trusted_root(consumer)
+        scope_roots[root] = root / ".agents" / "skills"
     for name in ("global", "hybrid"):
         scope_roots[home / name] = home / name / "skills"
     active: set[Path] = set()
@@ -258,7 +264,7 @@ def _scan_references(
             warnings.extend(_collect_journal_marker_group(group, references))
     except (transactions.TransactionError, OSError, ValueError) as exc:
         warnings.append(f"transaction journals are uncertain; retaining referenced state: {exc}")
-    return references, warnings, known, [p for p in known if p in active], orphan_roots
+    return references, warnings, known, [p for p in known if retention.trusted_root(p) in active], orphan_roots
 
 
 def _collect_scope_lock(scope: Path, references: _References) -> bool:
@@ -293,7 +299,7 @@ def recover_for_collection(home: Path, guard: transactions.HomeLockWitness, *, d
 
 def prune_snapshots(config: GlobalConfig, policy: retention.Policy, *,
                     dry_run: bool) -> tuple[retention.Report, bool]:
-    home = config.path.parent
+    home = retention.trusted_root(config.path.parent)
     with locking.ManagerHomeLock(home) as guard:
         try:
             recover_for_collection(home, guard, dry_run=dry_run)
