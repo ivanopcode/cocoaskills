@@ -19,6 +19,7 @@ from csk.terminal import shell_word, terminal_text
 
 SHELLS = ("posix", "powershell")
 REVISIONS = ("A-warning", "B-enforcing")
+UNAPPROVED = "shell_hook_env_unapproved"
 
 # Every project fragment a released csk generated, keyed by the SHA-256 of its
 # LF bytes and of the CRLF bytes Windows text mode wrote. These fragments find
@@ -88,15 +89,39 @@ def packet(info: hook_trust.Inspection, shell: str, revision: str) -> bytes:
     return f"{key}\n{action}\n{notice}\n".encode("utf-8") + data + b"."
 
 
-def main() -> int:
+def untrusted(selected: Path) -> hook_trust.Inspection:
+    """An inspection that could not establish trust: the file is unapproved."""
     try:
-        shell, revision, selected = sys.argv[1:]
-        info = hook_trust.inspect_file(config.config_path().absolute().parent, Path(selected))
-        output = packet(info, shell, revision)
-    except (OSError, ValueError, RuntimeError, UnicodeError):
-        print("csk: cannot inspect the project shell environment; activation skipped", file=sys.stderr)
+        path = hook_trust.canonical_file(selected)
+    except Exception:  # noqa: BLE001 - only the displayed spelling depends on it
+        path = Path(os.path.abspath(selected))
+    return hook_trust.Inspection(path, b"", UNAPPROVED, None)
+
+
+def decide(shell: str, revision: str, selected: str) -> bytes:
+    candidate = Path(selected)
+    try:
+        info = hook_trust.inspect_file(config.config_path().absolute().parent, candidate)
+        return packet(info, shell, revision)
+    except (OSError, ValueError, RuntimeError):
+        # An unreadable, linked or special fragment, or an approval store that
+        # is unsafe or inside the project, cannot establish trust, so the
+        # candidate is unapproved. Revision A still sources it by path
+        # (manager profile 8.1 and 8.5); revision B skips it.
+        return packet(untrusted(candidate), shell, revision)
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if len(arguments) != 3 or arguments[0] not in SHELLS or arguments[1] not in REVISIONS:
+        print("usage: shell_hook_reader {posix|powershell} {A-warning|B-enforcing} PATH", file=sys.stderr)
+        return 2
+    output = decide(*arguments)
+    try:
+        sys.stdout.buffer.write(output)
+        sys.stdout.flush()
+    except OSError:
         return 1
-    sys.stdout.buffer.write(output)
     return 0
 
 

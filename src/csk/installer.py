@@ -3003,9 +3003,10 @@ def _materialization_targets(
             )
         )
 
-    targets.append(
-        _MaterializationTarget("55-hook-approvals", "project-shell", home / hook_trust.STATE_FILE)
-    )
+    if hook_trust.approval_store_problem(home) is None:
+        targets.append(
+            _MaterializationTarget("55-hook-approvals", "project-shell", home / hook_trust.STATE_FILE)
+        )
 
     project_context_names = tuple(
         sorted(
@@ -3924,6 +3925,14 @@ def _stage_materialization(
     )
     shims.remove_stale_shims(staged_project, expected_commands)
     env_files.write_env_files(staged_project)
+    if not any(target.target_class == "55-hook-approvals" for target in materialization_targets):
+        # The shell hook treats these fragments as unapproved and still sources
+        # them, so an unsafe approval store warns instead of failing the install.
+        problem = hook_trust.approval_store_problem(config.path.parent) or "approval state changed"
+        messages.append(
+            f"{project.alias}: warning: shell_hook_env_unapproved: approvals for .agents/env.sh "
+            f"and .agents/env.ps1 were not recorded: {terminal_text(problem)}"
+        )
     _prune_staged_runtime(
         config,
         project.path,

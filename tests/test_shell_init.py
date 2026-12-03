@@ -318,12 +318,12 @@ Write-Output ("left={0}:{1}:{2}" -f $active, $restored, $secondPrompt)
     assert "left=unset:restored:ORIGINAL>" in completed.stdout
 
 
-def _hook_process(shell, tmp_path, project, *, revision="A-warning", path_value=None):
+def _hook_process(shell, tmp_path, project, *, revision="A-warning", path_value=None, config_path=None):
     executable = (shutil.which("pwsh") or shutil.which("powershell")) if shell == "powershell" else shutil.which(shell)
     if executable is None:
         pytest.skip(f"{shell} is unavailable")
     home = tmp_path / "home"
-    environment = dict(os.environ, CSK_CONFIG=str(home / "config.json"),
+    environment = dict(os.environ, CSK_CONFIG=str(config_path or home / "config.json"),
                        PROJECT=str(project), OUTSIDE=str(tmp_path), SHELL=executable,
                        POWERSHELL_TELEMETRY_OPTOUT="1")
     if path_value is not None:
@@ -528,3 +528,109 @@ printf '%s\\n' "$label"
     result = _hook_process(shell, tmp_path, project)
     assert result.returncode == 0 and result.stdout.splitlines() == ["sibling=local"] * 2, result.stderr
     assert result.stderr == ""
+
+
+def _selected_fragment(tmp_path, shell, condition):
+    """A project whose fragment the hook selects but whose trust cannot be established."""
+    from csk import hook_trust
+
+    project = tmp_path / "workspace's [demo];literal"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    name = "env.ps1" if shell == "powershell" else "env.sh"
+    text = b"Write-Output 'selected-project'\n" if shell == "powershell" else b"printf '%s\\n' selected-project\n"
+    config_path = None
+    if condition == "linked-fragment":
+        target = tmp_path / "elsewhere" / name
+        target.parent.mkdir()
+        target.write_bytes(text)
+        (agents / name).symlink_to(target)
+    elif condition == "linked-agents":
+        agents.rmdir()
+        target = tmp_path / "elsewhere"
+        target.mkdir()
+        (target / name).write_bytes(text)
+        agents.symlink_to(target, target_is_directory=True)
+    else:
+        (agents / name).write_bytes(text)
+        home = tmp_path / "home"
+        assert hook_trust.mutate(home, agents / name, revoke=False) is not None
+        if condition == "group-writable-home":
+            home.chmod(0o775)
+        elif condition == "linked-home":
+            alias = tmp_path / "home-alias"
+            alias.symlink_to(home, target_is_directory=True)
+            config_path = alias / "config.json"
+    return project, config_path
+
+
+# Manager profile 8.1/8.5 (revision A): a selected fragment whose trust cannot be
+# established (linked fragment or directory, an approval in a group-writable or
+# linked manager home) is unapproved. A warns once per session and still sources
+# it by path on every activation; B warns once and never sources it. Neither
+# prints anything but the spec diagnostic. The approved control is the
+# "approved" case of test_hook_revision_activations.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX links and modes")
+@pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
+@pytest.mark.parametrize("revision", ["A-warning", "B-enforcing"])
+@pytest.mark.parametrize("condition", ["linked-fragment", "linked-agents", "group-writable-home", "linked-home"])
+def test_uninspectable_fragment_warns_once_and_keeps_revision_a_sourcing(tmp_path, shell, revision, condition):
+    project, config_path = _selected_fragment(tmp_path, shell, condition)
+    result = _hook_process(shell, tmp_path, project, revision=revision, config_path=config_path)
+    assert result.returncode == 0, result.stderr
+    expected = 2 if revision == "A-warning" else 0
+    assert result.stdout.splitlines().count("selected-project") == expected, (result.stdout, result.stderr)
+    assert result.stderr.count("shell_hook_env_unapproved") == 1, result.stderr
+    assert result.stderr.count("csk hook approve ") == 1
+    assert "cannot inspect" not in result.stderr and "Traceback" not in result.stderr
+    assert "rerun csk shell-init" not in result.stderr
+
+
+# When the trust check cannot run at all (an interpreter removed by a package
+# upgrade, or a reader that prints no valid decision), the hook treats the file
+# as unapproved: one notice per session naming the path, the approval command
+# and the rerun hint; revision A still sources the file by path, B skips it.
+@pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
+@pytest.mark.parametrize("revision", ["A-warning", "B-enforcing"])
+@pytest.mark.parametrize("reader", ["missing-interpreter", "malformed-output"])
+def test_unavailable_reader_falls_back_once(tmp_path, monkeypatch, shell, revision, reader):
+    project = tmp_path / "workspace's [demo];literal"
+    agents = project / ".agents"
+    agents.mkdir(parents=True)
+    envfile = agents / ("env.ps1" if shell == "powershell" else "env.sh")
+    envfile.write_bytes(b"Write-Output 'selected-project'\n" if shell == "powershell"
+                        else b"printf '%s\\n' selected-project\n")
+    if reader == "missing-interpreter":
+        command = [str(tmp_path / "removed-keg" / "bin" / "python"), "-I", "-m", "csk.shell_hook_reader"]
+    else:
+        command = [sys.executable, "-I", "-c", "print('{\"unexpected\": 1}')"]
+    if shell == "powershell":
+        rendered = " ".join(shell_init.powershell_word(item) for item in command)
+    else:
+        from csk.terminal import shell_word
+        rendered = " ".join(shell_word(item) for item in command)
+    monkeypatch.setattr(shell_init, "_reader", lambda _: rendered)
+    result = _hook_process(shell, tmp_path, project, revision=revision)
+    assert result.returncode == 0, result.stderr
+    expected = 2 if revision == "A-warning" else 0
+    assert result.stdout.splitlines().count("selected-project") == expected, (result.stdout, result.stderr)
+    assert result.stderr.count("shell_hook_env_unapproved") == 1, result.stderr
+    assert result.stderr.count("rerun csk shell-init --install") == 1
+    assert "No such file" not in result.stderr and "not recognized" not in result.stderr
+    assert str(project) in result.stderr or shell == "powershell"
+
+
+# A fallback notice never writes control bytes from a hostile directory name to
+# the terminal, and its approval command is one valid shell word.
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+def test_fallback_notice_escapes_controls(tmp_path, monkeypatch, shell):
+    project = tmp_path / "evil\x1b]0;title\x07 dir"
+    (project / ".agents").mkdir(parents=True)
+    (project / ".agents" / "env.sh").write_bytes(b"printf '%s\\n' selected-project\n")
+    from csk.terminal import shell_word
+    monkeypatch.setattr(shell_init, "_reader", lambda _: shell_word(str(tmp_path / "removed" / "python")))
+    result = _hook_process(shell, tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines().count("selected-project") == 2
+    assert result.stderr.count("shell_hook_env_unapproved") == 1
+    assert "\x1b" not in result.stderr and "\x07" not in result.stderr

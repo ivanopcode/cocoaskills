@@ -421,9 +421,15 @@ def test_status_via_home_alias(tmp_path, monkeypatch, capsys):
     path.unlink()
     assert cli.main(["status", "demo", "--check", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "shell_hook_env_changed"
+    # Through the alias the ledger supplies no grant: status reports the present
+    # fragment as unapproved with the reason instead of aborting (8.5, 8.6).
     monkeypatch.setenv("CSK_CONFIG", str(alias / "config.json"))
-    assert cli.main(["status", "demo", "--check"]) == 2
-    assert "unsafe shell-hook approval directory" in capsys.readouterr().err
+    path.write_bytes(b"original")
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    out, err = capsys.readouterr()
+    row = json.loads(out)[0]["shell_hook_files"][0]
+    assert row["state"] == "shell_hook_env_unapproved" and "approved_by" not in row
+    assert "unsafe shell-hook approval directory" in row["reason"] and "error:" not in err
     assert state.read_bytes() == saved
 
 
@@ -514,3 +520,40 @@ def test_windows_status_alias_binds_native_handles(tmp_path, monkeypatch, protec
     assert probes == ([] if protected_id != 1 else [hook_trust.STATE_FILE])
     assert len(opened) == (1 if protected_id != 1 else 2)
     assert not live
+
+
+# Manager profile 8.5 (revision A) never blocks on approval state: a group-writable
+# manager home grants nothing and is not written, but install and status keep
+# working and name the remedy; approve refuses with the same remedy. After the
+# remedy, install records manager approvals again (positive control).
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_group_writable_home_warns_without_failing(tmp_path, monkeypatch, capsys):
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+    assert cli.main(["hook", "approve", str(path)]) == 0
+    state = home / hook_trust.STATE_FILE
+    saved = state.read_bytes()
+    capsys.readouterr()
+    home.chmod(0o775)
+    assert cli.main(["install", "demo"]) == 0
+    out, err = capsys.readouterr()
+    assert "shell_hook_env_unapproved: approvals for .agents/env.sh and .agents/env.ps1 were not recorded" in out + err
+    assert f"chmod go-w {home}" in out + err
+    assert state.read_bytes() == saved
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    out, err = capsys.readouterr()
+    rows = json.loads(out)[0]["shell_hook_files"]
+    assert {row["state"] for row in rows} == {"shell_hook_env_unapproved"} and len(rows) == 2
+    assert all("permits untrusted mutation" in row["reason"] and "approved_by" not in row for row in rows)
+    assert cli.main(["status", "demo"]) == 0
+    assert f"chmod go-w {home}" in capsys.readouterr().out
+    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert f"chmod go-w {home}" in capsys.readouterr().err
+    assert state.read_bytes() == saved
+
+    home.chmod(0o700)
+    assert cli.main(["install", "demo"]) == 0
+    assert "were not recorded" not in "".join(capsys.readouterr())
+    assert cli.main(["status", "demo", "--check", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)[0]["shell_hook_files"]
+    assert [(row["state"], row.get("approved_by")) for row in rows] == [("approved", "manager")] * 2

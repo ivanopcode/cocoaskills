@@ -358,6 +358,29 @@ csk upgrade
 
 Для глобальных скиллов используйте `csk global upgrade`. Команды `csk upgrade` и `csk global upgrade` скачивают новые теги из удалённого репозитория и запускают установку.
 
+## shell_hook_env_unapproved / shell_hook_env_changed
+
+Хук оболочки предупреждает один раз за сеанс о каждом проектном
+`.agents/env.sh` или `.agents/env.ps1`, которому нет одобрения
+(`shell_hook_env_unapproved`) или который изменился после одобрения
+(`shell_hook_env_changed`). В ревизии `A-warning` файл всё равно подключается.
+Проверьте содержимое файла и одобрите его командой из предупреждения:
+
+```bash
+csk hook approve /path/to/project/.agents/env.sh
+```
+
+Если `csk hook approve` отказывает с `permits untrusted mutation`, каталог машины
+доступен для записи группе или другим: выполните `chmod go-w ~/.cocoaskills`
+(или для каталога из `CSK_CONFIG`), затем `csk install` запишет одобрения
+сгенерированных файлов. При `unsafe shell-hook approval directory` укажите в
+`CSK_CONFIG` физический путь вместо ссылки. Пока каталог небезопасен,
+`csk install` и `csk status` работают и показывают причину.
+
+Если предупреждение заканчивается советом `rerun csk shell-init --install`, хук
+не смог запустить проверку: обычно интерпретатор прежней версии csk удалён
+после обновления. Выполните `csk shell-init --install` и откройте новый сеанс.
+
 ## commands are installed in .../.agents/bin, which is not on PATH
 
 Установка завершилась успешно. Агентские скиллы вызывают шимы напрямую по абсолютным путям, поэтому добавление `.agents/bin` в `PATH` опционально.

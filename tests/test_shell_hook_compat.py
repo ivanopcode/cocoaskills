@@ -22,7 +22,7 @@ MODES = ("A-unapproved", "A-approved", "B-approved", "B-unapproved")
 # the path the upward search produced, inside the activation function.
 _POSIX_DRIVER = r'''
 saved_path="$PATH"
-reset() { PATH="$saved_path"; export PATH; unset CSK_ACTIVE_ENV CSK_OLD_PATH CSK_PROJECT_ROOT CSK_EXTRA _csk_warned_paths; }
+reset() { PATH="$saved_path"; export PATH; unset CSK_ACTIVE_ENV CSK_OLD_PATH CSK_PROJECT_ROOT CSK_EXTRA _csk_warned_keys; }
 report() { printf '%s|%s|%s|%s\n' "$1" "${CSK_PROJECT_ROOT-unset}" "$PATH" "${CSK_EXTRA-unset}"; }
 reference() { local env_file="$PWD/.agents/env.sh"; CSK_OLD_PATH="$PATH"; export CSK_OLD_PATH; CSK_ACTIVE_ENV="$env_file"; export CSK_ACTIVE_ENV; . "$env_file"; }
 cd "$PROJECT"

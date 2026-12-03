@@ -71,6 +71,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as before. Fragments written by every earlier csk release, LF or CRLF, and
   edited fragments keep their `CSK_PROJECT_ROOT` and `PATH`.
 
+- A fragment whose trust cannot be established (a linked fragment or `.agents`
+  directory, an unreadable file, or a linked or group-writable manager home) is
+  reported once as `shell_hook_env_unapproved` and still sourced; the hook no
+  longer skips activation or repeats a message on every prompt. With a
+  group-writable manager home, `csk install` and `csk status` keep working:
+  install does not record approvals and prints the reason with the remedy
+  (`chmod go-w <home>`), and status reports each fragment as unapproved with a
+  `reason`.
+
 ### Fixed
 
 - Serialize project initialization. Preserve POSIX ownership and synchronize the directory when publishing project manifests and ignore files.

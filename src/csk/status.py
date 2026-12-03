@@ -96,9 +96,16 @@ def collect_status(
         _collect_project_status(config, project)
         for project in _selected_projects(config, alias)
     ]
-    approvals = hook_trust.status_records(config.path.parent)
+    unavailable: str | None = None
+    try:
+        approvals = hook_trust.status_records(config.path.parent)
+    except (OSError, ValueError) as exc:
+        # Untrusted approval state grants nothing; every fragment is reported
+        # as unapproved with the reason instead of aborting status (8.5, 8.6).
+        approvals, unavailable = {}, str(exc)
     return _attach_capability_evidence([
-        replace(project, shell_hook_files=hook_trust.status_files(config.path.parent, project.path, approvals))
+        replace(project, shell_hook_files=hook_trust.status_files(
+            config.path.parent, project.path, approvals, unavailable))
         for project in statuses
     ])
 
@@ -1332,7 +1339,8 @@ def _render_project_status(
     )
     for row in project.shell_hook_files:
         approver = f" ({row['approved_by']})" if "approved_by" in row else ""
-        lines.append(f"  {terminal_text(row['path'])}: {row['state']}{approver}")
+        reason = f"; {terminal_text(row['reason'])}" if "reason" in row else ""
+        lines.append(f"  {terminal_text(row['path'])}: {row['state']}{approver}{reason}")
     for substitution in project.substitutions:
         lines.append(f"  SUBSTITUTION {terminal_text(substitution)}")
     if not project.skillfile_present:

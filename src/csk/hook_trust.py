@@ -15,6 +15,7 @@ from typing import Literal
 
 from . import config, protocol_json, transactions
 from .locking import ManagerHomeLock, canonical_project_identity
+from .terminal import shell_word
 
 STATE_FILE = "hook-approvals.json"
 REVISION = "A-warning"
@@ -78,8 +79,28 @@ def _state_path(home: Path, project_env: Path | None = None) -> Path:
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"unsafe shell-hook approval directory: {home}")
     if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
-        raise ValueError(f"shell-hook approval directory permits untrusted mutation: {home}")
+        raise ValueError(
+            f"shell-hook approval directory permits untrusted mutation: {home}. "
+            "It must be owned by you and not writable by group or others; for example run "
+            f"chmod go-w {shell_word(os.fspath(home))}"
+        )
     return home / STATE_FILE
+
+
+def approval_store_problem(home: Path) -> str | None:
+    """Why approvals cannot be recorded below this manager home, or None.
+
+    A linked, foreign-owned or group/world-writable home never supplies trust,
+    so recording into it would be pointless. Installation then leaves the
+    approval state untouched instead of failing (manager profile 8.5, revision A).
+    """
+    try:
+        _state_path(home)
+        if os.name == "nt" and os.path.lexists(home):
+            _windows_record(home, read=False)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def _windows_record(home: Path, *, read: bool) -> bytes | None:
@@ -349,7 +370,17 @@ def stage_manager_records(home: Path, project: Path, staged_project: Path, desti
     destination.chmod(0o600)
 
 
-def status_files(home: Path, project: Path, approvals: dict[str, Record]) -> tuple[dict[str, str], ...]:
+def status_files(
+    home: Path,
+    project: Path,
+    approvals: dict[str, Record],
+    unavailable: str | None = None,
+) -> tuple[dict[str, str], ...]:
+    """Report each project fragment as the hook would treat it.
+
+    ``unavailable`` explains why the approval state could not be trusted; every
+    present fragment is then unapproved, which is a warning row (section 8.6).
+    """
     # A registered project can disappear or acquire a nondirectory ancestor.
     # Its project status already reports that condition. An obstruction inside
     # a live project or an access failure is a different diagnostic.
@@ -362,17 +393,25 @@ def status_files(home: Path, project: Path, approvals: dict[str, Record]) -> tup
     rows = []
     for name in FILES:
         path = canonical_file(project / ".agents" / name)
-        approved = approvals.get(str(path))
+        problem = unavailable
+        try:
+            _state_path(home, path)
+        except ValueError as exc:
+            problem = str(exc)
+        # Approval state that is unsafe, or stored inside this project, never
+        # contributes a record, not even to call a missing file changed.
+        approved = None if problem is not None else approvals.get(str(path))
         try:
             data = _candidate_bytes(path)
         except FileNotFoundError:
             if approved is not None:
                 rows.append({"path": approved.path, "state": "shell_hook_env_changed", "approved_by": approved.approved_by})
             continue
-        _state_path(home, path)
         seen = _inspect_bytes(path, data, approved)
         row = {"path": str(seen.path), "state": seen.diagnostic or "approved"}
         if seen.record is not None:
             row["approved_by"] = seen.record.approved_by
+        if problem is not None:
+            row["reason"] = problem
         rows.append(row)
     return tuple(rows)

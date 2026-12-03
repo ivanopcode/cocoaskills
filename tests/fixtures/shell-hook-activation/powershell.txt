@@ -1,6 +1,26 @@
-    $packetText = & @READER@ powershell @REVISION@ $envFile
-    if ($LASTEXITCODE -ne 0) { return }
-    $packet = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $packetText
+    $packet = $null
+    try {
+      $packetText = & @READER@ powershell @REVISION@ $envFile 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        $packet = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject ([string]::Join("`n", @($packetText)))
+      }
+    } catch {
+      $packet = $null
+    }
+    if ($null -eq $packet -or @('skip', 'legacy', 'eval', 'root-prepend-windows', 'root-append-windows', 'root-append') -notcontains $packet.action) {
+      # The trust check did not run (for example a removed interpreter), so
+      # the file is unapproved. Revision A still sources it by path.
+      if ($envFile -match '[\p{C}\u2018-\u201F]') {
+        $word = "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($envFile)) + "')))"
+      } else {
+        $word = "'" + $envFile.Replace("'", "''") + "'"
+      }
+      $shown = [regex]::Replace($envFile, '\p{C}', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+      $packet = [pscustomobject]@{
+        key = "path:$envFile"; action = 'legacy'; data = ''
+        notice = "csk: shell_hook_env_unapproved: $shown. Run csk hook approve $word (the trust check could not run; rerun csk shell-init --install)"
+      }
+    }
     if ($packet.notice) {
       if ($null -eq $global:CskHookWarnedPaths) { $global:CskHookWarnedPaths = @{} }
       if (-not $global:CskHookWarnedPaths.ContainsKey($packet.key)) {

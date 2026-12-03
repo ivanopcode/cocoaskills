@@ -174,17 +174,33 @@ _csk_auto_env() {{
     unset CSK_OLD_PATH
   fi
   if [ -n "$env_file" ] && [ "$CSK_ACTIVE_ENV" != "$env_file" ]; then
-    local _csk_packet _csk_key _csk_action _csk_notice _csk_bytes
-    _csk_packet="$({_reader("posix")} posix {revision} "$env_file")" || return 0
+    local _csk_packet _csk_key _csk_action _csk_notice _csk_bytes _csk_seen
+    _csk_packet="$({_reader("posix")} posix {revision} "$env_file" 2>/dev/null)" || _csk_packet=
     _csk_key=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
     _csk_action=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
     _csk_notice=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
     _csk_bytes=${{_csk_packet%.}}
+    case "$_csk_action:$_csk_packet" in
+      skip:*.|legacy:*.|eval:*.|root-prepend:*.|root-append:*.) ;;
+      *)
+        # The trust check did not run (for example a removed interpreter), so
+        # the file is unapproved. Revision A still sources it by path.
+        _csk_key="path:$env_file"
+        _csk_action={"legacy" if revision == "A-warning" else "skip"}
+        case "$env_file" in
+          *[[:cntrl:]]*) _csk_notice="$(printf '%q' "$env_file")" ;;
+          *) _csk_notice="$env_file" ;;
+        esac
+        _csk_notice="csk: shell_hook_env_unapproved: $_csk_notice. Run csk hook approve $(printf '%q' "$env_file") (the trust check could not run; rerun csk shell-init --install)" ;;
+    esac
     if [ -n "$_csk_notice" ]; then
-      case " ${{_csk_warned_paths:-}} " in
-        *" $_csk_key "*) ;;
-        *) printf '%s\\n' "$_csk_notice" >&2; _csk_warned_paths="${{_csk_warned_paths:-}} $_csk_key" ;;
-      esac
+      for _csk_seen in ${{_csk_warned_keys[@]+"${{_csk_warned_keys[@]}}"}}; do
+        [ "$_csk_seen" != "$_csk_key" ] || {{ _csk_notice=; break; }}
+      done
+      if [ -n "$_csk_notice" ]; then
+        printf '%s\\n' "$_csk_notice" >&2
+        _csk_warned_keys+=("$_csk_key")
+      fi
     fi
     [ "$_csk_action" != skip ] || return 0
     CSK_OLD_PATH="$PATH"
@@ -271,9 +287,29 @@ function Invoke-CskAutoEnv {{
     Remove-Item Env:\\CSK_OLD_PATH -ErrorAction SilentlyContinue
   }}
   if ($envFile -and $env:CSK_ACTIVE_ENV -ne $envFile) {{
-    $packetText = & {_reader("powershell")} powershell {revision} $envFile
-    if ($LASTEXITCODE -ne 0) {{ return }}
-    $packet = Microsoft.PowerShell.Utility\\ConvertFrom-Json -InputObject $packetText
+    $packet = $null
+    try {{
+      $packetText = & {_reader("powershell")} powershell {revision} $envFile 2>$null
+      if ($LASTEXITCODE -eq 0) {{
+        $packet = Microsoft.PowerShell.Utility\\ConvertFrom-Json -InputObject ([string]::Join("`n", @($packetText)))
+      }}
+    }} catch {{
+      $packet = $null
+    }}
+    if ($null -eq $packet -or @('skip', 'legacy', 'eval', 'root-prepend-windows', 'root-append-windows', 'root-append') -notcontains $packet.action) {{
+      # The trust check did not run (for example a removed interpreter), so
+      # the file is unapproved. Revision A still sources it by path.
+      if ($envFile -match '[\\p{{C}}\\u2018-\\u201F]') {{
+        $word = "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($envFile)) + "')))"
+      }} else {{
+        $word = "'" + $envFile.Replace("'", "''") + "'"
+      }}
+      $shown = [regex]::Replace($envFile, '\\p{{C}}', {{ param($m) '\\u{{0:x4}}' -f [int][char]$m.Value }})
+      $packet = [pscustomobject]@{{
+        key = "path:$envFile"; action = '{"legacy" if revision == "A-warning" else "skip"}'; data = ''
+        notice = "csk: shell_hook_env_unapproved: $shown. Run csk hook approve $word (the trust check could not run; rerun csk shell-init --install)"
+      }}
+    }}
     if ($packet.notice) {{
       if ($null -eq $global:CskHookWarnedPaths) {{ $global:CskHookWarnedPaths = @{{}} }}
       if (-not $global:CskHookWarnedPaths.ContainsKey($packet.key)) {{
