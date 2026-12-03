@@ -209,6 +209,20 @@ class Journal:
 
 
 @dataclass(frozen=True)
+class RollbackOutcome:
+    """Result of an explicit operator rollback.
+
+    ``committed`` means the journal had already committed, so the command
+    finished its cleanup instead of undoing it. ``missing_projects`` lists the
+    recorded (worktree, Git common directory) pairs whose part of the journal
+    was relinquished without inspecting or changing them.
+    """
+
+    committed: bool
+    missing_projects: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
 class InstallMarkerGenerationGroup:
     """Every marker-bearing generation for one journaled context target."""
 
@@ -237,6 +251,7 @@ class TransactionEngine:
         self._active_witness: HomeLockWitness | None = None
         self._active_home_identity: str | None = None
         self._vanished_roots: tuple[Path, ...] = ()
+        self._vanished_projects: tuple[tuple[Path, Path], ...] = ()
 
     def prepare(self, lock: HomeLockWitness, plan: TransactionPlan) -> Journal:
         lock.assert_held()
@@ -511,15 +526,21 @@ class TransactionEngine:
                         raise TransactionError("A previous unresolved journal owns an overlapping target")
                     with self._recovery_scope(journal):
                         if deleting:
+                            # A removal tomb exists only after every recorded
+                            # sidecar was removed, or relinquished by an operator
+                            # rollback. Finishing it discards no project state.
                             self._finish_journal_removal(journal)
-                        elif journal.phase in {"prepared", "committing"} and (
-                            self._vanished_roots or any(
-                                t.publication_recheck is not None
-                                and t.publication_recheck.get("ignore_mode_switch") is True
-                                for t in journal.targets
-                            )
+                        elif self._vanished_projects:
+                            # A missing path never proves deletion: the project may
+                            # be moved, renamed or on an unmounted volume. Only
+                            # csk recover --rollback, after the operator confirms
+                            # the deletion, may relinquish the project's part.
+                            raise self._missing_project_error(journal)
+                        elif journal.phase in {"prepared", "committing"} and any(
+                            t.publication_recheck is not None
+                            and t.publication_recheck.get("ignore_mode_switch") is True
+                            for t in journal.targets
                         ):
-                            # A vanished consumer cannot finish a forward publication.
                             # An interrupted mode switch must restore its coupled files.
                             self._rollback(journal)
                         else:
@@ -551,27 +572,67 @@ class TransactionEngine:
                     path = Path(raw)
                     yield tuple(_normalize_namespace_component(part) for part in path.parts)
 
-    def rollback(self, lock: HomeLockWitness, transaction_id: str) -> None:
+    def rollback(self, lock: HomeLockWitness, transaction_id: str) -> RollbackOutcome:
         """Explicitly abandon one unfinished publication, retaining boundary checks.
 
         Forward approval is unnecessary for restoring recorded preimages. A
         committed transaction must finish cleanup instead of being undone.
+        This operator command is the only path that relinquishes the part of a
+        journal whose recorded project is missing; automatic recovery keeps it.
+        A committed journal of a missing project finishes its cleanup here,
+        because ordinary recovery keeps such a journal.
         """
         lock.assert_held()
         with self._mutex, self._witness_scope(lock):
             journal, deleting = self._load_journal_record(transaction_id)
-            if journal.phase == "cleanup" and not deleting:
-                raise TransactionError("installation already committed; rerun csk install to finish cleanup")
+            committed = journal.phase == "cleanup" and not deleting
+            if committed:
+                try:
+                    missing = self._missing_projects(journal)
+                except TransactionError:
+                    missing = ()
+                if not missing:
+                    raise TransactionError("installation already committed; rerun csk install to finish cleanup")
             try:
                 with self._recovery_scope(journal):
+                    relinquished = () if deleting else tuple(
+                        (str(worktree), str(root)) for worktree, root in self._vanished_projects
+                    )
                     if deleting:
                         self._finish_journal_removal(journal)
                     elif journal.phase == "preparing":
                         self._discard_prepared(journal)
+                    elif committed:
+                        self._resume_locked(journal)
                     else:
                         self._rollback(journal)
             except Exception as exc:
                 raise self._incomplete_error(journal, exc) from exc
+            return RollbackOutcome(committed=committed, missing_projects=relinquished)
+
+    def _missing_project_error(self, journal: Journal) -> TransactionIncompleteError:
+        """Describe a journal kept because its recorded project path is missing."""
+        transaction_id = journal.transaction_id
+        if journal.phase == "cleanup":
+            effect = ("the installation already committed, so this finishes cleanup outside the project "
+                      "and discards the project's part of the journal")
+        elif journal.phase == "preparing":
+            effect = "this discards the unfinished preparation"
+        else:
+            effect = ("this restores the recorded preimages outside the project "
+                      "and discards the project's part of the journal")
+        return TransactionIncompleteError("transaction_project_missing", journal.phase, "\n".join([
+            f"Recovery kept journal {transaction_id} because its recorded project is missing.",
+            f"Recovery journal={self._journal_path(transaction_id)}; phase={journal.phase}",
+            *(f"  Recorded project: {worktree}; Git common directory: {root}"
+              for worktree, root in self._vanished_projects),
+            *self._target_rows(journal),
+            "A missing path does not prove deletion: the project may have been moved or renamed, "
+            "or its volume may be unmounted. Recovery changed nothing; the journal and its backups are kept.",
+            "Remedy: if the project was moved or renamed, or its volume is unmounted, restore or remount it "
+            "at the recorded path, then rerun csk install to finish recovery. Only after confirming that "
+            f"the project was deleted, run csk recover --rollback {transaction_id}; {effect}.",
+        ]))
 
     def pending_failure(
         self, lock: HomeLockWitness, transaction_id: str, cause: Exception,
@@ -606,25 +667,7 @@ class TransactionEngine:
             candidate = getattr(cause, "code", None)
             code = candidate if isinstance(candidate, str) else (match.group() if match else "transaction_recovery_required")
             summary = "Publication paused; interrupted state is retained."
-        rows = []
-        for target in journal.targets:
-            try:
-                # Boundary verification precedes inspection; never follow a
-                # moved ancestor merely to enrich an error report.
-                self._run_pre_write_hook(target)
-                digest = _target_digest(target, Path(target.live_path))
-                if digest == target.desired_digest:
-                    observed = "desired"
-                elif digest == target.expected_preimage_digest or digest == target.backup_digest:
-                    observed = "preimage"
-                elif digest == ABSENT_DIGEST:
-                    observed = "absent"
-                else:
-                    observed = f"changed ({digest})"
-            except Exception:
-                observed = "unverified (publication boundary unavailable)"
-            rows.append(f"  {target.target_class}/{target.identifier} {target.live_path}: "
-                        f"journal={target.state}; live={observed}")
+        rows = self._target_rows(journal)
         path = self._journal_path(journal.transaction_id)
         tomb = self._journal_tomb_path(journal.transaction_id)
         if _path_exists(tomb):
@@ -650,6 +693,36 @@ class TransactionEngine:
             f"Cause: {operation + ': ' if operation else ''}{cause_text(cause)}",
             remedy,
         ]))
+
+    def _target_rows(self, journal: Journal) -> list[str]:
+        rows = []
+        for target in journal.targets:
+            if any(Path(target.live_path).parent.is_relative_to(root) for root in self._vanished_roots):
+                # Never inspect a missing project; name where its preimage was kept.
+                kept = (f"; preimage backup={target.backup_path}"
+                        if target.state in {"backed_up", "committed"} and target.backup_digest != ABSENT_DIGEST
+                        else "")
+                rows.append(f"  {target.target_class}/{target.identifier} {target.live_path}: "
+                            f"journal={target.state}; live=missing (recorded project is absent){kept}")
+                continue
+            try:
+                # Boundary verification precedes inspection; never follow a
+                # moved ancestor merely to enrich an error report.
+                self._run_pre_write_hook(target)
+                digest = _target_digest(target, Path(target.live_path))
+                if digest == target.desired_digest:
+                    observed = "desired"
+                elif digest == target.expected_preimage_digest or digest == target.backup_digest:
+                    observed = "preimage"
+                elif digest == ABSENT_DIGEST:
+                    observed = "absent"
+                else:
+                    observed = f"changed ({digest})"
+            except Exception:
+                observed = "unverified (publication boundary unavailable)"
+            rows.append(f"  {target.target_class}/{target.identifier} {target.live_path}: "
+                        f"journal={target.state}; live={observed}")
+        return rows
 
     def referenced_generation_digests(self, lock: HomeLockWitness) -> dict[str, str]:
         lock.assert_held()
@@ -724,7 +797,25 @@ class TransactionEngine:
     @contextmanager
     def _recovery_scope(self, journal: Journal) -> Iterator[None]:
         """Recognize whole missing namespaces only while recovering a validated record."""
-        roots: set[Path] = set()
+        projects = self._missing_projects(journal)
+        self._vanished_projects = projects
+        self._vanished_roots = tuple(dict.fromkeys(root for pair in projects for root in pair))
+        try:
+            with self._shared_exclude_locks(journal):
+                yield
+        finally:
+            self._vanished_roots = ()
+            self._vanished_projects = ()
+
+    @staticmethod
+    def _missing_projects(journal: Journal) -> tuple[tuple[Path, Path], ...]:
+        """Return recorded (worktree, Git common directory) pairs that are both missing.
+
+        Missing only means nothing exists at the recorded paths. It does not
+        prove deletion: a moved, renamed or unmounted project looks the same.
+        Callers decide whether an operator confirmed the deletion.
+        """
+        projects: list[tuple[Path, Path]] = []
         for target in journal.targets:
             payload = target.publication_recheck
             if not payload or payload.get("kind") not in {"git-common-exclude", "git-common-exclude-block"}:
@@ -747,13 +838,9 @@ class TransactionEngine:
                         or payload.get("expected_live") != target.expected_preimage_digest):
                     raise TransactionCorruptionError("Invalid Git exclude target for missing project")
                 _shared_key(target)
-                roots.update((worktree, root))
-        self._vanished_roots = tuple(roots)
-        try:
-            with self._shared_exclude_locks(journal):
-                yield
-        finally:
-            self._vanished_roots = ()
+                if (worktree, root) not in projects:
+                    projects.append((worktree, root))
+        return tuple(projects)
 
     def _target_vanished(self, target: JournalTarget) -> bool:
         # Sidecars and their tombs are validated siblings of the live target.
@@ -3370,11 +3457,17 @@ def read_journal_target_version(
     raise TransactionCorruptionError("journal target generation is unavailable")
 
 
-def _sidecar(live: Path, transaction_id: str, index: int, suffix: str) -> Path:
+def sidecar_pattern(transaction_id: str) -> str:
+    """Name pattern of every sidecar the transaction places beside a target."""
     identity = hashlib.sha256(
         b"csk-transaction-sidecar-v1\0" + transaction_id.encode()
     ).hexdigest()[:32]
-    return live.parent / f".csk-txn-{identity}-{index:03d}.{suffix}"
+    return f".csk-txn-{identity}-*"
+
+
+def _sidecar(live: Path, transaction_id: str, index: int, suffix: str) -> Path:
+    prefix = sidecar_pattern(transaction_id)[:-1]
+    return live.parent / f"{prefix}{index:03d}.{suffix}"
 
 
 def _cleanup_tomb(path: Path) -> Path:

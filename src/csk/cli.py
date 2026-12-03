@@ -1105,10 +1105,20 @@ def _dispatch(args: argparse.Namespace) -> int:
         try:
             with ManagerHomeLock(home) as lock:
                 engine = transactions.TransactionEngine(home, pre_write_hook=source_publish.make_publication_hook())
-                engine.rollback(lock, args.rollback)
+                outcome = engine.rollback(lock, args.rollback)
         except transactions.TransactionError as exc:
             print(f"error: {terminal_text(exc)}", file=sys.stderr)
             return EXIT_PARTIAL_FAIL
+        for project, common in outcome.missing_projects:
+            print(terminal_text(
+                f"warning: transaction {args.rollback}: discarded the journal part for missing project "
+                f"{project} (Git common directory {common}) without inspecting or changing it. "
+                "If the project still exists elsewhere, its files may hold published or partial bytes and "
+                f"{transactions.sidecar_pattern(args.rollback)} sidecars with its original bytes may remain there."
+            ), file=sys.stderr)
+        if outcome.committed:
+            print("Installation was already committed; cleanup finished.")
+            return EXIT_OK
         print("Unfinished installation rolled back; rerun csk install to review a fresh plan.")
         print("Empty directories may remain; previous directory modes are not restored "
               "and may remain more restrictive. Rollback does not widen directory permissions.")

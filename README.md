@@ -604,6 +604,8 @@ a configuration it cannot load. `--all-os` includes every supported OS. See
   платформе; храните logs в `.temp/` и явно отмечайте недоступные платформы.
 - `csk recover --rollback TRANSACTION_ID` восстанавливает записанные preimages
   незавершённой transaction под manager lock; committed transactions отклоняются.
+  Исключение — journal, чьи записанный проект и общий каталог Git отсутствуют:
+  после подтверждения удаления команда завершает его cleanup.
   Пустые каталоги установки могут остаться, прежние directory modes не
   восстанавливаются и не расширяются. Запускайте `uv run pytest -q tests/test_mcp_legacy_recovery.py
   tests/test_transaction_commit_guard.py` в обычном Git checkout для crash fixtures

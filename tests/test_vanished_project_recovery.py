@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 
 import pytest
 
 from conftest import make_project
-from csk import gitignore_gate, locking, transactions
+from csk import cli, gitignore_gate, locking, transactions
 from csk.sources import publish
 
 
@@ -16,7 +17,9 @@ class Interrupted(BaseException):
     pass
 
 
-def _prepare(home, project, desired, stop, *, name="transaction", outside=None, shared=False):
+def _prepare(home, project, desired, stop, *, name="transaction", outside=None, shared=False,
+             worktree_file=False, outside_class="external", stop_class="mcp-gitignore",
+             project_identity=None, payload_update=None):
     live = gitignore_gate.ignore_path(project, "exclude")
     live.parent.mkdir(exist_ok=True)
     live.write_bytes(b"before")
@@ -29,6 +32,7 @@ def _prepare(home, project, desired, stop, *, name="transaction", outside=None, 
                 "root_identity": [[common.stat().st_dev, common.stat().st_ino]],
                 "ancestors": [[parent.stat().st_dev, parent.stat().st_ino]],
                 "expected_live": transactions.digest_path(live),
+                **(payload_update or {}),
             },
         ),
     ]
@@ -42,33 +46,64 @@ def _prepare(home, project, desired, stop, *, name="transaction", outside=None, 
                        original_sha256=hashlib.sha256(b"before").hexdigest())
         targets[0] = transactions.MutableTarget("mcp-gitignore", "block", live, block,
                                                 transactions.ABSENT_DIGEST, publication_recheck=payload)
+    if worktree_file:
+        user = project / "user-config.json"
+        user.write_bytes(b"user content")
+        targets.append(transactions.MutableTarget(
+            "project-file", "user", user, desired, transactions.digest_path(user),
+        ))
     if outside is not None:
         outside.write_bytes(b"external preimage")
         targets.append(transactions.MutableTarget(
-            "external", "other", outside, desired, transactions.digest_path(outside),
+            outside_class, "other", outside, desired, transactions.digest_path(outside),
         ))
 
     def interrupt(point, target):
-        if point == stop and (point != "target_committed" or target.target_class == "mcp-gitignore"):
+        if point == stop and (point not in {"target_committed", "after_backup", "staging_entry_created"}
+                              or target.target_class == stop_class):
             raise Interrupted
 
     engine = transactions.TransactionEngine(
         home, fault_hook=interrupt, pre_write_hook=publish.make_publication_hook(),
     )
+    identity = str(project) if project_identity is None else project_identity
     with locking.ManagerHomeLock(home) as guard, pytest.raises(Interrupted):
-        engine.prepare(guard, transactions.TransactionPlan(name, str(project), tuple(targets)))
+        engine.prepare(guard, transactions.TransactionPlan(name, identity, tuple(targets)))
         engine.commit(guard, name)
     return transactions.TransactionEngine(home, pre_write_hook=publish.make_publication_hook())
 
 
-# U7-p16: only proven absence of both roots relinquishes deleted targets; surviving targets retain transaction semantics.
+def _tree(root):
+    """Every entry below root with its bytes, so any write or removal is visible."""
+    entries = {}
+    for directory, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(directory) / name
+            relative = str(path.relative_to(root))
+            if path.is_symlink():
+                entries[relative] = ("link", os.readlink(path))
+            elif path.is_dir():
+                entries[relative] = ("dir",)
+            else:
+                entries[relative] = ("file", path.read_bytes())
+    return entries
+
+
+def _sidecars(root):
+    return sorted(str(path.relative_to(root)) for path in root.rglob(".csk-txn-*"))
+
+
+# U7-p16 / A1: a deleted project and a moved one look the same, so automatic recovery keeps the
+# journal and changes nothing; only the operator's csk recover --rollback relinquishes the deleted
+# project's part. It restores outside preimages before commit and finishes cleanup after commit.
+# A removal tomb is already decided and completes automatically. Limit: engine level, deletion by rmtree.
 @pytest.mark.parametrize(("point", "phase"), [
+    ("staging_entry_created", "preparing"),
     ("prepared", "prepared"), ("target_committed", "committing"), ("before_cleanup", "cleanup"),
     ("cleanup_journaled", "cleanup"), ("sidecar_tombed", "cleanup"), ("journal_tombed", "cleanup"),
 ])
-@pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
-def test_removed_repository_recovery(tmp_path, point, phase, explicit, shared):
+def test_removed_repository_recovery(tmp_path, point, phase, shared):
     project = make_project(tmp_path)
     home, desired, outside = tmp_path / "manager", tmp_path / "source", tmp_path / "external"
     desired.write_bytes(b"new")
@@ -77,22 +112,130 @@ def test_removed_repository_recovery(tmp_path, point, phase, explicit, shared):
     assert json.loads(journal.read_bytes())["phase"] == phase
     shutil.rmtree(project)
     with locking.ManagerHomeLock(home) as guard:
-        if explicit and phase == "cleanup" and point != "journal_tombed":
-            with pytest.raises(transactions.TransactionError, match="already committed"):
-                engine.rollback(guard, "transaction")
-            assert journal.is_file() and outside.read_bytes() == b"new"
+        if point == "journal_tombed":
             engine.recover(guard)
-        elif explicit:
-            engine.rollback(guard, "transaction")
         else:
-            engine.recover(guard)
+            before = _tree(tmp_path)
+            with pytest.raises(transactions.TransactionIncompleteError) as kept:
+                engine.recover(guard)
+            assert kept.value.code == "transaction_project_missing" and kept.value.phase == phase
+            assert _tree(tmp_path) == before
+            outcome = engine.rollback(guard, "transaction")
+            assert outcome == transactions.RollbackOutcome(
+                committed=phase == "cleanup", missing_projects=((str(project), str(project / ".git")),),
+            )
         engine.recover(guard)
     assert not project.exists() and not list(engine.journal_root.iterdir())
     assert outside.read_bytes() == (b"new" if phase == "cleanup" else b"external preimage")
     assert not list(tmp_path.glob(".csk-txn-*"))
 
 
-# U7-p17: an existing shared common directory or a link above a missing path cannot authorize relinquishment.
+# A1: a project that is moved, renamed or on an unmounted volume (macOS removes the mount point,
+# Linux leaves an empty one) is indistinguishable from a deleted one. Automatic recovery keeps the
+# journal, every backup and every byte, and names the journal, the project and both remedies.
+# Once the project is back at its recorded path, recovery finishes consistently: every target holds
+# the desired bytes and no sidecar remains. Covers interruptions before, during and after the swap,
+# including a worktree file whose original exists only in its backup.
+@pytest.mark.parametrize(("point", "stop_class", "phase"), [
+    ("prepared", None, "prepared"),
+    ("after_backup", "project-file", "committing"),
+    ("target_committed", "mcp-gitignore", "committing"),
+    ("before_cleanup", None, "cleanup"),
+    ("sidecar_tombed", None, "cleanup"),
+])
+@pytest.mark.parametrize("relocation", ["moved", "renamed", "unmounted", "empty-mountpoint"])
+def test_relocated_project_keeps_journal_until_restored(tmp_path, relocation, point, stop_class, phase):
+    volume = tmp_path / "volume"
+    project = make_project(volume)
+    home, desired, outside = tmp_path / "manager", tmp_path / "source", tmp_path / "external"
+    desired.write_bytes(b"new")
+    engine = _prepare(home, project, desired, point, outside=outside, worktree_file=True,
+                      stop_class=stop_class or "mcp-gitignore")
+    journal, = engine.journal_root.iterdir()
+    assert json.loads(journal.read_bytes())["phase"] == phase
+    if phase == "committing":
+        assert _sidecars(project), "the interrupted swap left backups inside the project"
+    offline = tmp_path / "offline"
+    if relocation == "moved":
+        offline.mkdir()
+        project.rename(offline / "project")
+    elif relocation == "renamed":
+        project.rename(volume / "project-renamed")
+    else:
+        volume.rename(offline)
+        if relocation == "empty-mountpoint":
+            volume.mkdir()
+    with locking.ManagerHomeLock(home) as guard:
+        before = _tree(tmp_path)
+        for _attempt in range(2):
+            with pytest.raises(transactions.TransactionIncompleteError) as kept:
+                engine.recover(guard)
+            assert _tree(tmp_path) == before
+        message = str(kept.value)
+        assert kept.value.code == "transaction_project_missing" and kept.value.phase == phase
+        assert "Recovery kept journal transaction because its recorded project is missing." in message
+        assert f"Recorded project: {project}; Git common directory: {project / '.git'}" in message
+        assert "may have been moved or renamed, or its volume may be unmounted" in message
+        assert "restore or remount it at the recorded path, then rerun csk install" in message
+        assert "Only after confirming that the project was deleted, run csk recover --rollback transaction" in message
+        if relocation == "moved":
+            (offline / "project").rename(project)
+        elif relocation == "renamed":
+            (volume / "project-renamed").rename(project)
+        else:
+            if relocation == "empty-mountpoint":
+                volume.rmdir()
+            offline.rename(volume)
+        engine.recover(guard)
+    assert not list(engine.journal_root.iterdir())
+    assert (project / ".git/info/exclude").read_bytes() == b"new"
+    assert (project / "user-config.json").read_bytes() == b"new"
+    assert outside.read_bytes() == b"new"
+    assert _sidecars(tmp_path) == []
+
+
+# A1 substitution: a different repository at the recorded path is not the recorded project. Its Git
+# common directory fails the identity the journal pinned, so neither automatic recovery nor the
+# operator rollback writes into it or relinquishes the journal. The restored original then recovers
+# consistently. Limit: the substitute has byte-identical rules, so only identity tells them apart.
+@pytest.mark.parametrize("point", ["prepared", "target_committed"])
+def test_substituted_project_is_not_the_recorded_one(tmp_path, point):
+    project = make_project(tmp_path)
+    home, desired, outside = tmp_path / "manager", tmp_path / "source", tmp_path / "external"
+    desired.write_bytes(b"new")
+    engine = _prepare(home, project, desired, point, outside=outside)
+    journal, = engine.journal_root.iterdir()
+    original = tmp_path / "original"
+    project.rename(original)
+    substitute = make_project(tmp_path)
+    (substitute / ".git/info").mkdir(exist_ok=True)
+    (substitute / ".git/info/exclude").write_bytes(b"before")
+    substituted = _tree(substitute)
+
+    def unchanged():
+        # Only the shared exclude lock file may appear; csk never unlinks that lock.
+        return {key: value for key, value in _tree(substitute).items() if key != ".git/csk-exclude.lock"}
+
+    with locking.ManagerHomeLock(home) as guard:
+        with pytest.raises(transactions.TransactionError) as refused:
+            engine.recover(guard)
+        assert "transaction_project_missing" not in str(refused.value)
+        assert "identity changed" in str(refused.value)
+        assert unchanged() == substituted and journal.is_file()
+        with pytest.raises(transactions.TransactionError, match="identity changed"):
+            engine.rollback(guard, "transaction")
+        assert unchanged() == substituted and journal.is_file()
+        shutil.rmtree(substitute)
+        original.rename(project)
+        engine.recover(guard)
+    assert not list(engine.journal_root.iterdir()) and _sidecars(tmp_path) == []
+    # Consistent means all targets forward or all restored, never a mix.
+    final = ((project / ".git/info/exclude").read_bytes(), outside.read_bytes())
+    assert final in {(b"new", b"new"), (b"before", b"external preimage")}, final
+
+
+# U7-p17: an existing shared common directory or a link above a missing path cannot authorize relinquishment;
+# a moved repository is kept until it returns, then recovers forward.
 @pytest.mark.parametrize("obstruction", ["surviving-common", "link", "denied"])
 def test_unprovable_boundaries_retain_journal(tmp_path, monkeypatch, obstruction):
     directory = tmp_path / "repositories"
@@ -135,11 +278,21 @@ def test_unprovable_boundaries_retain_journal(tmp_path, monkeypatch, obstruction
             engine.rollback(guard, "transaction")
         else:
             if obstruction == "link":
+                # Even the operator command cannot relinquish through a link.
                 assert directory.is_symlink()
+                with pytest.raises(transactions.TransactionError, match="original worktree"):
+                    engine.rollback(guard, "transaction")
+                assert record.read_bytes() == original
                 directory.unlink()
                 directory.mkdir()
-            engine.recover(guard)
+            # A1: the repository was only moved. Its missing path keeps the journal untouched.
+            with pytest.raises(transactions.TransactionIncompleteError, match="transaction_project_missing"):
+                engine.recover(guard)
+            assert record.read_bytes() == original
             assert (tmp_path / "preserved/.git/info/exclude").read_bytes() == b"before"
+            (tmp_path / "preserved").rename(repository)
+            engine.recover(guard)
+            assert (repository / ".git/info/exclude").read_bytes() == b"new"
     assert not record.exists()
 
 
@@ -169,7 +322,8 @@ def test_independent_journals_recover_after_multiple_failures(tmp_path):
     assert live.read_bytes() == b"new" and not (engine.journal_root / "zzz.json").exists()
 
 
-# U7-p19: a path restored after the final boundary check keeps the journal tomb for a later verified retry.
+# U7-p19: a path restored after the operator rollback's final boundary check keeps the journal tomb;
+# automatic recovery later finishes that already decided removal.
 def test_reappearing_repository_preserves_removal_tomb(tmp_path):
     project = make_project(tmp_path)
     home, desired = tmp_path / "manager", tmp_path / "desired"
@@ -185,7 +339,7 @@ def test_reappearing_repository_preserves_removal_tomb(tmp_path):
     engine._fault_hook = reappear
     with locking.ManagerHomeLock(home) as guard:
         with pytest.raises(transactions.TransactionError, match="reappeared"):
-            engine.recover(guard)
+            engine.rollback(guard, "transaction")
         assert (project / "unrelated").read_bytes() == b"keep"
         assert [p.name for p in engine.journal_root.iterdir()] == ["transaction.json.delete"]
         project.rename(tmp_path / "restored-unrelated")
@@ -269,3 +423,142 @@ def test_changed_inventory_record_is_not_replayed(tmp_path):
         engine._fault_hook = None
         engine.recover(guard)
         assert later.read_bytes() == b"new" and not list(engine.journal_root.iterdir())
+
+
+# F4/M11: a later record replaced during replay by a valid but different record is retained, not
+# replayed from the stale inventory copy. The loader accepts the new bytes, so only the equality
+# check between inventory and current record can catch it.
+def test_changed_valid_record_is_not_replayed(tmp_path):
+    home, desired = tmp_path / "manager", tmp_path / "desired"
+    desired.write_bytes(b"new")
+    engine = transactions.TransactionEngine(home)
+    first, later = tmp_path / "first", tmp_path / "later"
+    with locking.ManagerHomeLock(home) as guard:
+        for name, live in (("aaa", first), ("zzz", later)):
+            plan = engine.prepare(guard, transactions.TransactionPlan(name, name, (
+                transactions.MutableTarget("file", name, live, desired, transactions.ABSENT_DIGEST),
+            )))
+        later_journal = engine.journal_root / "zzz.json"
+        record = transactions._journal_from_dict(json.loads(later_journal.read_bytes()))
+        record.phase = "committing"
+        changed = transactions._journal_bytes(record)
+        assert changed != later_journal.read_bytes()
+        stage = Path(plan.targets[0].staged_path)
+        fired = []
+
+        def change(point, target):
+            if point == "before_journal_unlink" and not fired:
+                fired.append(point)
+                later_journal.write_bytes(changed)
+
+        engine._fault_hook = change
+        with pytest.raises(transactions.TransactionError, match="Journal changed during recovery: zzz"):
+            engine.recover(guard)
+        assert first.read_bytes() == b"new" and not later.exists()
+        assert stage.read_bytes() == b"new" and later_journal.read_bytes() == changed
+        engine._fault_hook = None
+        engine.recover(guard)
+        assert later.read_bytes() == b"new" and not list(engine.journal_root.iterdir())
+
+
+# F4/M10: a missing project whose journal carries a malformed identity array is never relinquished,
+# not even by the operator rollback; the journal and the outside preimage stay. The valid-array
+# control is test_removed_repository_recovery, where the same rollback relinquishes.
+@pytest.mark.parametrize(("field", "value"), [
+    ("root_identity", []), ("ancestors", [[1, 2], [3, 4]]), ("root_identity", [None]),
+])
+def test_malformed_identity_arrays_retain_journal(tmp_path, field, value):
+    project = make_project(tmp_path)
+    home, desired, outside = tmp_path / "manager", tmp_path / "source", tmp_path / "external"
+    desired.write_bytes(b"new")
+    engine = _prepare(home, project, desired, "prepared", outside=outside, payload_update={field: value})
+    record, = engine.journal_root.iterdir()
+    original = record.read_bytes()
+    shutil.rmtree(project)
+    with locking.ManagerHomeLock(home) as guard:
+        with pytest.raises(transactions.TransactionError, match=f"Invalid Git exclude journal {field}"):
+            engine.rollback(guard, "transaction")
+    assert record.read_bytes() == original and outside.read_bytes() == b"external preimage"
+
+
+# F4/M2: a missing worktree authorizes nothing unless it is the journal's own project identity.
+# With a mismatch both automatic recovery and the operator rollback keep the journal unchanged.
+def test_project_identity_mismatch_retains_journal(tmp_path):
+    project = make_project(tmp_path)
+    home, desired, outside = tmp_path / "manager", tmp_path / "source", tmp_path / "external"
+    desired.write_bytes(b"new")
+    engine = _prepare(home, project, desired, "prepared", outside=outside,
+                      project_identity=str(tmp_path / "another-project"))
+    record, = engine.journal_root.iterdir()
+    original = record.read_bytes()
+    shutil.rmtree(project)
+    with locking.ManagerHomeLock(home) as guard:
+        for attempt in (engine.recover, lambda guard: engine.rollback(guard, "transaction")):
+            with pytest.raises(transactions.TransactionError) as refused:
+                attempt(guard)
+            assert "transaction_project_missing" not in str(refused.value)
+            assert "original worktree" in str(refused.value)
+            assert record.read_bytes() == original and outside.read_bytes() == b"external preimage"
+
+
+# F4/M7: a project that reappears between two targets of an operator rollback stops it before the
+# next target is relinquished, so no removal tomb is written and the journal still records that
+# target as committed. Limit: the reappearance is injected after the outside target's restore.
+def test_reappearing_project_stops_operator_rollback_between_targets(tmp_path):
+    project = make_project(tmp_path)
+    home, desired, outside = tmp_path / "manager", tmp_path / "source", tmp_path / "outside"
+    desired.write_bytes(b"new")
+    engine = _prepare(home, project, desired, "after_backup", outside=outside,
+                      outside_class="outside", stop_class="outside")
+    record, = engine.journal_root.iterdir()
+    # The outside original sits in its backup; the journal saves "backed_up" only after the emit.
+    assert [t["state"] for t in json.loads(record.read_bytes())["targets"]] == ["committed", "pending"]
+    assert not outside.exists()
+    shutil.rmtree(project)
+
+    def reappear(point, target):
+        if point == "after_restore" and target.target_class == "outside":
+            project.mkdir()
+
+    engine._fault_hook = reappear
+    with locking.ManagerHomeLock(home) as guard:
+        with pytest.raises(transactions.TransactionError, match="reappeared"):
+            engine.rollback(guard, "transaction")
+    assert [path.name for path in engine.journal_root.iterdir()] == ["transaction.json"]
+    states = {t["target_class"]: t["state"] for t in json.loads(record.read_bytes())["targets"]}
+    assert states == {"mcp-gitignore": "committed", "outside": "rolled_back"}
+    assert outside.read_bytes() == b"external preimage" and list(project.iterdir()) == []
+
+
+# A1 CLI: after the operator confirms the deletion, csk recover --rollback warns on stderr with the
+# transaction ID, the missing project, its Git common directory and the sidecar pattern that may
+# remain if the project still exists elsewhere. A committed journal reports finished cleanup, not a
+# rollback. Control: with the project present, a committed journal still refuses with exit 1.
+@pytest.mark.parametrize(("point", "removed"), [
+    ("target_committed", True), ("before_cleanup", True), ("before_cleanup", False),
+])
+def test_operator_rollback_reports_missing_project(tmp_path, monkeypatch, capsys, point, removed):
+    project = make_project(tmp_path)
+    home, desired, outside = tmp_path / "manager", tmp_path / "source", tmp_path / "external"
+    desired.write_bytes(b"new")
+    engine = _prepare(home, project, desired, point, outside=outside)
+    if removed:
+        shutil.rmtree(project)
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    code = cli.main(["recover", "--rollback", "transaction"])
+    out, err = capsys.readouterr()
+    if not removed:
+        assert code == 1 and "already committed; rerun csk install to finish cleanup" in err
+        assert "warning:" not in err and len(list(engine.journal_root.iterdir())) == 1
+        return
+    assert code == 0, err
+    assert (f"warning: transaction transaction: discarded the journal part for missing project {project} "
+            f"(Git common directory {project / '.git'}) without inspecting or changing it.") in err
+    assert f"{transactions.sidecar_pattern('transaction')} sidecars with its original bytes may remain" in err
+    if point == "before_cleanup":
+        assert out == "Installation was already committed; cleanup finished.\n"
+        assert outside.read_bytes() == b"new"
+    else:
+        assert out.startswith("Unfinished installation rolled back;")
+        assert outside.read_bytes() == b"external preimage"
+    assert not list(engine.journal_root.iterdir())
