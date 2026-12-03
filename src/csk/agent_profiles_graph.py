@@ -224,12 +224,12 @@ def audit_package(p: Package, cfg: config.GlobalConfig) -> None:
 
 
 def require_profile_install_posture(cfg: config.GlobalConfig) -> None:
-    from .installer import InstallError, require_install_posture
+    from .installer import InstallPostureError, require_install_posture
 
     try:
         require_install_posture(cfg)
-    except InstallError as exc:
-        raise ProfileError("source_allowlist_empty", str(exc)) from exc
+    except InstallPostureError as exc:
+        raise ProfileError(exc.code, exc.detail) from exc
 
 
 def graph(home: Path, root_decl: dict[str, Any], overlays: list[dict[str, Any]] | None, cfg: config.GlobalConfig) -> tuple[list[Package], dict[str, Any]]:

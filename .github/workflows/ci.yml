@@ -477,6 +477,16 @@ jobs:
           --basetemp="${{ runner.temp }}/csk-e2e-smoke"
           --junitxml=csk-e2e-smoke-results.xml
 
+      - name: Run offline native profile command qualification
+        if: runner.os == 'macOS'
+        env:
+          CSK_E2E_REQUIRED_PLATFORM: macos_native
+          CSK_GO_V1_MANAGER_EXECUTABLE: csk
+          CSK_GO_V1_GO_EXECUTABLE: go
+          CSK_NO_AUTO_TOOLCHAIN: "1"
+          CSK_TOOLS_OFFLINE: "1"
+        run: python .github/scripts/profile_go_e2e.py
+
       - name: Upload Go E2E smoke evidence
         uses: actions/upload-artifact@v7
         with:
@@ -487,6 +497,7 @@ jobs:
             csk-schema8-results.xml
             csk-e2e-smoke-nodeids.txt
             csk-e2e-smoke-results.xml
+            csk-profile-go-results.xml
           if-no-files-found: error
 
   fast_draft_sources:
@@ -1145,6 +1156,16 @@ jobs:
           --basetemp="${{ runner.temp }}/csk-e2e"
           --junitxml=csk-e2e-results.xml
 
+      - name: Run offline native profile command qualification
+        if: runner.os == 'macOS'
+        env:
+          CSK_E2E_REQUIRED_PLATFORM: macos_native
+          CSK_GO_V1_MANAGER_EXECUTABLE: csk
+          CSK_GO_V1_GO_EXECUTABLE: go
+          CSK_NO_AUTO_TOOLCHAIN: "1"
+          CSK_TOOLS_OFFLINE: "1"
+        run: python .github/scripts/profile_go_e2e.py
+
       - name: Upload accepted Go E2E evidence
         uses: actions/upload-artifact@v7
         with:
@@ -1155,6 +1176,7 @@ jobs:
             csk-schema8-results.xml
             csk-e2e-nodeids.txt
             csk-e2e-results.xml
+            csk-profile-go-results.xml
           if-no-files-found: error
 
   merge_draft_sources:

@@ -636,6 +636,15 @@ def test_go_qualification_lanes_pin_each_family_across_all_platforms() -> None:
             and "tests/test_builds_go_v1.py" in step.get("run", "")
             for step in job["steps"]
         )
+        profile = next(step for step in job["steps"] if step.get("run") == "python .github/scripts/profile_go_e2e.py")
+        assert profile["if"] == "runner.os == 'macOS'"
+        assert profile["env"] == {
+            "CSK_E2E_REQUIRED_PLATFORM": "macos_native",
+            "CSK_GO_V1_MANAGER_EXECUTABLE": "csk",
+            "CSK_GO_V1_GO_EXECUTABLE": "go",
+            "CSK_NO_AUTO_TOOLCHAIN": "1",
+            "CSK_TOOLS_OFFLINE": "1",
+        }
         if job_id == "fast_go_e2e":
             assert any(
                 "go-e2e-ubuntu-smoke-nodeids.txt" in step.get("run", "")
@@ -650,6 +659,26 @@ def test_go_qualification_lanes_pin_each_family_across_all_platforms() -> None:
                 "tests/test_go_build_e2e.py" in step.get("run", "")
                 for step in job["steps"]
             )
+
+
+@pytest.mark.parametrize(("name", "outcome", "expected"), [
+    ("test_compiled_profile_exec", "", 0),
+    ("test_compiled_profile_exec", "<skipped/>", 1),
+    ("test_another_profile", "", 1),
+])
+def test_native_profile_ci_requires_the_exact_passing_node(tmp_path, monkeypatch, name, outcome, expected):
+    # A skip or a different successful test cannot qualify the native profile job.
+    monkeypatch.syspath_prepend(str(ROOT / ".github/scripts"))
+    import profile_go_e2e
+
+    monkeypatch.chdir(tmp_path)
+    def simulate_pytest(command):
+        assert profile_go_e2e.NODE in command
+        xml = f'<testsuite><testcase classname="tests.test_agent_profiles" name="{name}">{outcome}</testcase></testsuite>'
+        profile_go_e2e.RESULTS.write_text(xml)
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(profile_go_e2e.subprocess, "run", simulate_pytest)
+    assert profile_go_e2e.main() == expected
 
 
 def test_windows_protocol_shards_are_static_bounded_and_fail_closed() -> None:

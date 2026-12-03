@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import hmac
 import json
@@ -89,11 +88,11 @@ def install(path: Path, rec: Record, fragment: Record, argv: list[str], env: dic
 
 
 def _active(path: Path) -> bool:
-    from .agent_native import _lock
+    from .agent_native import _claim_native_lock, _lock
     try:
         with _lock(path,False) as fd:
             try:
-                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                _claim_native_lock(fd)
             except BlockingIOError:
                 return True
     except FileNotFoundError:

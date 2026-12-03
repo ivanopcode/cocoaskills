@@ -5,11 +5,14 @@ import subprocess
 import time
 import sys
 
+import pytest
+
 from test_agent_run import command, executable, role
 from csk.station_control import module_argv
 
 
 # External reservation replay, refused release, explicit break, and terminal replay preserve one binding/event.
+@pytest.mark.skipif(os.name != "posix", reason="launch requires a materialized POSIX profile")
 def test_reservation_lifetime(role):
     source, root, env = role
     command(env, "profile", "install", str(source))
@@ -35,6 +38,7 @@ def test_reservation_lifetime(role):
 
 
 # A direct process closing inherited handles still blocks another native launch until the exact incarnation terminates.
+@pytest.mark.skipif(os.name != "posix", reason="launch requires a materialized POSIX profile")
 def test_vendor_closes_lease_fds(role, tmp_path):
     source, root, env = role
     command(env, "profile", "install", str(source))

@@ -157,3 +157,28 @@ def test_empty_update_skips_registry_endpoints(registry_operation, monkeypatch):
     monkeypatch.setattr(audit_registry, "http_get_snapshot", lambda *_: pytest.fail("unexpected network request"))
     assert installer.update_registry_posture(replace(config, security_posture="hardened"), iter(())) == []
     assert not config.path.parent.exists()
+
+
+# Profile installation distinguishes unavailable registry evidence from an invalid snapshot.
+@pytest.mark.parametrize("outage", [True, False])
+def test_profile_registry_refusals_keep_their_cause(tmp_path, monkeypatch, outage):
+    from csk import agent_profiles
+
+    home = tmp_path / "manager"
+    cfg = config.default_config(home / "config.json")
+    commit = "a" * 40
+    member = SimpleNamespace(member={"name": "sample", "commit": commit})
+    monkeypatch.setattr(agent_profiles, "graph", lambda *args: ([member], {}))
+
+    def refuse(_cfg, artifacts):
+        assert artifacts == [f"sample@{commit}"]
+        if outage:
+            raise installer.InstallPostureError("registry_unreachable_during_install", "catalog offline")
+        raise installer.InstallError("every trusted audit registry served a tampered snapshot")
+
+    monkeypatch.setattr(installer, "update_registry_posture", refuse)
+    code = "registry_unreachable_during_install" if outage else "profile_audit_blocked"
+    with pytest.raises(agent_profiles.ProfileError) as failure:
+        agent_profiles._publish(home, cfg, {}, None, None, held=None)
+    assert failure.value.code == code and str(failure.value).count(code) == 1
+    assert not home.exists()

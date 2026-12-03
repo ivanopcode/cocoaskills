@@ -199,12 +199,28 @@ def test_compiled_profile_exec(manager, compiled_profile_source, monkeypatch, ca
     assert "profile_command_root_invalid" in capfd.readouterr().err
 
 
+def test_compiled_profile_rejects_source_as_toolchain(manager, compiled_profile_source, monkeypatch, capsys):
+    # Even an explicit override cannot run a compiler supplied by a local profile source.
+    from csk import cli
+
+    launcher = compiled_profile_source / "go"
+    launcher.write_text("#!/bin/sh\nexit 99\n")
+    launcher.chmod(0o700)
+    monkeypatch.delenv("GOROOT", raising=False)
+    monkeypatch.setenv("CSK_GO", str(launcher))
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
+    assert cli.main(["profile", "install", str(compiled_profile_source)]) == 2
+    assert "untrusted_go_executable selected Go executable is under a repository or project-managed root" in capsys.readouterr().err
+    assert not (manager / "environments/profiles/sample.json").exists()
+
+
 def test_profile_go_uses_manager_selection(manager, compiled_profile_source, tmp_path, monkeypatch, capsys):
     # PATH cannot choose a profile compiler. Enabling provisioning uses the shared sealed store under the held lock.
     from csk import cli, locking
     from csk.builds import go_provision
     from test_go_provision import archive
 
+    monkeypatch.chdir(tmp_path)  # An operator can run from the directory containing the manager home.
     for key in ("CSK_GO", "GOROOT"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(go_provision, "HOST_ROOTS", ())
@@ -235,7 +251,7 @@ def test_profile_go_uses_manager_selection(manager, compiled_profile_source, tmp
     # A verified archive with a non-Go fixture launcher is published once but cannot register a command.
     monkeypatch.delenv("CSK_NO_AUTO_TOOLCHAIN")
     assert cli.main(args) == 2
-    assert "untrusted_go_executable" in capsys.readouterr().err
+    assert "untrusted_go_executable selected Go launcher is a wrapper" in capsys.readouterr().err
     sealed, managed = go_provision.select(manager, allow_download=False)
     assert managed and sealed.read_bytes() == b"offline launcher\n"
     assert downloads == [pin] and not witness.exists()

@@ -816,23 +816,11 @@ def _install_persistent_mutation_observer(
             dst_dir_fd=dst_dir_fd,
         )
 
-    def observed_os_link(
-        source: Any,
-        destination: Any,
-        *,
-        src_dir_fd: int | None = None,
-        dst_dir_fd: int | None = None,
-        follow_symlinks: bool = True,
-    ) -> None:
-        record("os-link-source", source, dir_fd=src_dir_fd)
-        record("os-link-destination", destination, dir_fd=dst_dir_fd)
-        real_os_link(
-            source,
-            destination,
-            src_dir_fd=src_dir_fd,
-            dst_dir_fd=dst_dir_fd,
-            follow_symlinks=follow_symlinks,
-        )
+    def observed_os_link(source: Any, destination: Any, **options: Any) -> None:
+        record("os-link-source", source, dir_fd=options.get("src_dir_fd"))
+        record("os-link-destination", destination, dir_fd=options.get("dst_dir_fd"))
+        # On Windows omitting follow_symlinks and passing True have different semantics.
+        real_os_link(source, destination, **options)
 
     def observed_os_symlink(
         source: Any,
@@ -1480,22 +1468,9 @@ def _observe_cache_publication(
                 dst_dir_fd,
             )
 
-        def observed_live_link(
-            source: Any,
-            destination: Any,
-            *,
-            src_dir_fd: int | None = None,
-            dst_dir_fd: int | None = None,
-            follow_symlinks: bool = True,
-        ) -> None:
-            real_link(
-                source,
-                destination,
-                src_dir_fd=src_dir_fd,
-                dst_dir_fd=dst_dir_fd,
-                follow_symlinks=follow_symlinks,
-            )
-            record_live_destination("link-live-entry", destination, dst_dir_fd)
+        def observed_live_link(source: Any, destination: Any, **options: Any) -> None:
+            real_link(source, destination, **options)
+            record_live_destination("link-live-entry", destination, options.get("dst_dir_fd"))
 
         def observed_live_symlink(
             source: Any,

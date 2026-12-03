@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import hashlib
 import os
@@ -34,6 +33,7 @@ def select(root: Path, args: Any) -> tuple[Path, dict[str, Any]]:
 
 @contextlib.contextmanager
 def _lock(path: Path, create: bool) -> Iterator[int]:
+    require(os.name == "posix", "station_named_pipe_unsupported")
     fd = os.open(path / "native.lock", os.O_NOFOLLOW | os.O_RDWR | (os.O_CREAT if create else 0), 0o600)
     try:
         meta = os.fstat(fd)
@@ -42,6 +42,12 @@ def _lock(path: Path, create: bool) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+def _claim_native_lock(fd: int) -> None:
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _registry(executable: str, env: dict[str, str], cwd: str) -> set[str]:
@@ -76,7 +82,7 @@ def bind(path: Path, rec: dict[str, Any], fragment: dict[str, Any], argv: list[s
     argv[1:1] = station_args[1:]
     env["CSK_STATION_ID"] = rec["id"]
     with _lock(path, True) as fd:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _claim_native_lock(fd)
         from .station_hooks import install
         install(path, rec, fragment, argv, env)
         if rec["agent"]["env_id"] == "muse":
@@ -121,7 +127,7 @@ def deliver(rec: dict[str, Any], path: Path, session_uuid: str, text: str, mode:
                 require(identity == digest, "station_request_conflict")
                 return {"state": outcome, "session": session_uuid, "id": request_id}
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _claim_native_lock(fd)
         except BlockingIOError:
             pass
         else:

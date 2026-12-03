@@ -5,10 +5,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import sys
 from typing import Any
 
 from . import protocol_json
+from .agent_env_adapters import write_wire_json
 from .agent_env_validation import _validator
 
 Record = dict[str, Any]
@@ -149,7 +149,7 @@ def action(args: argparse.Namespace) -> int:
             need(isinstance(suffix, list), "posture_invalid")
             record = resolve(evidence, suffix, route=args.route)
             relations(record, evidence)
-            sys.stdout.buffer.write(protocol_json.canonical_bytes(record))
+            write_wire_json(protocol_json.canonical_bytes(record))
         else:
             record = read_posture(args.record)
             if args.sha256:

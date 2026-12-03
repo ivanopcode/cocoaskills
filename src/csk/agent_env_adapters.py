@@ -13,6 +13,7 @@ import tomllib
 
 from . import protocol_json
 from .identifiers import is_valid_identifier
+from .terminal import TerminalWriter
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,22 @@ def tree_hash(files: dict[str, bytes]) -> str:
 
 def wire(value: object) -> bytes:
     return protocol_json.canonical_bytes(value) + b"\n"
+
+
+def write_wire_json(raw: bytes) -> None:
+    """Preserve protocol bytes on pipes and keep terminal controls inside JSON escapes."""
+    stream = sys.stdout
+    if stream.isatty():
+        document = json.dumps(json.loads(raw), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        stream.write(document + ("\n" if raw.endswith(b"\n") else ""))
+        return
+    binary = getattr(stream, "buffer", None)
+    if binary is not None:
+        binary.write(raw)
+    else:
+        # Embedders can supply a text-only stream instead of a file descriptor.
+        target = stream.stream if isinstance(stream, TerminalWriter) else stream
+        target.write(raw.decode("utf-8"))
 
 
 def mcp_file(env_id: str, servers: dict[str, Any]) -> tuple[str, bytes, dict[str, Any]]:

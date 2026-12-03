@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import os
 import re
-import shlex
 import stat
 import sys
 import tempfile
@@ -18,9 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from . import config, protocol_json
-from .agent_env_adapters import ADAPTERS, PROMPT_CHANNELS, credential_policy, file_metadata as file_metadata, home_env, login_readiness, mcp_file, tree_hash, wire
+from .agent_env_adapters import ADAPTERS, PROMPT_CHANNELS, credential_policy, file_metadata as file_metadata, home_env, login_readiness, mcp_file, tree_hash, wire, write_wire_json
 from .agent_env_surfaces import SKILLS_ONLY, root_files, skills as skill_files, no_collisions
 from .identifiers import is_valid_identifier, is_valid_portable_path
+from .terminal import shell_word, terminal_text
 from .locking import ManagerHomeLock
 from .transactions import MutableTarget, TransactionEngine, TransactionPlan, digest_target
 
@@ -829,21 +829,26 @@ def _action(args: argparse.Namespace) -> int:
         if args.format != "json" and fragment.get("codex_settings"):
             raise ValueError("codex_settings_unsupported")
         if args.format == "json":
-            print(wire(fragment).decode(), end="")
+            write_wire_json(wire(fragment))
         else:
-            exports = [f"export {k}={shlex.quote(v)}" if args.format == "shell" else f"{k}={v}"
+            if args.format == "env" and any(terminal_text(v) != v for v in fragment["env"].values()):
+                raise ValueError("environment_value_not_representable")
+            exports = [f"export {k}={shell_word(v)}" if args.format == "shell" else f"{k}={v}"
                        for k, v in fragment["env"].items()]
             if args.format == "shell" and fragment.get("command_root") and fragment.get("path_prepend"):
                 from .agent_profiles import verify_command_root
                 command_path = verify_command_root(root, fragment)
-                exports.append("export PATH=" + shlex.quote(str(command_path)) + ':"$PATH"')
+                exports.append("export PATH=" + shell_word(str(command_path)) + ':"$PATH"')
             print("\n".join(exports))
     elif args.env_action == "materialize":
         from .agent_env_snapshot import snapshot
         if args.manifest_only and args.format != "json":
             raise ValueError("usage")
         payload = snapshot(root, env_id, args.profile, args.into)
-        print(payload.decode(), end="") if args.format == "json" else print(str(args.into))
+        if args.format == "json":
+            write_wire_json(payload)
+        else:
+            print(terminal_text(args.into))
     elif args.env_action == "trust":
         if args.trust_operation == "unbind":
             from .agent_env_bind import retire
@@ -974,7 +979,8 @@ def register_env(subparsers: Any) -> None:
             cmd.add_argument("--dry-run", action="store_true")
             cmd.add_argument("--preserve-lock", action="store_true")
             cmd.add_argument("--takeover", action="store_true")
-            cmd.add_argument("--format", choices=("json", "env", "shell"), default="json")
+            cmd.add_argument("--format", choices=("json", "env", "shell"), default="json",
+                             help="JSON fragment, single-line assignments (env), or Bash/Zsh exports (shell)")
         elif name == "status":
             cmd.add_argument("--json", action="store_true")
             cmd.add_argument("--check", action="store_true")
