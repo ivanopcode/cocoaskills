@@ -557,3 +557,77 @@ def test_group_writable_home_warns_without_failing(tmp_path, monkeypatch, capsys
     assert cli.main(["status", "demo", "--check", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)[0]["shell_hook_files"]
     assert [(row["state"], row.get("approved_by")) for row in rows] == [("approved", "manager")] * 2
+
+
+# Manager profile 8.6: status reports each known fragment and continues. A
+# linked, special or unreadable fragment in one project (a hostile upstream can
+# commit a symlink) gives that project a row with a reason and never aborts
+# status --all/--check for the others; the healthy project stays approved. A
+# fragment the hook would not select (FIFO, directory, .agents file) has no row.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX links, FIFOs and modes")
+@pytest.mark.parametrize(("kind", "state", "code"), [
+    ("linked-fragment", "shell_hook_env_unapproved", 0),
+    ("linked-agents", "shell_hook_env_unapproved", 0),
+    ("unreadable", "shell_hook_env_unapproved", 0),
+    ("unreadable-root", "shell_hook_env_unapproved", 0),
+    ("approved-then-linked", "shell_hook_env_changed", 1),
+    ("fifo", None, 0),
+    ("directory", None, 0),
+    ("agents-file", None, 0),
+])
+def test_status_reports_each_uninspectable_fragment(tmp_path, monkeypatch, capsys, kind, state, code):
+    home, project = machine(tmp_path, monkeypatch, {})
+    other = make_project(tmp_path, "other")
+    (other / "Skillfile.json").write_text('{"schema_version":1,"skills":[]}')
+    raw = json.loads((home / "config.json").read_text())
+    raw["projects"]["other"] = {"path": str(other)}
+    (home / "config.json").write_text(json.dumps(raw))
+    healthy = fragments(other)
+    assert cli.main(["hook", "approve", str(healthy)]) == 0
+    agents = project / ".agents"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "env.sh").write_bytes(b"original")
+    if kind == "linked-fragment":
+        agents.mkdir()
+        (agents / "env.sh").symlink_to(outside / "env.sh")
+    elif kind == "linked-agents":
+        agents.symlink_to(outside, target_is_directory=True)
+    elif kind == "unreadable":
+        fragments(project).chmod(0)
+    elif kind == "unreadable-root":
+        fragments(project)
+        project.chmod(0o311)
+    elif kind == "approved-then-linked":
+        path = fragments(project)
+        assert cli.main(["hook", "approve", str(path)]) == 0
+        path.unlink()
+        path.symlink_to(outside / "env.sh")
+    elif kind == "fifo":
+        agents.mkdir()
+        os.mkfifo(agents / "env.sh")
+    elif kind == "directory":
+        (agents / "env.sh").mkdir(parents=True)
+    else:
+        agents.write_text("not a directory")
+    capsys.readouterr()
+    try:
+        assert cli.main(["status", "--all", "--check", "--json"]) == code
+        out, err = capsys.readouterr()
+        assert cli.main(["status", "--all"]) == 0
+        text, text_err = capsys.readouterr()
+    finally:
+        project.chmod(0o755)
+    assert "Traceback" not in err + text_err and "error:" not in err + text_err
+    payload = {entry["alias"]: entry for entry in json.loads(out)}
+    assert payload["other"]["shell_hook_files"] == [
+        {"path": str(hook_trust.canonical_file(healthy)), "state": "approved", "approved_by": "operator"}]
+    rows = payload["demo"].get("shell_hook_files", [])
+    if state is None:
+        assert rows == []
+    else:
+        assert [row["state"] for row in rows] == [state]
+        assert rows[0]["reason"].startswith("cannot inspect: ")
+        assert rows[0]["path"].endswith("/.agents/env.sh")
+        assert ("approved_by" in rows[0]) is (state == "shell_hook_env_changed")
+        assert f"{state}" in text and "cannot inspect: " in text

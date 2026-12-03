@@ -82,6 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `csk status` reports a linked, special or unreadable project shell fragment as
+  one row with a `reason` and continues; it no longer prints a traceback or
+  aborts `--all` and `--check` for every project.
+
 - Serialize project initialization. Preserve POSIX ownership and synchronize the directory when publishing project manifests and ignore files.
 
 - Apply incomplete-audit policy consistently and identify download pipelines that invoke a supported interpreter through an explicit path or wrapper.

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from . import config, protocol_json, transactions
-from .locking import ManagerHomeLock, canonical_project_identity
+from .locking import LockError, ManagerHomeLock, canonical_project_identity
 from .terminal import shell_word
 
 STATE_FILE = "hook-approvals.json"
@@ -386,17 +386,26 @@ def status_files(
     # a live project or an access failure is a different diagnostic.
     try:
         directory = project.stat()
-    except (FileNotFoundError, NotADirectoryError):
+    except OSError:
         return ()
     if not stat.S_ISDIR(directory.st_mode):
         return ()
     rows = []
     for name in FILES:
-        path = canonical_file(project / ".agents" / name)
+        selected = project / ".agents" / name
+        try:
+            path = canonical_file(selected)
+        except (OSError, ValueError, RuntimeError, LockError) as exc:
+            # Without the project identity no record can apply. Report a file
+            # the hook would still select (it follows links, like [ -f ]).
+            if os.path.isfile(selected):
+                rows.append({"path": str(selected), "state": "shell_hook_env_unapproved",
+                             "reason": f"cannot inspect: {exc}"})
+            continue
         problem = unavailable
         try:
             _state_path(home, path)
-        except ValueError as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             problem = str(exc)
         # Approval state that is unsafe, or stored inside this project, never
         # contributes a record, not even to call a missing file changed.
@@ -406,6 +415,17 @@ def status_files(
         except FileNotFoundError:
             if approved is not None:
                 rows.append({"path": approved.path, "state": "shell_hook_env_changed", "approved_by": approved.approved_by})
+            continue
+        except (OSError, ValueError) as exc:
+            # A linked, special or unreadable fragment cannot be trusted. It is
+            # a warning row while unrecorded, and non-current when recorded.
+            if approved is None and not os.path.isfile(path):
+                continue
+            row = {"path": str(path), "state": "shell_hook_env_changed" if approved else "shell_hook_env_unapproved"}
+            if approved is not None:
+                row["approved_by"] = approved.approved_by
+            row["reason"] = f"cannot inspect: {exc}"
+            rows.append(row)
             continue
         seen = _inspect_bytes(path, data, approved)
         row = {"path": str(seen.path), "state": seen.diagnostic or "approved"}
