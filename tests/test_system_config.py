@@ -202,6 +202,45 @@ def test_present_invalid_user_never_enters_first_run(tmp_path, monkeypatch, payl
     assert user.read_text(encoding="utf-8") == payload
 
 
+# B6: a schema-1 user file without skills_root is refused even when the system config sets it
+# (0.24.1 accepted that). The exact error names the user file and the system file and says which
+# value to add to the user file; the CLI exits 2 with it and leaves both files unchanged. Controls:
+# the same system file with skills_root in the user file loads, and without a system value the
+# generic required-field error stays. An invalid system value is not offered as the value to copy.
+@pytest.mark.parametrize("system_root", ["valid", "empty"])
+def test_missing_user_skills_root_names_both_files(tmp_path, monkeypatch, capsys, system_root):
+    from csk import cli
+
+    user = tmp_path / "user" / "config.json"
+    system = tmp_path / "system.json"
+    root = str(tmp_path / "system-skills") if system_root == "valid" else ""
+    _write(system, {"schema_version": 1, "skills_root": root})
+    _write(user, {"schema_version": 1, "projects": {}})
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(system))
+    monkeypatch.setenv("CSK_CONFIG", str(user))
+    before = (user.read_bytes(), system.read_bytes())
+    value = json.dumps(root) if system_root == "valid" else "a non-empty string path"
+    expected = (
+        f"Global config {user} is missing required field 'skills_root'. "
+        f"The system config {system} sets skills_root, but schema_version 1 "
+        f"also requires it in the user config file. Add \"skills_root\": {value} to {user}."
+    )
+    with pytest.raises(csk_config.ConfigError) as refused:
+        csk_config.load_config(user)
+    assert str(refused.value) == expected
+    assert cli.main(["status"]) == 2
+    assert expected in capsys.readouterr().err
+    assert (user.read_bytes(), system.read_bytes()) == before
+    if system_root == "valid":
+        _write(user, {"schema_version": 1, "projects": {}, "skills_root": str(tmp_path / "skills")})
+        assert csk_config.load_config(user).skills_root == tmp_path / "skills"
+        _write(user, {"schema_version": 1, "projects": {}})
+        _write(system, {"schema_version": 1})
+        with pytest.raises(csk_config.ConfigError) as generic:
+            csk_config.load_config(user)
+        assert str(generic.value) == "Global config requires non-empty string field 'skills_root'"
+
+
 def test_unreadable_user_file_never_enters_first_run(tmp_path, monkeypatch):
     # Read permission failures remain observable and leave the original record untouched.
     user = _user_config(tmp_path, {})

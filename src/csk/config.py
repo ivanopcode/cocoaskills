@@ -347,7 +347,17 @@ def load_config(path: Path | None = None, *, quiet: bool = False) -> GlobalConfi
     merged = _with_system_config(user_data, quiet=quiet, locked_keys=locked_keys)
     if "skills_root" not in user_data:
         # The on-disk schema still requires this field in the user file.
-        merged.pop("skills_root", None)
+        inherited_root = merged.pop("skills_root", None)
+        if inherited_root is not None:
+            # 0.24.1 accepted the system value here; name both files and the fix.
+            value = (json.dumps(inherited_root, ensure_ascii=False)
+                     if isinstance(inherited_root, str) and 0 < len(inherited_root) <= 4096
+                     else "a non-empty string path")
+            raise ConfigError(
+                f"Global config {resolved} is missing required field 'skills_root'. "
+                f"The system config {system_config_path()} sets skills_root, but schema_version 1 "
+                f"also requires it in the user config file. Add \"skills_root\": {value} to {resolved}."
+            )
     parsed = parse_config(merged, resolved, locked_keys=frozenset(locked_keys))
     return _remember_system_defaults(parsed, merged.keys() - user_data.keys())
 
