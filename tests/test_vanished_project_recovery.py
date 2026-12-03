@@ -652,3 +652,26 @@ def test_wide_volume_serial_in_recorded_identity(tmp_path, encoding):
         outcome = engine.rollback(guard, "transaction")
     assert outcome.missing_projects == ((str(project), str(project / ".git")),)
     assert not list(engine.journal_root.iterdir())
+
+
+# M3: a journal may only give up the worktree or Git common directory it recorded. A record naming
+# any other path is refused as corrupt by every reader and left unchanged, so it can never stop
+# csk from inspecting an unrelated directory. Control: the recorded paths are accepted in
+# test_checkout_returning_after_interrupted_operator_rollback.
+@pytest.mark.parametrize("given_up", ["unrecorded", "relative"])
+def test_detached_roots_must_name_recorded_paths(tmp_path, given_up):
+    project = make_project(tmp_path)
+    home, desired = tmp_path / "manager", tmp_path / "source"
+    desired.write_bytes(b"new")
+    engine = _prepare(home, project, desired, "prepared")
+    record, = engine.journal_root.iterdir()
+    journal = transactions._journal_from_dict(json.loads(record.read_bytes()))
+    journal.detached_roots = [str(tmp_path / "elsewhere") if given_up == "unrecorded" else "project"]
+    forged = transactions._journal_bytes(journal)
+    record.write_bytes(forged)
+    with locking.ManagerHomeLock(home) as guard:
+        for attempt in (engine.recover, lambda guard: engine.rollback(guard, "transaction")):
+            with pytest.raises(transactions.TransactionError, match="detached roots are invalid"):
+                attempt(guard)
+    assert record.read_bytes() == forged
+    assert (project / ".git/info/exclude").read_bytes() == b"before"
