@@ -71,7 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Resolve relative hybrid project paths at registration.
 
-- Read legacy consumer registries and give repair guidance when verification fails.
+- Read legacy consumer registries and give repair guidance when verification fails. The consumer registry is read through a linked or execute-only directory above the manager home; a damaged registry and an unreachable manager home now report different errors that name the file and a supported remedy.
 
 - Report blocked snapshot removals and retain the ordering of complete snapshots with unexpected neighbors.
 

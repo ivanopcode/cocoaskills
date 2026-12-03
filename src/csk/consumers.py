@@ -23,25 +23,46 @@ def registry_path(csk_home: Path) -> Path:
 
 
 def load_consumers(csk_home: Path) -> list[Path]:
-    """Read current or pre-schema membership without changing the registry."""
+    """Read current or pre-schema membership without changing the registry.
+
+    A stable alias above the manager home is accepted, as for publication;
+    the home itself and the registry must be real, link-free entries.
+    """
     path = registry_path(csk_home)
+    home = Path(os.path.abspath(csk_home))
+    readable = registry_path(Path(os.path.realpath(home.parent)) / home.name)
 
     def invalid(detail: str) -> ValueError:
         return ValueError(
-            f"cannot verify consumer registry {path}: {detail}. Retry after concurrent writes "
-            "finish. If this persists, check access and restore the complete registry from backup"
+            f"cannot verify consumer registry {path}: {detail}. Retry after concurrent writes finish. "
+            "If this persists, the file listing the projects installed with this manager home is "
+            f"damaged: move the file aside (for example to {path}.damaged), then rerun csk install "
+            "in every project that uses this manager home. Run csk gc only afterwards: until a "
+            "project is reinstalled, gc may remove runtimes that only it uses"
+        )
+
+    def unreachable(exc: BaseException) -> ValueError:
+        return ValueError(
+            f"cannot reach consumer registry {path}: {exc}. The registry was not read or changed. "
+            "csk opens every directory from the root to the manager home without following links: "
+            "make each one a real directory that this user can search, or set CSK_CONFIG to a "
+            "config file in a manager home that meets this, for example on a local file system"
         )
 
     try:
-        info = path.lstat()
+        info = readable.lstat()
     except FileNotFoundError:
         return []
+    except (PermissionError, NotADirectoryError) as exc:
+        raise unreachable(exc) from exc
     except OSError as exc:
         raise invalid(f"cannot inspect file: {exc}") from exc
     if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise invalid("not a regular non-link file")
     try:
-        value = protocol_json.loads(snapshot_retention.read_reference(path, info))
+        value = protocol_json.loads(snapshot_retention.read_reference(readable, info))
+    except snapshot_retention.DirectoryWalkError as exc:
+        raise unreachable(exc) from exc
     except (OSError, ValueError) as exc:
         raise invalid(f"cannot read file: {exc}") from exc
     if not isinstance(value, dict):

@@ -162,10 +162,53 @@ def _descriptor_mutations_available() -> bool:
             and shutil.rmtree.avoids_symlink_attacks)
 
 
+class DirectoryWalkError(OSError, ValueError):
+    """A directory above a reference could not be walked without following links.
+
+    It is both an OSError and a ValueError, so existing callers that classify
+    either keep doing so; new callers can tell the walk from the file itself.
+    """
+
+    def __init__(self, directory: Path, detail: str) -> None:
+        super().__init__(f"cannot open directory {directory} without following links: {detail}")
+        self.directory = directory
+
+
+# A search-only descriptor reaches a child through an execute-only directory
+# (mode 0311 or 0711) and still refuses a link with O_NOFOLLOW | O_DIRECTORY.
+_SEARCH_ONLY = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0)
+
+
+def _open_walk_component(name: str, flags: int, dir_fd: int | None, shown: Path, *, search: bool) -> int:
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except PermissionError as exc:
+        if not (search and _SEARCH_ONLY):
+            raise DirectoryWalkError(shown, exc.strerror or str(exc)) from exc
+        try:
+            return os.open(name, flags | _SEARCH_ONLY, dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as retry:
+            raise DirectoryWalkError(shown, retry.strerror or str(retry)) from retry
+    except OSError as exc:
+        raise DirectoryWalkError(shown, exc.strerror or str(exc)) from exc
+
+
 @contextmanager
 def _pinned_directory(path: Path, *, mutate: bool = False) -> Iterator[int | None]:
-    """Pin each parent independently of later renames on descriptor-capable hosts."""
-    if not directory_chain(path):
+    """Pin each parent independently of later renames on descriptor-capable hosts.
+
+    Reads may pass execute-only directories through search-only descriptors.
+    Mutations keep read descriptors for every component.
+    """
+    try:
+        present = directory_chain(path)
+    except ValueError as exc:
+        raise DirectoryWalkError(path, str(exc)) from exc
+    if not present:
         raise FileNotFoundError(path)
     if not _descriptor_mutations_available():
         if mutate:
@@ -173,10 +216,12 @@ def _pinned_directory(path: Path, *, mutate: bool = False) -> Iterator[int | Non
         yield None
         return
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
-    fd = os.open(path.anchor, flags)
+    shown = Path(path.anchor)
+    fd = _open_walk_component(path.anchor, flags, None, shown, search=not mutate)
     try:
         for part in path.parts[1:]:
-            child = os.open(part, flags, dir_fd=fd)
+            shown = shown / part
+            child = _open_walk_component(part, flags, fd, shown, search=not mutate)
             os.close(fd)
             fd = child
         yield fd

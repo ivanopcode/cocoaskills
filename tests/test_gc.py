@@ -829,12 +829,106 @@ def test_invalid_legacy_consumer_membership_is_repairable(tmp_path, value):
     registry = consumers.registry_path(tmp_path)
     original = json.dumps(value).encode()
     registry.write_bytes(original)
-    with pytest.raises(ValueError, match="restore the complete registry from backup"):
+    with pytest.raises(ValueError, match="move the file aside"):
         consumers.record_consumer(tmp_path, tmp_path / "new")
     assert registry.read_bytes() == original
     registry.write_bytes(b'{"consumers":[]}')
     consumers.record_consumer(tmp_path, tmp_path / "new")
     assert consumers.load_consumers(tmp_path) == [(tmp_path / "new").resolve()]
+
+
+# Y1: a registry that cannot be parsed names the exact file and a remedy csk supports (move it
+# aside, reinstall each project, gc afterwards), never a backup that does not exist. The file is
+# not changed, and following the remedy lets the next record succeed.
+def test_malformed_registry_names_file_and_existing_remedy(tmp_path):
+    from csk import consumers
+
+    registry = consumers.registry_path(tmp_path)
+    registry.write_bytes(b"{not json")
+    with pytest.raises(ValueError) as refused:
+        consumers.record_consumer(tmp_path, tmp_path / "new")
+    message = str(refused.value)
+    assert message.startswith(f"cannot verify consumer registry {registry}: cannot read file: ")
+    assert f"move the file aside (for example to {registry}.damaged)" in message
+    assert "rerun csk install in every project that uses this manager home" in message
+    assert "Run csk gc only afterwards" in message and "backup" not in message
+    assert registry.read_bytes() == b"{not json"
+    registry.rename(registry.with_name("consumers.json.damaged"))
+    consumers.record_consumer(tmp_path, tmp_path / "new")
+    assert consumers.load_consumers(tmp_path) == [(tmp_path / "new").resolve()]
+
+
+# Y1: directories above the manager home are walked, not the registry. A linked ancestor (a
+# stable alias, as publication accepts) and an execute-only ancestor read the registry. A linked
+# or unsearchable home is reported as unreachable, separately from a damaged file, and nothing is
+# changed. Limit: the execute-only case needs O_SEARCH or O_PATH and a non-root user.
+@pytest.mark.parametrize("layout", ["linked-ancestor", "search-only-ancestor", "linked-home", "unsearchable-ancestor"])
+def test_registry_walk_failures_are_reported_apart_from_the_file(tmp_path, layout):
+    from csk import consumers
+
+    if layout.endswith("ancestor") and "search" in layout and hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses directory permissions")
+    if layout == "search-only-ancestor" and not (getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0)):
+        pytest.skip("no search-only open on this platform")
+    real = tmp_path / "real"
+    home = real / "manager"
+    home.mkdir(parents=True)
+    consumers.record_consumer(home, tmp_path / "first")
+    original = consumers.registry_path(home).read_bytes()
+    try:
+        if layout == "linked-ancestor":
+            (tmp_path / "alias").symlink_to(real, target_is_directory=True)
+            selected = tmp_path / "alias" / "manager"
+        elif layout == "linked-home":
+            (tmp_path / "manager-link").symlink_to(home, target_is_directory=True)
+            selected = tmp_path / "manager-link"
+        else:
+            selected = home
+    except OSError as exc:
+        pytest.skip(f"symlink unavailable: {exc}")
+    if layout == "search-only-ancestor":
+        real.chmod(0o311)
+    elif layout == "unsearchable-ancestor":
+        real.chmod(0o000)
+    try:
+        if layout in {"linked-ancestor", "search-only-ancestor"}:
+            assert consumers.load_consumers(selected) == [(tmp_path / "first").resolve()]
+            consumers.record_consumer(selected, tmp_path / "second")
+            assert consumers.load_consumers(selected) == [
+                (tmp_path / "first").resolve(), (tmp_path / "second").resolve(),
+            ]
+            return
+        with pytest.raises(ValueError) as refused:
+            consumers.load_consumers(selected)
+    finally:
+        real.chmod(0o755)
+    message = str(refused.value)
+    assert message.startswith(f"cannot reach consumer registry {consumers.registry_path(selected)}: ")
+    assert "The registry was not read or changed" in message
+    assert "make each one a real directory that this user can search" in message
+    assert "move the file aside" not in message
+    assert consumers.registry_path(home).read_bytes() == original
+
+
+# Y1 end to end: a project install through a linked directory above the manager home reads the
+# existing registry and records the second project instead of aborting the install.
+def test_install_through_linked_ancestor_records_every_consumer(tmp_path, skills_root):
+    from csk import consumers, locking
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "alias").symlink_to(real, target_is_directory=True)
+    locking.provision_new_manager_home(real / "manager")
+    home = tmp_path / "alias" / "manager"
+    make_skill_repo(skills_root, "one", tag="v1")
+    installed = []
+    for name in ("first", "second"):
+        project = make_project(tmp_path, name)
+        write_skillfile(project, {"schema_version": 1, "skills": [{"name": "one", "tag": "v1"}]})
+        result = installer.install(make_config(home, skills_root, project))[0]
+        assert not result.errors, result.errors
+        installed.append(project.resolve())
+    assert set(consumers.load_consumers(home)) == set(installed)
 
 
 def test_replaced_registry_is_preserved_until_retry(tmp_path, monkeypatch):
