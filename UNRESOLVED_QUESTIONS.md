@@ -41,14 +41,3 @@ This section is the conformance deviation record: the default path deliberately
 warns and continues for newer families, while the released-corpus refusal vector
 runs with strict refusal enabled and a sibling conformance test pins the default
 warning-and-continue behavior.
-
-## Go 1.26 and 1.27 release floors
-
-The 0.25.0 candidate raised the 1.26 floor from 1.26.10 to 1.26.11 and kept the
-1.27 floor at 1.27.3, while the pinned download is 1.27.4. No reason for moving
-only the 1.26 floor is recorded. 1.26.10/1.27.3 and 1.26.11/1.27.4 appear to be
-same-day release pairs, so a security fix that requires 1.26.11 would also
-require 1.27.4, and CI no longer runs a real Go at the 1.27.3 floor. The owner
-decides whether to raise the 1.27 floor to 1.27.4 (CI already runs it) or to
-record why only the 1.26 floor moved and restore a 1.27.3 CI lane. The 0.25.0
-changelog states the floors without a reason until then.

@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Go-built skills can reuse a trusted system installation or provision the pinned
   Go 1.27.4 release on macOS and Linux (amd64 and arm64). Set `CSK_GO` or
   `GOROOT` to select an installation, including on Windows. Go 1.26 requires
-  at least 1.26.11. Set `CSK_NO_AUTO_TOOLCHAIN=1` to disable downloads.
+  at least 1.26.11 and Go 1.27 at least 1.27.4. Set `CSK_NO_AUTO_TOOLCHAIN=1`
+  to disable downloads.
   A system installation is reused only when no account other than root and the
   current user can write to it or any of its parent directories; otherwise csk
   reports `go_root_skipped` and continues with the next source. A damaged stored
@@ -40,8 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses instead of falling back to a newer Go on `PATH`. Windows and Linux
   other than amd64 and arm64 need `CSK_GO` or `GOROOT`. Elsewhere csk reuses a
   qualified system Go at the fixed roots or downloads Go 1.27.4 (about 70 MB)
-  from go.dev on the first build. Go 1.26.10 is now refused: the 1.26 floor is
-  1.26.11, and the 1.27 floor stays at 1.27.3. The downloaded Go takes about
+  from go.dev on the first build. Go 1.26.10 and 1.27.3 are now refused: the
+  floors 1.26.11 and 1.27.4 are the first releases with the 2026-11-10 toolchain
+  security fixes (cgo, the go command, the compiler, the linker and net/http),
+  which also carry the 2026-10-19 crypto/x509 fix. The downloaded Go takes about
   230 MB in `<csk-home>/tools/store/go/<version>/` and is never removed
   automatically; to reclaim it, stop csk and delete that directory (see
   `docs/cli.md`).

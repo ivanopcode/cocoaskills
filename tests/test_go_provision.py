@@ -967,14 +967,14 @@ def test_trusted_host_uses_fixed_physical_root_after_store(offline, monkeypatch,
     assert downloads == [pin]
 
 
-@pytest.mark.parametrize("case", ["old-patch", "old-family", "future-family", "prerelease", "linked-bin",
+@pytest.mark.parametrize("case", ["old-patch", "old-1.27-patch", "old-family", "future-family", "prerelease", "linked-bin",
                                   "linked-version", "extra-line"])
 def test_trusted_host_skips_ineligible_roots_without_executing_them(offline, monkeypatch, tmp_path, case):
     # Unqualified, redirected and malformed roots are skipped, even when PATH points at them.
     home, pin, _, downloads = offline
     root = tmp_path / "system-go"
-    release = {"old-patch": "1.26.10", "old-family": "1.25.9", "future-family": "1.28.1",
-               "prerelease": "1.27rc1"}.get(case, "1.27.3")
+    release = {"old-patch": "1.26.10", "old-1.27-patch": "1.27.3", "old-family": "1.25.9",
+               "future-family": "1.28.1", "prerelease": "1.27rc1"}.get(case, "1.27.4")
     candidate = host_tree(root, release)
     if case in ("linked-bin", "linked-version"):
         path = candidate if case == "linked-bin" else root / "VERSION"
@@ -982,7 +982,7 @@ def test_trusted_host_skips_ineligible_roots_without_executing_them(offline, mon
         path.rename(target)
         path.symlink_to(target)
     elif case == "extra-line":
-        (root / "VERSION").write_bytes(b"go1.27.3\nextra\n")
+        (root / "VERSION").write_bytes(b"go1.27.4\nextra\n")
     monkeypatch.setattr(provision, "HOST_ROOTS", (root,))
     monkeypatch.setenv("PATH", str(candidate.parent))
     with pytest.raises(toolchain.ToolchainError) as exc:
