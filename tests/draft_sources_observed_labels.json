@@ -76,7 +76,8 @@
     "csk.sources.lock:read_lock": [
       "external-build",
       "local",
-      "local-build"
+      "local-build",
+      "substitution"
     ],
     "csk.sources.repository_policy:load_policy": [
       "external-build",

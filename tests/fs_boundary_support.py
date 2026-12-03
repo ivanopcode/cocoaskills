@@ -314,6 +314,20 @@ def is_runtime_path_fast_path(name: str) -> bool:
 
     return name in RUNTIME_PATH_FAST_PATH_NAMES
 
+
+def os_touch_name(name: str, kwargs: dict[str, object]) -> str:
+    """Name one wrapped ``os`` call by the operation it performs.
+
+    ``os.stat(path, follow_symlinks=False)`` is an lstat. ``Path.lstat()``
+    issues it in that spelling on 3.11-3.13 and as ``os.lstat(path)`` on
+    3.14, so both are recorded as ``os.lstat``: one pinned sequence then
+    holds on every measured interpreter. A following ``os.stat`` keeps its
+    own name, so a pin never accepts one operation for the other.
+    """
+    if name == "stat" and kwargs.get("follow_symlinks") is False:
+        return "os.lstat"
+    return f"os.{name}"
+
 #: Modules whose seams the boundary family owns (the same set as the seam
 #: family's ``IN_SCOPE_MODULES``, restated so this module stays importable
 #: without the seam support). A touch whose innermost ``csk`` frame is in
@@ -525,7 +539,7 @@ def broad_fault(
                 assert callable(func)
                 return func(*args, **kwargs)
             if _call_touches(args, kwargs, norm_target):
-                if _should_fire(f"os.{__name}"):
+                if _should_fire(os_touch_name(__name, kwargs)):
                     _fire()
             func = __original
             assert callable(func)
@@ -707,7 +721,7 @@ def count_touches(
             **kwargs: object,
         ) -> object:
             if not state["suspended"] and _call_touches(args, kwargs, norm_target):
-                _record(f"os.{__name}")
+                _record(os_touch_name(__name, kwargs))
             func = __original
             assert callable(func)
             return func(*args, **kwargs)

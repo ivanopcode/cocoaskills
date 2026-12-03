@@ -37,7 +37,7 @@ classifiers = [
   "Topic :: Software Development :: Build Tools",
   "Topic :: System :: Software Distribution",
 ]
-dependencies = []
+dependencies = ["jsonschema>=4.23,<5", "referencing>=0.35,<1"]
 
 [project.optional-dependencies]
 dev = [
@@ -55,6 +55,17 @@ dev = [
 [project.scripts]
 csk = "csk.cli:main"
 
+[project.entry-points."csk.station.runtime"]
+headless-resume = "csk.station_runtime:Headless"
+gui = "csk.station_gui:open_runtime"
+opencode-server = "csk.agent_opencode:open_runtime"
+live = "csk.live_runtime:open_runtime"
+
+[project.entry-points."csk.station.mail"]
+a2a = "csk.station_mail:A2A"
+file-queue = "csk.station_mail:FileQueue"
+none = "csk.station_mail:NoMail"
+
 [project.urls]
 Homepage = "https://github.com/ivanopcode/cocoaskills"
 Source = "https://github.com/ivanopcode/cocoaskills"
@@ -69,6 +80,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
+"csk" = ["agent_schemas/*/*.json", "agent_schemas/environment-wire.zip", "agent_schemas/profile-generations.zip", "agent_schemas/LICENSE", "agent_schemas/NOTICE"]
 "csk.audit" = ["prompts/*.md", "prompts/*.json"]
 
 [tool.setuptools_scm]
@@ -76,7 +88,8 @@ version_file = "src/csk/_version.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "tests/plugins"]
+addopts = ["-p", "csk_offline_go"]
 markers = [
   "csk_external_build_repeat: opt-in cold external build installs (manual Windows CI)",
   "csk_e2e_native: native compiled-command and app-launcher coverage on macOS, Windows and Linux",

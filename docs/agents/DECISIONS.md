@@ -1,0 +1,32 @@
+# Decision ledger
+
+| Decision | Basis | Revisit when |
+|---|---|---|
+| Keep csk commands, environment variables and storage roots local to this product. Retain wire identifiers. | Operator brief §3.3. Environments §§8,10 | A successor wire format allocates a neutral identifier |
+| Stage everything in a private clone of 1e2c830. Keep all publication offline. | Delivery scope §8 | Owner authorizes a separate publication task |
+| Native launches and long-lived hosted stations are separate execution paths. | Book ch. 07 and explicit operator extension | A future dispatcher takes custody of the station |
+| Treat protocol uncertainty as an unknown outcome. Never replay automatically after an ambiguous write. | Book ch. 07, ch. 24 | A transport supplies durable idempotent receipts |
+| Manually qualify GUI interactions per vendor build, keeping capability selection closed by default. | CIP-0035/0036 and GUI probe plan | A two-sided unattended receipt demonstrates correct target and readiness |
+| Use the pinned machine schemas and offline JSON Schema validation. Legacy csk top-level fields keep their original parsers. | Environments §12 plus candidate manager extensions | A new complete schema covers all csk-specific fields |
+| Keep the full original config as a private first-migration backup and preserve later settings across stale legacy writers. | Environments §12, existing manager-home mutex | Config storage moves to a shared journal across every writer |
+| Prefer normative D0018 headless/interactive defaults when the launcher reference differs. Unsupported native bypass mappings fail explicitly. | Source precedence in the operator brief | D0018 is revised for these agents |
+| Pin model/provider configuration in a root-package companion. No implicit credential retrieval. | Operator extension to CIP-0018, package closure integrity and §10.3 | A coordinated carrier or recipient-bound keyring service exists |
+| Maintain direct-process birth evidence in addition to an inherited descriptor. Prepare a durable station fence before spawning. | Home-leases HL03–HL11 and the close-fds/host-loss fixtures | A trusted remote session observer and descendant fence can prove the complete lifecycle |
+| A hosted Wake is a request to inspect the mailbox. Steer and interrupt need both policy and a bound current turn. | Book ch. 07, ch. 24. pi and Codex protocol evidence | A vendor provides stronger idempotent acknowledgements |
+| An OpenCode observer receives sanitized host events only. | The server supports authenticated writes. Its second interactive client can also submit | Attended O1–O6 establish explicit arbitration |
+| Use native Muse ingress for an operator-selected session, or private MSP for correlated hosted completion. | Muse CLI 1.4.25 and exported MSP schema | A vendor build changes target identity or terminal receipt semantics |
+| Do not inspect unrelated process environments to recover a GUI lease. Unknown occupancy parks the home. | CIP-0036 and module review | A trusted per-instance observer can attest absence |
+| Package a complete Git tree object beside the historical base when the configured signer is locked. | Operator's offline delivery rule and host signing policy | The configured signing identity becomes available |
+
+**Store recovery.** The local manager retains the independently acquired same-commit tree and a private Git attestation. Strict same-pin restoration can run without a transport request. A structural plant is preserved. The operator can replace the acquisition store through a later evidence-preserving migration if the host adopts another trusted snapshot service.
+
+**Seed ownership.** Codex seed C removes top-level projects and MCP config on first provisioning. Changing a managed provider endpoint later is detected through a private receipt before launch. The machine-owned Claude extension uses the conditionally allocated config-9 carrier, with BASH_MAX_OUTPUT_LENGTH supplied only to the Claude child at launch time.
+
+**Snapshots and secondary targets.** Skill executable bits come from an independent acquisition attestation. Existing registrations without that evidence refuse executable-bearing snapshot projection until the exact source is revalidated. Xcode uses the observed preference override and a single independent target scope for both embedded contexts.
+| Execute headless Antigravity requests over stdin and require structured terminal receipts from pi. | The pinned agy stream protocol and pi JSON-mode documentation. Both eliminate a body-in-argv or exit-only delivery claim | A vendor changes its private structured transport |
+| Accept only the expected continuation ID in host and plugin. Return unknown on missing or different IDs | Lost reply, wrong session and hook-receipt rollover controls from independent release review | A future engine can name a separately authorized conversation transfer |
+| Keep N-only role-generation evidence inspection independent of generation activation. | profile-generations.md and its A1 corpus allocate no production probe mapping | Adopted generation carriers and qualified native evidence exist |
+| Regenerate the draft caller observation only when the original instrument proves an additional path. | The pristine base also observed substitution calling read_lock. The documented regeneration produced exactly that one added label. The normal checks and their negative controls passed afterward | The traced production graph changes again |
+| Bind the existing snapshot publication timestamp to the actual open directory. | The unchanged released GC observation failed on the base whenever no-follow utime was unavailable. FD/handle stamping avoids a pathname fallback | A future filesystem API provides an equally bound primitive |
+| Keep native test resources private. | Running an sshd with the machine default server configuration did not isolate the listener. Test sshd now uses /dev/null config, a private host key and 127.0.0.1. Case-sensitive test images are created in scratch and mounted below the fixture root | The test harness adopts a different isolated transport or filesystem |
+| Bind old seed and origin evidence before adoption. | Original A/B homes retain the recorded bytes. Adoption checks the explicit native selector, target, profile, lock and links and only writes the absent sidecar after a locked recheck | A successor origin schema changes those inputs |

@@ -371,16 +371,38 @@ def validate_tree(
     )
 
 
-def _read_context_marker(path: Path) -> install_marker.InstallMarker | None:
+def _read_context_marker(
+    path: Path, *, recover_v2_inventory: bool = False,
+) -> install_marker.InstallMarker | None:
     marker_path = path / ".csk-install.json"
     try:
         if not stat.S_ISDIR(path.lstat().st_mode):
             return None
-        if not stat.S_ISREG(marker_path.lstat().st_mode):
-            return None
-        return install_marker.read_install_marker(protocol_json.read_bytes(marker_path))
-    except (OSError, install_marker.InstallMarkerError):
+        marker_info = marker_path.lstat()
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(marker_info.st_mode) or _reparse_point(marker_info):
+        raise ValueError(f"{marker_path} is not a regular non-link marker")
+    raw = protocol_json.read_bytes(marker_path, follow_symlinks=False)
+    try:
+        return install_marker.read_install_marker(raw)
+    except install_marker.InstallMarkerError:
+        if not recover_v2_inventory:
+            raise
+        # Older installs can carry a v2 marker with only the v3 discriminator.
+        # This fallback supplies the file inventory for a checked replacement.
+        # Status, marker serialization and authorization use the strict reader.
+        body = protocol_json.loads_canonical(raw)
+        if (
+            not isinstance(body, dict)
+            or type(body.get("schema_version")) is not int
+            or body["schema_version"] != install_marker.INSTALL_MARKER_V3_SCHEMA_VERSION
+            or body.get("name") != path.name
+        ):
+            raise
+        return install_marker.parse_install_marker(
+            {**body, "schema_version": install_marker.INSTALL_MARKER_V2_SCHEMA_VERSION}
+        )
 
 
 def context_inventory_from_files(files: Iterable[str]) -> dict[str, str]:
@@ -394,7 +416,10 @@ def context_inventory_from_files(files: Iterable[str]) -> dict[str, str]:
 
 def context_inventory(path: Path) -> dict[str, str] | None:
     """Read a published context's marker inventory; None without a readable marker."""
-    marker = _read_context_marker(path)
+    try:
+        marker = _read_context_marker(path)
+    except (OSError, ValueError, install_marker.InstallMarkerError):
+        return None
     return None if marker is None else context_inventory_from_files(marker.files)
 
 
@@ -425,7 +450,14 @@ def discard_private_context_caches(context: Path) -> tuple[Path, ...]:
 
 def validate_context(path: Path, *, home: Path) -> None:
     """Use a published context's marker as its file inventory, when available."""
-    marker = _read_context_marker(path)
+    try:
+        marker = _read_context_marker(path, recover_v2_inventory=True)
+    except (OSError, ValueError, install_marker.InstallMarkerError) as exc:
+        raise RuntimeInventoryUnavailable(
+            f"runtime_inventory_unavailable: cannot verify {path / '.csk-install.json'}; "
+            "check access and restore the original install marker from backup before retrying. "
+            "The context has been preserved"
+        ) from exc
     if marker is None:
         return
     inventory = context_inventory_from_files(marker.files)

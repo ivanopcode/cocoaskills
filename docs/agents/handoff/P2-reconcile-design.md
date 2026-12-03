@@ -1,0 +1,5 @@
+# Recovery of an ambiguous input
+
+Swarma chapters 07 and 24 distinguish an uncertain input from a fresh request. Before reissuing a side effect the operator examines the target's external state. A host operation may settle a single item by ID and attempt. The station must be paused and its dispatcher must observe an idle runtime. The operator supplies a bounded evidence reference for the audit. A retry stays queued under the original ID while paused. Historical steer/interrupt inputs cannot be submitted to a different active epoch. The dispatcher owns all protocol observations, including during recovery.
+
+On host startup use resume(session) only for a pinned continue-mode CLI with a known native ID. A GUI starts its profile instance and lets its host own the session list. External runtime calls have a contiguous executable identity for the life of the host and one bounded, versioned response per invocation. A changed executable or uncertain operation answer cannot grant successful input/release.

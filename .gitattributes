@@ -5,8 +5,16 @@
 # Python source file to LF so the working tree matches the committed bytes on
 # every platform, independent of core.autocrlf.
 *.py text eol=lf
+# The snapshot retention vectors are digest-pinned bytes; a CRLF checkout
+# changes their sha256 on Windows.
+tests/fixtures/snapshot-retention.json text eol=lf
 CHANGELOG.md merge=union
 LOGBOOK.md merge=union
 # Native MCP config fixtures are golden byte inputs; CRLF conversion would
 # corrupt the LF goldens and the derived CRLF variants on Windows checkouts.
 tests/fixtures/mcp/native/* text eol=lf
+# Released project env templates are digest-pinned byte fixtures; tests derive
+# the CRLF variants themselves.
+tests/fixtures/released-env-templates/* -text
+# The emitted hook activation blocks are byte-exact golden fixtures.
+tests/fixtures/shell-hook-activation/*.txt text eol=lf

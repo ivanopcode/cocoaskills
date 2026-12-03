@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import sysconfig
 from pathlib import Path
@@ -27,6 +28,22 @@ pytestmark = [
 ]
 
 
+def _select_operator_go(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Name the Go this run compiles with, as an operator must.
+
+    csk never selects Go from PATH, and on Windows it has no fixed root or
+    download either, so CSK_GO or GOROOT is the only selection there. The
+    workflow puts the qualified release on PATH (setup-go); bind that exact
+    executable through CSK_GO unless the operator already chose one.
+    """
+    if os.environ.get("CSK_GO") or os.environ.get("GOROOT"):
+        return
+    found = shutil.which("go")
+    if found is None:
+        pytest.fail("real external builds need Go: put it on PATH or set CSK_GO or GOROOT")
+    monkeypatch.setenv("CSK_GO", os.fspath(Path(found).resolve(strict=True)))
+
+
 @pytest.mark.parametrize("iteration", range(1, 21), ids=lambda value: f"install-{value:02d}")
 def test_local_external_build_keeps_snapshot_root_until_compile_returns(
     iteration: int,
@@ -50,6 +67,7 @@ def test_local_external_build_keeps_snapshot_root_until_compile_returns(
         "CSK_BUILD_HTTPS_TOKEN", "CSK_BUILD_HTTPS_USERNAME", "CSK_BUILD_HTTPS_HOST",
     ):
         monkeypatch.delenv(variable, raising=False)
+    _select_operator_go(monkeypatch)
     manager = Path(sysconfig.get_path("scripts")) / ("csk.exe" if os.name == "nt" else "csk")
     assert manager.is_file(), "install the package into the test interpreter's environment"
     monkeypatch.setattr(sys, "argv", [str(manager)])

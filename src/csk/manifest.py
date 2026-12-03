@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import unicodedata
-
 import json
+import os
 import stat
+import tempfile
+import uuid
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import protocol_json, skillfile_deprecations
+from . import protocol_json, skillfile_deprecations, transactions
 from .identifiers import IDENTIFIER_RULE, is_valid_identifier, is_valid_locale, is_valid_portable_path
 from .sources import skillfile_v2
 from .sources.errors import (
@@ -89,22 +90,65 @@ def _skillfile_present(path: Path) -> bool:
     """
 
     try:
-        path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            protocol_json.require_missing_file_parent(path)
+            return False
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ManifestError(f"Cannot read Skillfile at {path}: expected a regular file without links")
     except OSError as exc:
         raise ManifestError(f"Cannot read Skillfile at {path}: {exc}") from exc
     return True
 
 
-def _write_skillfile_text(path: Path, text: str) -> None:
-    if _skillfile_present(path):
-        skillfile_deprecations.require_writable(_read_payload(path))
+def _write_skillfile_text(path: Path, text: str, *, expected: bytes | None) -> None:
+    """Publish a validated declaration only if its original bytes still match."""
     skillfile_deprecations.require_writable(protocol_json.loads(text.encode()))
+    if expected is not None:
+        skillfile_deprecations.require_writable(protocol_json.loads(expected))
+    temporary: Path | None = None
     try:
-        path.write_text(text, encoding="utf-8")
+        # A new project declaration keeps ordinary file permissions under the process umask.
+        # An edit remains private until the admitted file's original mode is restored.
+        with (
+            path.with_name(f".{path.name}.{uuid.uuid4().hex}").open("xb")
+            if expected is None else
+            tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(text.encode("utf-8"))
+            stream.flush()
+            if expected is not None:
+                info = path.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise ManifestError(f"Cannot write Skillfile at {path}: linked or non-regular file")
+                revision = transactions.FileRevision.from_stat(info)
+                transactions.preserve_replacement_owner(stream.fileno(), info.st_uid, info.st_gid)
+                temporary.chmod(stat.S_IMODE(info.st_mode))
+            os.fsync(stream.fileno())
+        if expected is None:
+            # Concurrent initializers must not overwrite a populated Skillfile.
+            os.link(temporary, path)
+        else:
+            current = protocol_json.read_bytes(path, follow_symlinks=False)
+            if current != expected or not revision.still_at(path):
+                raise ManifestError(f"Cannot write Skillfile at {path}: file changed during editing")
+            os.replace(temporary, path)
+            temporary = None
     except OSError as exc:
         raise ManifestError(f"Cannot write Skillfile at {path}: {exc}") from exc
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                raise ManifestError(f"Cannot clean temporary Skillfile at {temporary}: {exc}") from exc
+
+    try:
+        transactions._sync_directory(path.parent)
+    except OSError as exc:
+        raise ManifestError(f"Skillfile published at {path}, but directory sync failed: {exc}") from exc
 
 
 def ensure_empty_manifest(project_root: Path) -> Path:
@@ -114,6 +158,7 @@ def ensure_empty_manifest(project_root: Path) -> Path:
         _write_skillfile_text(
             path,
             json.dumps({"schema_version": SCHEMA_VERSION, "agents": [], "skills": []}, indent=2) + "\n",
+            expected=None,
         )
     return path
 
@@ -134,6 +179,7 @@ def ensure_project_manifest(project_root: Path, *, alias: str, agents: list[str]
                 indent=2,
             )
             + "\n",
+            expected=None,
         )
     return path
 
@@ -148,8 +194,10 @@ def add_skill_decl(
     source: str | None = None,
 ) -> Path:
     path = manifest_path(project_root)
-    data = _read_payload(path)
+    original, data = _read_payload(path)
     skillfile_deprecations.require_writable(data)
+    if data.get("schema_version") in (2, 3):
+        raise ManifestError("csk add requires Skillfile schema 1; edit the source selectors and run csk upgrade")
     skills = data.setdefault("skills", [])
     if not isinstance(skills, list):
         raise ManifestError("Skillfile field 'skills' must be a list")
@@ -167,14 +215,14 @@ def add_skill_decl(
     if not replaced:
         skills.append(decl)
     parse_manifest(data, path)
-    _write_payload(path, data)
+    _write_payload(path, data, original)
     return path
 
 
 def remove_skill_decl(project_root: Path, name: str) -> ProjectManifest:
     """Remove a declaration and return the manifest validated for that write."""
     path = manifest_path(project_root)
-    data = _read_payload(path)
+    original, data = _read_payload(path)
     skillfile_deprecations.require_writable(data)
     skills = data.get("skills")
     if not isinstance(skills, list):
@@ -184,13 +232,13 @@ def remove_skill_decl(project_root: Path, name: str) -> ProjectManifest:
         raise ManifestError(f"Skill not declared in Skillfile: {name}")
     data["skills"] = kept
     updated = parse_manifest(data, path)
-    _write_payload(path, data)
+    _write_payload(path, data, original)
     return updated
 
 
-def _read_payload(path: Path) -> dict[str, Any]:
+def _read_payload(path: Path) -> tuple[bytes, dict[str, Any]]:
     try:
-        raw = protocol_json.read_bytes(path)
+        raw = protocol_json.read_bytes(path, follow_symlinks=False)
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise ManifestError(f"Skillfile.json not found at {path}; run 'csk init' first") from exc
     except OSError as exc:
@@ -201,11 +249,11 @@ def _read_payload(path: Path) -> dict[str, Any]:
         raise ManifestError(f"Malformed JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ManifestError(f"{path} must contain a JSON object")
-    return data
+    return raw, data
 
 
-def _write_payload(path: Path, data: dict[str, Any]) -> None:
-    _write_skillfile_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+def _write_payload(path: Path, data: dict[str, Any], expected: bytes) -> None:
+    _write_skillfile_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", expected=expected)
 
 
 def load_manifest(
@@ -223,7 +271,7 @@ def load_manifest(
 
     path = manifest_path(project_root)
     try:
-        raw = protocol_json.read_bytes(path)
+        raw = protocol_json.read_bytes(path, follow_symlinks=False)
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:

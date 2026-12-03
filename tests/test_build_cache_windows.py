@@ -646,25 +646,29 @@ def test_windows_manager_home_permissions_and_owner_drift_fail_closed(
         store.publish(publication, guard=_HeldGuard())
 
     _protect(home, cache_windows._MUTABLE_DIRECTORY)
-    snapshot = cache_windows._SecuritySnapshot(
-        owner_sid=cache_windows._ADMINISTRATORS_SID,
-        dacl_present=True,
-        dacl_protected=True,
-        aces=(),
-    )
-    monkeypatch.setattr(cache_windows, "_security_snapshot", lambda _handle: snapshot)
-    with cache_windows._open_raw_handle(  # noqa: SIM117
-        home,
-        desired_access=(
-            cache_windows._READ_CONTROL
-            | cache_windows._FILE_READ_ATTRIBUTES
-        ),
-    ) as handle:
-        with pytest.raises(
-            cache_windows._UntrustedState,
-            match="owner does not match",
-        ):
-            cache_windows._validate_manager_home_security(handle)
+    # Owner drift: BUILTIN\Users may not own the home, whatever token runs
+    # csk. Administrators and SYSTEM may (they already hold mutation rights),
+    # so the same empty DACL then fails on the missing manager grant instead.
+    for owner, refusal in (
+        ("S-1-5-32-545", "owner does not match"),
+        (cache_windows._ADMINISTRATORS_SID, "does not grant the manager principal required control"),
+    ):
+        snapshot = cache_windows._SecuritySnapshot(
+            owner_sid=owner,
+            dacl_present=True,
+            dacl_protected=True,
+            aces=(),
+        )
+        monkeypatch.setattr(cache_windows, "_security_snapshot", lambda _handle, value=snapshot: value)
+        with cache_windows._open_raw_handle(  # noqa: SIM117
+            home,
+            desired_access=(
+                cache_windows._READ_CONTROL
+                | cache_windows._FILE_READ_ATTRIBUTES
+            ),
+        ) as handle:
+            with pytest.raises(cache_windows._UntrustedState, match=refusal):
+                cache_windows._validate_manager_home_security(handle)
     monkeypatch.undo()
 
 

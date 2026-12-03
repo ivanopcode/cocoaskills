@@ -1411,7 +1411,8 @@ def test_module_remains_pure_when_install_is_wired():
                and path.name != "mcp_declarations.py"]
     # Read-only check and installation share the pure grammar; host resolution
     # composes it separately without introducing I/O into the grammar module.
-    assert sorted(callers) == ["cli.py", "mcp_command_resolution.py", "mcp_local_targets.py", "mcp_project.py", "mcp_settings.py", "skillfile_deprecations.py"]
+    # Agent provider declarations reuse the reserved environment-name and HTTPS grammars.
+    assert sorted(callers) == ["agent_models.py", "cli.py", "mcp_command_resolution.py", "mcp_local_targets.py", "mcp_project.py", "mcp_settings.py", "skillfile_deprecations.py"]
 
 
 def test_public_api_touches_no_ambient_state(monkeypatch):

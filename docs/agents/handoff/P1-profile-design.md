@@ -1,0 +1,9 @@
+# Profile resolution and activation design
+
+Base 1e2c830, protocol tree 015993d. Environments §§1–6, 9 and 12 place acquisition at explicit registration or update. Resolve rechecks the operator boundary, source metadata, the installed closure and hashes before projecting any output. Root and system modules have independent selectors. A profile name is an alias; content, ordering and settings are bound by the CCJ-1 lock digest. Package bytes confer no authority over the execution environment.
+
+Use the existing portable identifier rules, strict protocol JSON decoder, audit canary and deterministic findings, manager-home mutex, and machine preferences. Store local roots and overlays under environments/store by core §8 framing v2. Serialize immutable previous locks beside the active registration. Stage acquisition before publication; readers may observe unreferenced generations, never a half-written lock. Retain source paths outside the lock; validate declared directory metadata on each resolve without using newly edited source bytes. Verify the store again when provisioning. A missing lock and malformed or unsafe evidence produce distinct refusals. Structural validation, pin and audit refusals precede publication. Acquire and audit every admitted dependency before the profile can become active. Reject unsupported acquisition forms before publishing a partial graph.
+
+Swarma chapter 07 assigns the manager the context, home and adapter plan. The session host and native launcher consume a projection of the same verified lock. Chapter 24 places mail and new-turn delivery outside the profile resolver.
+
+Evidence will exercise registration, resolve, activation, update, source tampering, shape and boundary violations, conflicting aliases, overlay collision, deterministic rendering, explicit command selection and unsupported capabilities through public entry points and isolated fixtures.

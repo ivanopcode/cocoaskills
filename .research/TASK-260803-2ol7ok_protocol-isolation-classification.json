@@ -5,8 +5,8 @@
   "protocol_commit": "0ed5c691e9208eea52f21db2fc05e226ce3516fd",
   "audited_files_sha256": {
     "tests/test_protocol_conformance.py": "1821ddc0a28cad79907569e3334bbda9acce986261d7dcf58c28947f5c339405",
-    "tests/protocol_conformance_adapters.py": "0bad47fc747cfaa8cd9ddc1abdbdd9545a38bb3b5d66d03469bb0dbfc07b2474",
-    "tests/protocol_lifecycle_observations.py": "7331b3527aa2ba6def308c8f6b1872805510aa310d98eb77de59473d3c5f7dc2",
+    "tests/protocol_conformance_adapters.py": "544db7677d70969650c07d53259f78db1eddf54fca6ba9eba076cc7ccda34cf7",
+    "tests/protocol_lifecycle_observations.py": "309a08260fdc6fd7659a43ca22452c6e6d3e3bd915337f2f60cc899aa81b4f5a",
     "tests/conftest.py": "eb1196188f471b0290520c7e7afc67c67af4780fa30c5363157de786c6b977a6",
     "tests/child_cli_environment.py": "d160163b0e7104581b0d8ac1d9f5623fe2e54ae322b403753bcce988a2d55e15"
   },
@@ -236,6 +236,30 @@
       "change": "Accept the optional declared_url argument in the fetch_repo test stubs inside _observe_upgrade_fetch and _observe_dry_run, and include stderr on exit_code assertion failure.",
       "isolation_neutral": true,
       "rationale": "git_ops.fetch_repo(repo, declared_url=None) accepts two arguments; replacing fetched_paths.append with a two-argument closure recording only repo restores the existing upgrade-closure observation without altering any protocol node, parameter, environment, cwd, temporary root, process, lock, cache, shared state, fixture lifetime, atomic cluster or shard assignment."
+    },
+    {
+      "file": "tests/protocol_conformance_adapters.py",
+      "previous_sha256": "0bad47fc747cfaa8cd9ddc1abdbdd9545a38bb3b5d66d03469bb0dbfc07b2474",
+      "sha256": "544db7677d70969650c07d53259f78db1eddf54fca6ba9eba076cc7ccda34cf7",
+      "change": "Use the qualified Go 1.27.4 release in existing projected and recorded toolchain identity fixtures.",
+      "isolation_neutral": true,
+      "rationale": "Only the 1.27.3 version-string literals change to 1.27.4 after the 1.27 floor moved to 1.27.4. The same helpers, nodes, temporary roots, runner calls and environment dictionaries are used. No process, cwd, shared-state, fixture-lifetime, atomic-cluster or shard footprint is added or moved; expected identities continue to be derived from the same inputs."
+    },
+    {
+      "file": "tests/protocol_lifecycle_observations.py",
+      "previous_sha256": "7331b3527aa2ba6def308c8f6b1872805510aa310d98eb77de59473d3c5f7dc2",
+      "sha256": "4b44452e792d164b4e236d09fd108496ab4f27ac7c10d50aeb5182063e8d2f47",
+      "change": "Use the qualified Go 1.27.4 release in the existing alternate-toolchain identity stub.",
+      "isolation_neutral": true,
+      "rationale": "Only the alternate identity version literal changes from 1.27.3 to 1.27.4 after the 1.27 floor moved to 1.27.4. The helper signature, session behavior, command forwarding, temporary filesystem and environment footprint are identical, so collection, atomic clusters and shard assignments are unchanged."
+    },
+    {
+      "file": "tests/protocol_lifecycle_observations.py",
+      "previous_sha256": "4b44452e792d164b4e236d09fd108496ab4f27ac7c10d50aeb5182063e8d2f47",
+      "sha256": "309a08260fdc6fd7659a43ca22452c6e6d3e3bd915337f2f60cc899aa81b4f5a",
+      "change": "Report the install result, effects, events and witness capture errors when the private-build failure phase was not observed.",
+      "isolation_neutral": true,
+      "rationale": "The observer records exceptions from the existing before and after captures, re-raises each exception and resets its local active flag in a finally block. It uses the same test parameters, fixtures, paths, processes and locks, so shard assignments and atomic clusters remain valid."
     }
   ],
   "method": {

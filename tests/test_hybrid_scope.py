@@ -241,3 +241,28 @@ def test_hybrid_cli_add_list_remove(tmp_path, skills_root, csk_home, monkeypatch
     code = cli.main(["hybrid", "remove", "skill-conventions"])
     assert code == 0
     assert hybrid.load_hybrid_decls(csk_home) == []
+
+
+# Strict tag checks preserve the hybrid publication; default policy warns and accepts the same move.
+def test_hybrid_moved_tag_uses_shared_marker(tmp_path, skills_root, csk_home):
+    from conftest import commit_all, run
+
+    project = make_project(tmp_path)
+    repo, _ = make_skill_repo(skills_root, "shared", tag="v1")
+    write_skillfile(project, {"schema_version": 1, "skills": []})
+    _write_hybrid_manifest(csk_home, [{"name": "shared", "tag": "v1", "targets": [str(project)]}])
+    cfg = make_config(csk_home, skills_root, project)
+    strict = installer.InstallOptions(strict_tags=True)
+    assert not installer.install(cfg, options=strict)[0].errors
+    marker = hybrid.hybrid_skills_root(csk_home) / "shared/.csk-install.json"
+    original = marker.read_bytes()
+    (repo / "SKILL.md").write_text("# Changed")
+    commit_all(repo, "new skill")
+    run(["git", "tag", "-f", "v1"], repo)
+    refused = installer.install(cfg, options=strict)[0]
+    assert any("moved_tag:" in error for error in refused.errors)
+    assert marker.read_bytes() == original
+    accepted = installer.install(cfg)[0]
+    assert not accepted.errors
+    assert any("Moved tag" in message for message in accepted.messages)
+    assert marker.read_bytes() != original

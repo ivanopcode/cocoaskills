@@ -24,7 +24,7 @@ from conftest import (
 )
 
 from csk import config, consumers, global_install, hybrid, installer, transactions
-from csk.builds import go_v1
+from csk.builds import go_v1, toolchain
 
 FIXTURE = Path(__file__).parent / "fixtures" / "skill_go_e2e"
 NATIVE = pytest.mark.skipif(
@@ -68,10 +68,15 @@ def authenticated_e2e_candidate_root() -> Path:
 
 @pytest.fixture(autouse=True)
 def _authenticated_host(
+    monkeypatch: pytest.MonkeyPatch,
     required_go_e2e_host: tuple[Path, Path],
     authenticated_e2e_candidate_root: Path,
 ) -> None:
     assert required_go_e2e_host[0].is_file()
+    monkeypatch.setenv("CSK_GO", os.fspath(required_go_e2e_host[1]))
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
+    monkeypatch.setenv("GOTOOLCHAIN", "local")
+    monkeypatch.setenv("GOPROXY", "off")
     assert authenticated_e2e_candidate_root.name == "v1"
 
 
@@ -275,6 +280,23 @@ def _shim_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def _assert_operator_path_probe(
+    tmp_path: Path, go_executable: Path, expected_go_version: str, forbidden_roots: tuple[Path, ...]
+) -> None:
+    # The low-level operator probe resolves the PATH shim to the authenticated real Go.
+    private_base = tmp_path / "operator-probe"
+    private_base.mkdir(mode=0o700)
+    probe = toolchain.probe_toolchain(
+        toolchain.ToolchainConfig(
+            private_base=private_base,
+            operator_search_path=toolchain.capture_operator_search_path(),
+            forbidden_roots=forbidden_roots,
+        )
+    )
+    assert probe.executable == go_executable.resolve(strict=True)
+    assert probe.toolchain.go_version == expected_go_version
+
+
 def _write_go_version_manager_shim(
     shim_directory: Path,
     *,
@@ -346,7 +368,7 @@ def _compile_native_go_forwarder(
     tool_root = shim_directory.parent
     shim_directory.mkdir(parents=True)
     if missing_fact != "VERSION":
-        (tool_root / "VERSION").write_text("go1.27.3\n", encoding="utf-8")
+        (tool_root / "VERSION").write_text("go1.27.4\n", encoding="utf-8")
     (tool_root / "src" / "runtime").mkdir(parents=True)
     if missing_fact != "pkg/tool":
         (tool_root / "pkg" / "tool").mkdir(parents=True)
@@ -491,6 +513,9 @@ def test_go_install_builds_through_version_manager_shim_once(
     result = _install(cfg, "project")
 
     _assert_ok(result)
+    # The manager builds with CSK_GO. Only a separate operator PATH probe invokes this shim.
+    assert not counter.exists()
+    _assert_operator_path_probe(tmp_path, go_executable, expected_go_version, (skills_root, project, csk_home))
     assert counter.read_text(encoding="utf-8") == "invoked\n"
     build = _marker_build(csk_home, project, "project", "argv-exit")
     receipt = _receipt(csk_home, build)
@@ -535,6 +560,9 @@ def test_go_install_builds_through_bin_directory_shim_once(
     result = _install(cfg, "project")
 
     _assert_ok(result)
+    # The manager builds with CSK_GO. Only a separate operator PATH probe invokes this shim.
+    assert not counter.exists()
+    _assert_operator_path_probe(tmp_path, go_executable, expected_go_version, (skills_root, project, csk_home))
     assert counter.read_text(encoding="utf-8") == "invoked\n"
     build = _marker_build(csk_home, project, "project", "argv-exit")
     receipt = _receipt(csk_home, build)
@@ -576,6 +604,9 @@ def test_native_bin_shim_uses_resolution_probe(
     result = _install(cfg, "project")
 
     _assert_ok(result)
+    # A native PATH forwarder cannot choose the manager's compiler; operator probing still resolves it.
+    assert not call_log.exists()
+    _assert_operator_path_probe(tmp_path, go_executable, expected_go_version, (skills_root, project, csk_home))
     assert call_log.read_text(encoding="utf-8").splitlines() == ["env GOROOT"]
     build = _marker_build(csk_home, project, "project", "argv-exit")
     receipt = _receipt(csk_home, build)

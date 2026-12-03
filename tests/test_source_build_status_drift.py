@@ -1,7 +1,7 @@
 """Read-only schema-2/3 Go currentness; toolchain identities are controlled.
 
-The historical real Go 1.26.10 -> 1.27.3 witness establishes the operator
-contract. Here only toolchain observation and fixture compilation are replaced;
+The historical real Go 1.26.10 -> 1.27.3 witness established the operator
+contract; the controlled identities here use the admitted 1.26.11 and 1.27.4. Here only toolchain observation and fixture compilation are replaced;
 source capture, planning, protected cache, audit reports, publication and CLI
 status are real. No native compiler or installed command is executed.
 """
@@ -51,7 +51,7 @@ def _observe(monkeypatch, *, changed=False, change_target=False):
         algorithm=toolchain.TOOLCHAIN_ALGORITHM,
         content_sha256="sha256:" + ("b" if changed else "a") * 64,
         go_relpath=toolchain.GO_RELPATH,
-        go_version=f"go version go{'1.27.3' if changed else '1.26.10'} {target.goos}/{target.goarch}",
+        go_version=f"go version go{'1.27.4' if changed else '1.26.11'} {target.goos}/{target.goarch}",
     )
 
     class Session:

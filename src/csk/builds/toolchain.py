@@ -36,7 +36,7 @@ TOOLCHAIN_ALGORITHM: Final = "curator-go-toolchain-v1"
 GO_RELPATH: Final = "bin/go"
 TESTED_GO_FAMILIES: Final[tuple[str, ...]] = ("1.26", "1.27")
 MINIMUM_GO_RELEASES: Final[Mapping[str, str]] = MappingProxyType(
-    {"1.26": "1.26.10", "1.27": "1.27.3"}
+    {"1.26": "1.26.11", "1.27": "1.27.4"}
 )
 _MINIMUM_GO_FAMILY: Final = (1, 23)
 
@@ -386,10 +386,13 @@ class ToolchainConfig:
     output_limit: int = DEFAULT_OUTPUT_LIMIT
     fingerprint_timeout: float | None = None
     go_future_families: str = "warn"
+    provisioning_home: Path | None = None
+    allow_toolchain_download: bool = False
 
 
 _future_go_warning_emitted = False
 _future_go_warning_lock = threading.Lock()
+_go_selection_notes: set[str] = set()
 
 
 def reset_go_future_warning_state() -> None:
@@ -398,6 +401,21 @@ def reset_go_future_warning_state() -> None:
     global _future_go_warning_emitted
     with _future_go_warning_lock:
         _future_go_warning_emitted = False
+        _go_selection_notes.clear()
+
+
+def note_go_selection(message: str) -> None:
+    """Print one Go selection diagnostic once per csk CLI operation.
+
+    Planning and establishment both select Go, so the same skipped source is
+    reported once rather than once per selection pass.
+    """
+
+    with _future_go_warning_lock:
+        if message in _go_selection_notes:
+            return
+        _go_selection_notes.add(message)
+    print(message, file=sys.stderr)
 
 
 def _warn_untested_go_family(family: str, go_path: Path) -> None:
@@ -605,7 +623,20 @@ class ToolchainSession:
 def establish_toolchain(config: ToolchainConfig) -> ToolchainSession:
     """Resolve, probe, and fingerprint one trusted native Go installation."""
 
-    return _establish_toolchain(config, _native_host())
+    return _establish_toolchain(_manager_selection(config), _native_host())
+
+
+def _manager_selection(config: ToolchainConfig, *, read_only: bool = False) -> ToolchainConfig:
+    if config.provisioning_home is None:
+        return config
+    from . import go_provision
+
+    return go_provision.configure(
+        config,
+        config.provisioning_home,
+        allow_download=config.allow_toolchain_download and not read_only,
+        expected=config.go_executable,
+    )
 
 
 def preflight_toolchain(config: ToolchainConfig) -> None:
@@ -619,12 +650,13 @@ def preflight_toolchain(config: ToolchainConfig) -> None:
     operation-private bootstrap.
     """
 
+    config = _manager_selection(config, read_only=True)
     host = _native_host()
     probe_timeout = _bounded_timeout(config.probe_timeout, DEFAULT_PROBE_TIMEOUT)
     output_limit = config.output_limit
     if output_limit <= 0 or output_limit > DEFAULT_OUTPUT_LIMIT:
         output_limit = DEFAULT_OUTPUT_LIMIT
-    forbidden = _canonical_forbidden_roots(config.forbidden_roots)
+    forbidden = _canonical_forbidden_roots(config.forbidden_roots, optional_home=config.provisioning_home)
     selection = _select_toolchain(config, host, forbidden, defer_shims=True)
     if selection is None:
         # A shim needs the operation-private environment created by the full
@@ -673,12 +705,16 @@ def preflight_toolchain(config: ToolchainConfig) -> None:
             "go_version_failed",
             f"version exited with status {result.returncode}",
         )
+    remediation = _go_upgrade_remediation(managed=config.provisioning_home is not None)
     version, family, version_goos, version_goarch = _check_probed_go_version(
         result.stdout,
         go_path=selection.executable,
         future_families=config.go_future_families,
+        remediation=remediation,
     )
-    _check_goroot_release(selection.goroot, version, family, selection.executable)
+    _check_goroot_release(
+        selection.goroot, version, family, selection.executable, remediation=remediation,
+    )
     if version_goos != host.goos or version_goarch != host.goarch:
         raise ToolchainError(
             "target_mismatch",
@@ -779,7 +815,7 @@ def _establish_toolchain(config: ToolchainConfig, host: _Host) -> ToolchainSessi
     output_limit = config.output_limit
     if output_limit <= 0 or output_limit > DEFAULT_OUTPUT_LIMIT:
         output_limit = DEFAULT_OUTPUT_LIMIT
-    forbidden = _canonical_forbidden_roots(config.forbidden_roots)
+    forbidden = _canonical_forbidden_roots(config.forbidden_roots, optional_home=config.provisioning_home)
     runner = SubprocessProbeRunner() if config.runner is None else config.runner
     private_base: Path | None = None
     operation_root: Path | None = None
@@ -795,7 +831,10 @@ def _establish_toolchain(config: ToolchainConfig, host: _Host) -> ToolchainSessi
         ]:
             nonlocal private_base, operation_root, layout, probe_boundary, bootstrap
             if operation_root is None:
-                private_base = _validate_private_base(config.private_base, forbidden)
+                private_forbidden = forbidden
+                if config.provisioning_home is not None:
+                    private_forbidden = (*forbidden, config.provisioning_home.resolve())
+                private_base = _validate_private_base(config.private_base, private_forbidden)
                 operation_root = Path(
                     tempfile.mkdtemp(prefix=".csk-go-probe-", dir=private_base)
                 ).resolve(strict=True)
@@ -896,12 +935,16 @@ def _establish_toolchain(config: ToolchainConfig, host: _Host) -> ToolchainSessi
 
         run_probe(("telemetry", "off"), "telemetry_initialization_failed")
         version_result = run_probe(("version",), "go_version_failed")
+        remediation = _go_upgrade_remediation(managed=config.provisioning_home is not None)
         version, family, version_goos, version_goarch = _check_probed_go_version(
             version_result.stdout,
             go_path=selection.executable,
             future_families=config.go_future_families,
+            remediation=remediation,
         )
-        _check_goroot_release(selection.goroot, version, family, selection.executable)
+        _check_goroot_release(
+            selection.goroot, version, family, selection.executable, remediation=remediation,
+        )
         environment_result = run_probe(
             ("env", "-json", *GO_ENV_FIELDS),
             "go_env_failed",
@@ -990,7 +1033,7 @@ def _go_family_key(family: str) -> tuple[int, int]:
 
 
 def _check_probed_go_version(
-    stdout: bytes, *, go_path: Path, future_families: str,
+    stdout: bytes, *, go_path: Path, future_families: str, remediation: str,
 ) -> tuple[str, str, str, str]:
     """Refuse unprovable tested-family versions without widening stored identity syntax."""
 
@@ -1000,14 +1043,14 @@ def _check_probed_go_version(
         version,
     )
     if candidate is not None and candidate.group("family") in MINIMUM_GO_RELEASES:
-        _check_go_family_policy(version, candidate.group("family"), go_path, future_families)
+        _check_go_family_policy(version, candidate.group("family"), go_path, future_families, remediation)
         return _parse_go_version(stdout)
     parsed = _parse_go_version(stdout)
-    _check_go_family_policy(parsed[0], parsed[1], go_path, future_families)
+    _check_go_family_policy(parsed[0], parsed[1], go_path, future_families, remediation)
     return parsed
 
 
-def _check_goroot_release(goroot: Path, version: str, family: str, go_path: Path) -> None:
+def _check_goroot_release(goroot: Path, version: str, family: str, go_path: Path, *, remediation: str) -> None:
     """Require the selected root's bounded release evidence to agree with its binary."""
 
     path = goroot / "VERSION"
@@ -1016,7 +1059,7 @@ def _check_goroot_release(goroot: Path, version: str, family: str, go_path: Path
         f"found version {version} at Go path {go_path}; GOROOT release evidence "
         f"at {path} is missing, malformed, or disagrees with the binary; "
         f"minimum release: {MINIMUM_GO_RELEASES.get(family, 'matching release evidence')}.\n"
-        f"{_go_upgrade_remediation()}"
+        f"{remediation}"
     )
     try:
         initial = path.lstat()
@@ -1043,9 +1086,15 @@ def _check_goroot_release(goroot: Path, version: str, family: str, go_path: Path
         raise ToolchainError("insecure_go_release", failure)
 
 
-def _go_upgrade_remediation() -> str:
+def _go_upgrade_remediation(*, managed: bool = False) -> str:
     newest = max(TESTED_GO_FAMILIES, key=_go_family_key)
     release = MINIMUM_GO_RELEASES[newest]
+    if managed:
+        return (
+            f"remediation: select Go {release} or newer with CSK_GO or GOROOT, "
+            "or clear both to use the pinned manager toolchain on supported platforms. "
+            "CSK_NO_AUTO_TOOLCHAIN=1 disables downloads."
+        )
     return (
         f"remediation: put Go {release} or newer first on PATH, e.g. "
         f'go = "{release}" in the project .mise.toml or brew upgrade go'
@@ -1056,12 +1105,13 @@ def _unsupported_go_family_detail(
     version: str,
     family: str,
     go_path: Path,
+    remediation: str,
 ) -> str:
     tested = ", ".join(TESTED_GO_FAMILIES)
     return (
         f"found version {version} (family {family}) at Go path {go_path}; "
         f"tested families: {tested}.\n"
-        f"{_go_upgrade_remediation()}"
+        f"{remediation}"
     )
 
 
@@ -1070,6 +1120,7 @@ def _check_go_family_policy(
     family: str,
     go_path: Path,
     future_families: str,
+    remediation: str,
 ) -> None:
     family_key = _go_family_key(family)
     tested = set(TESTED_GO_FAMILIES)
@@ -1087,7 +1138,7 @@ def _check_go_family_policy(
     ):
         raise ToolchainError(
             "unsupported_go_family",
-            _unsupported_go_family_detail(version, family, go_path),
+            _unsupported_go_family_detail(version, family, go_path, remediation),
         )
     if family in tested:
         minimum = MINIMUM_GO_RELEASES[family]
@@ -1100,7 +1151,7 @@ def _check_go_family_policy(
             raise ToolchainError(
                 "insecure_go_release",
                 f"found version {version} (family {family}) at Go path {go_path}; "
-                f"minimum release: {minimum}.\n{_go_upgrade_remediation()}",
+                f"minimum release: {minimum}.\n{remediation}",
             )
     if is_future:
         _warn_untested_go_family(family, go_path)
@@ -2218,7 +2269,24 @@ def _path_name_matches(actual: str, expected: str, host: _Host) -> bool:
     return actual == expected
 
 
-def _canonical_forbidden_roots(roots: tuple[Path, ...]) -> tuple[Path, ...]:
+def _first_run_home_boundary(home: Path) -> Path:
+    """Resolve an observed directory and append only a provably missing suffix."""
+    for parent in (home, *home.parents):
+        try:
+            parent.lstat()
+        except FileNotFoundError:
+            continue
+        physical = parent.resolve(strict=True)
+        suffix = home.relative_to(parent)
+        if not stat.S_ISDIR(physical.stat().st_mode) or ".." in suffix.parts:
+            raise OSError(f"invalid manager home parent: {parent}")
+        return physical / suffix
+    raise OSError(f"cannot establish manager home boundary: {home}")
+
+
+def _canonical_forbidden_roots(
+    roots: tuple[Path, ...], *, optional_home: Path | None = None,
+) -> tuple[Path, ...]:
     if not roots:
         raise ToolchainError(
             "untrusted_go_executable",
@@ -2232,13 +2300,19 @@ def _canonical_forbidden_roots(roots: tuple[Path, ...]) -> tuple[Path, ...]:
                 "repository/project forbidden roots must be absolute",
             )
         try:
-            result.append(root.resolve(strict=True))
+            if root == optional_home:
+                # Keep both spellings. Executable admission resolves them again
+                # immediately before each probe, including a newly created home alias.
+                result.extend((root, _first_run_home_boundary(root)))
+                optional_home = None
+            else:
+                result.append(root.resolve(strict=True))
         except (OSError, RuntimeError) as exc:
             raise ToolchainError(
                 "untrusted_go_executable",
                 f"forbidden root {root} is unavailable",
             ) from exc
-    return tuple(result)
+    return tuple(dict.fromkeys(result))
 
 
 def _reject_forbidden_launcher(path: Path, forbidden: tuple[Path, ...]) -> None:

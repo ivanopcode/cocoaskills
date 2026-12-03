@@ -1,0 +1,48 @@
+    local _csk_packet _csk_key _csk_action _csk_notice _csk_bytes _csk_seen
+    _csk_packet="$(@READER@ posix @REVISION@ "$env_file" 2>/dev/null)" || _csk_packet=
+    _csk_key=${_csk_packet%%$'\n'*}; _csk_packet=${_csk_packet#*$'\n'}
+    _csk_action=${_csk_packet%%$'\n'*}; _csk_packet=${_csk_packet#*$'\n'}
+    _csk_notice=${_csk_packet%%$'\n'*}; _csk_packet=${_csk_packet#*$'\n'}
+    _csk_bytes=${_csk_packet%.}
+    case "$_csk_action:$_csk_packet" in
+      skip:*.|legacy:*.|eval:*.|root-prepend:*.|root-append:*.) ;;
+      *)
+        # The trust check did not run (for example a removed interpreter), so
+        # the file is unapproved. Revision A still sources it by path.
+        _csk_key="path:$env_file"
+        _csk_action=legacy
+        case "$env_file" in
+          *[[:cntrl:]]*) _csk_notice="$(printf '%q' "$env_file")" ;;
+          *) _csk_notice="$env_file" ;;
+        esac
+        _csk_notice="csk: shell_hook_env_unapproved: $_csk_notice. Run csk hook approve $(printf '%q' "$env_file") (the trust check could not run; rerun csk shell-init --install)" ;;
+    esac
+    if [ -n "$_csk_notice" ]; then
+      for _csk_seen in ${_csk_warned_keys[@]+"${_csk_warned_keys[@]}"}; do
+        [ "$_csk_seen" != "$_csk_key" ] || { _csk_notice=; break; }
+      done
+      if [ -n "$_csk_notice" ]; then
+        printf '%s\n' "$_csk_notice" >&2
+        _csk_warned_keys+=("$_csk_key")
+      fi
+    fi
+    [ "$_csk_action" != skip ] || return 0
+    CSK_OLD_PATH="$PATH"
+    export CSK_OLD_PATH
+    # Mark the environment active before sourcing it. zsh runs chpwd hooks for
+    # a cd inside env.sh command substitutions, so setting this afterwards can
+    # recursively source the same file.
+    CSK_ACTIVE_ENV="$env_file"
+    export CSK_ACTIVE_ENV
+    case "$_csk_action" in
+      legacy) . "$env_file" ;;
+      eval) builtin eval "$_csk_bytes" ;;
+      root-prepend|root-append)
+        CSK_PROJECT_ROOT="$(cd "${env_file%/*}/.." && pwd)"
+        export CSK_PROJECT_ROOT
+        if [ "$_csk_action" = root-prepend ]; then
+          export PATH="$CSK_PROJECT_ROOT/.agents/bin:$PATH"
+        else
+          export PATH="${PATH:+$PATH:}$CSK_PROJECT_ROOT/.agents/bin"
+        fi ;;
+    esac

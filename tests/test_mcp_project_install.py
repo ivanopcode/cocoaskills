@@ -1075,3 +1075,21 @@ def test_planning_retry_preserves_report(project_cli, monkeypatch, capsys, recov
         ]
         assert native_bytes(root) == {}
         assert not list((home / "state/mcp/ledger").glob("*.json"))
+
+
+# Consent distinguishes version-checked runners from opaque package-manager operations; neither executes.
+@pytest.mark.parametrize(("command", "argv", "disclose"), [
+    ("npm", ["install", "sample"], True),
+    ("uv", ["pip", "install", "sample"], True),
+    ("npx", ["-y", "sample@1.2.3"], False),
+])
+def test_package_runner_consent_disclosure(capsys, command, argv, disclose):
+    parsed = mcp_declarations.parse_mcp_servers(
+        {"sample": {"server": {"transport": "stdio", "command": command, "args": argv}}},
+        invocation_scope="project", target_agents=AGENTS,
+    )
+    mcp_project.print_plan(parsed)
+    output = capsys.readouterr().out
+    assert json.dumps([command, *argv]) in output
+    assert ("csk cannot verify what this program runs." in output) == disclose
+    assert mcp_declarations.authority(parsed["sample"]).consent_required

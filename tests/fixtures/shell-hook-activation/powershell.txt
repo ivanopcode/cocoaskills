@@ -1,0 +1,62 @@
+    $packet = $null
+    try {
+      $packetText = & @READER@ powershell @REVISION@ $envFile 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        $packet = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject ([string]::Join("`n", @($packetText)))
+      }
+    } catch {
+      $packet = $null
+    }
+    if ($null -eq $packet -or @('skip', 'legacy', 'eval', 'root-prepend-windows', 'root-append-windows', 'root-append') -notcontains $packet.action) {
+      # The trust check did not run (for example a removed interpreter), so
+      # the file is unapproved. Revision A still sources it by path.
+      if ($envFile -match '[\p{C}\u2018-\u201F]') {
+        $word = "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($envFile)) + "')))"
+      } else {
+        $word = "'" + $envFile.Replace("'", "''") + "'"
+      }
+      $shown = [regex]::Replace($envFile, '\p{C}', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+      $packet = [pscustomobject]@{
+        key = "path:$envFile"; action = 'legacy'; data = ''
+        notice = "csk: shell_hook_env_unapproved: $shown. Run csk hook approve $word (the trust check could not run; rerun csk shell-init --install)"
+      }
+    }
+    if ($packet.notice) {
+      if ($null -eq $global:CskHookWarnedPaths) { $global:CskHookWarnedPaths = @{} }
+      if (-not $global:CskHookWarnedPaths.ContainsKey($packet.key)) {
+        [Console]::Error.WriteLine($packet.notice)
+        $global:CskHookWarnedPaths[$packet.key] = $true
+      }
+    }
+    if ($packet.action -eq 'skip') { return }
+    $env:CSK_OLD_PATH = $env:PATH
+    $env:CSK_ACTIVE_ENV = $envFile
+    if ($packet.action -eq 'legacy') {
+      . $envFile
+    } elseif ($packet.action -eq 'eval') {
+      try {
+        $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($packet.data))
+        # PowerShell's own script decoding: a byte order mark wins, otherwise
+        # UTF-8 on PowerShell 7 and the ANSI code page on Windows PowerShell.
+        $decoder = [IO.StreamReader]::new($stream, [Text.Encoding]::Default, $true)
+        try { $source = $decoder.ReadToEnd() } finally { $decoder.Dispose() }
+        $tokens = $null; $parseErrors = $null
+        $tree = [Management.Automation.Language.Parser]::ParseInput($source, $envFile, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors) { throw $parseErrors[0].Message }
+        . ($tree.GetScriptBlock())
+      } catch {
+        [Console]::Error.WriteLine("csk: $envFile`: $_")
+      }
+    } else {
+      $agents = [IO.Path]::GetDirectoryName($envFile)
+      $root = [IO.Path]::GetDirectoryName($agents)
+      $env:CSK_PROJECT_ROOT = $root
+      if ($packet.action -eq 'root-append') {
+        $bin = [IO.Path]::Combine($agents, 'bin')
+        if ($env:PATH) { $env:PATH += [IO.Path]::PathSeparator + $bin } else { $env:PATH = $bin }
+      } elseif ($packet.action -eq 'root-append-windows') {
+        if ($env:PATH) { $env:PATH = "$env:PATH;$root\.agents\bin" } else { $env:PATH = "$root\.agents\bin" }
+      } else {
+        $env:PATH = "$root\.agents\bin;$env:PATH"
+      }
+    }

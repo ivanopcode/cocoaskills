@@ -1,0 +1,11 @@
+# Independent review of station lifecycle and mail
+
+Reviewed station_store, station_host, station_runtime, station_control and station_mail together, including the local SQL transaction boundaries and subprocess lifecycle. On the initial implementation the station flock and pre-delivery unknown transition serialize the normal path. A queued duplicate compares the immutable payload; a changed payload with the same ID refuses.
+
+1. Startup writes the active PID before runtime.start. A definite NoStart failure leaves a live-runtime station permanently blocked as station_previous_runtime_unconfirmed, even when no child started. An exception between successful start and readiness also exits without calling stop. Distinguish definite no-start from uncertainty and run cleanup/reap with retained custody on later errors.
+2. reserve selects all queued rows after testing only the first row's eligibility. A delayed retry can ride an unrelated eligible batch and defeat its backoff. Select rows eligible by arrival before forming a batch. The hourly window alone cannot enforce a configured minimum interval longer than one hour.
+3. The Claude and agy completion paths accept any returned session ID after a resume. A successful result for a different conversation currently commits applied and saves the new ID. Validate the resumed ID before writing the acknowledgement as already done for Codex/OpenCode.
+4. The control receiver currently permits only next_turn. An adapter advertising steer or interrupt still cannot use them through this record schema and receiver. Advertise the effective capability intersection or implement an explicit per-station mode policy and a safe concurrent path.
+5. Same-account external plugin processes are trusted. A hung plugin operation can retain the inherited home descriptor through descendants. Keep unknown custody and disallow restart until observation proves release. A plugin-reported stop receipt alone cannot establish child death; document the plugin's trust contract and check the descriptor on restart.
+
+Proposed regression witnesses: failed runtime start followed by a safe retry; future-dated item alongside an eligible item; resume with a different provider-issued ID; refused busy steering leaves the queue and session unchanged.

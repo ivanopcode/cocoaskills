@@ -1,0 +1,5 @@
+# Muse MSP review
+
+Private stdio is a suitable single-writer transport. The implementation verifies session durability, exact session/workspace, a clean session/read boundary, fresh command IDs and the observed terminal turn. The launch path refuses a required exclusive root on the serve form. These checks are exercised with a fake MSP server. Server-reported version and fingerprint syntax do not authenticate a binary or demonstrate a real model turn.
+
+Tighten startup home identity. MSP currently admits any canonical descendant of managed_base. A sibling state layout inside that base could return apparently valid session metadata despite selecting the wrong store. Check the exact expected Muse data-home path, derivable from the verified XDG_DATA_HOME binding, or use a measured closed set if the native contract identifies multiple distinct paths. Keep a same-base/wrong-child negative fixture beside the foreign-home fixture. The probe evidence distinguishes an exported schema digest from the native protocol fingerprint; do not equate the two in status or docs.

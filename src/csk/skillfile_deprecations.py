@@ -94,7 +94,7 @@ def refusal(detail: str) -> SourceError:
 
 def check_path(path: Path) -> None:
     try:
-        raw = protocol_json.read_bytes(path)
+        raw = protocol_json.read_bytes(path, follow_symlinks=False)
     except FileNotFoundError:
         return
     except OSError as exc:

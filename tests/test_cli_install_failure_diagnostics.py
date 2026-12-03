@@ -71,11 +71,15 @@ def _use_fake_unsupported_go(
 ) -> None:
     host = build_toolchain._native_host()
     goroot = _make_goroot(tmp_path / "fake-go" / "root")
+    (goroot / "VERSION").write_text("go1.22.0\n", encoding="utf-8")
+    executable = goroot / "bin" / ("go.exe" if host.windows else "go")
+    monkeypatch.delenv("GOROOT", raising=False)
+    monkeypatch.setenv("CSK_GO", str(executable))
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
     runner = RecordingRunner(
         goroot,
         version=f"go version go1.22.0 {host.goos}/{host.goarch}\n",
     )
-    operator_search_path = build_toolchain.OperatorSearchPath((str(goroot / "bin"),))
     real_establish = build_toolchain.establish_toolchain
 
     def establish_with_fake_go(config):
@@ -83,7 +87,7 @@ def _use_fake_unsupported_go(
             return real_establish(
                 replace(
                     config,
-                    operator_search_path=operator_search_path,
+                    operator_search_path=build_toolchain.OperatorSearchPath(()),
                     runner=runner,
                 )
             )

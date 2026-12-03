@@ -52,7 +52,7 @@ def _secret_finding(kind: str, rel_path: str, line: int) -> Finding:
 def finding_limit(rel_path: str) -> Finding:
     return Finding(
         id='static.opaque.finding-limit', surface=Surface.CODE, category='opaque',
-        severity=Severity.HIGH, location=Location(rel_path),
+        severity=Severity.CRITICAL, location=Location(rel_path),
         evidence='scan truncated: per-file finding limit reached',
         detector='static.opaque', confidence='high', verifiable=True,
     )

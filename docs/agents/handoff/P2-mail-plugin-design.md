@@ -1,0 +1,3 @@
+# External station mail process
+
+The versioned local plugin request carries the operation, station ID, bound mailbox address and JSON arguments. One response belongs to one process. Chapter 24 separates an inbox, its doorbell and session input. The plugin holds remote transport authority, and only the host dispatches turns. A watcher imports immutable remote IDs into the station SQLite inbox, commits, and only then acknowledges the upstream event. A lost acknowledgement can replay a remote event without duplicating local application. A sender disagreement on replay is a conflict. Clients read local durable rows. The default external process deadline and output size bound control disconnected or broken plugins. Outbound send has no implicit retry.

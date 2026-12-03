@@ -1,0 +1,5 @@
+# Busy controls review
+
+Reviewed the queue reservation, provider control loop and terminal handling. An explicit station policy and an observed active turn are required. The control reservation commits as unknown before a write. Reusing the same request id returns its durable state and a changed body refuses. A fenced terminal observation ends admission, and process failure leaves unknown state without automatic duplicate submission. The transport writer consumes the reservation on the same thread that receives the correlated provider reply.
+
+The interruption follow-up is enqueued only after matching session/turn cancellation evidence. Keep the distinction between acceptance of the original input and completion of its intended work explicit in the handoff. The original turn can have partial effects when interrupted. In every future control adapter, require evidence connecting steering receipts to both the selected session and the intended control; an anonymous global acknowledgment cannot safely mark an item applied. No additional release blocker identified in the bounded fake-server scope.

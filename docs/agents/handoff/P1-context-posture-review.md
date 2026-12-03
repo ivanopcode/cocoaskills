@@ -1,0 +1,5 @@
+# Independent review of project context and effective posture
+
+Inspected the two CLI paths and the launch hook. Input bytes are bounded, tools require signed-off names at their schema boundary, and the verification outputs are distinguished from permission to execute. The project-context verifier compares record and manifest relations; the projector admits only a closed set of facts and checks surfaces before emitting a strict projection. Effective-posture verification binds the native suffix, route, lease state and independent observations. The product deliberately lacks the external attestation needed for final launch qualification.
+
+One fix is needed at the diagnostics boundary: do not report a partial strict projection when facts advertise both module text and no admitted context type. Reject inconsistent extra project_roots for no-context/admission-off or document the required ignored-input behavior. Tests should pair this with correctly admitted context. Offline JSON files supplied by a caller can be valid data but do not authenticate a live lease, process or vendor behavior; the launch refusal must keep that distinction.

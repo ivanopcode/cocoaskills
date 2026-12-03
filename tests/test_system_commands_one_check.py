@@ -216,11 +216,17 @@ def test_schema2_initial_resolving_refusal_runs_one_check_and_publishes_nothing(
     monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
     monkeypatch.chdir(project)
 
+    # A clean home needs neither recovery nor a publication lock before the dependency check.
+    home_lock = csk_home / ".lock"
+    lock_stamp = home_lock.stat().st_mtime_ns if home_lock.exists() else None
     refused = installer.install(cfg, alias="app")[0]
 
     assert refused.status == "failed"
     assert MATRIX_ALPHA in refused.errors[0] and MATRIX_BETA in refused.errors[0]
     assert events == ["check"], events
+    assert (home_lock.stat().st_mtime_ns if home_lock.exists() else None) == lock_stamp
+    assert not (project / "Skillfile.lock.json").exists()
+    assert not (project / ".agents/skills").exists()
 
 
 def _v2_initial_install_events(monkeypatch, tmp_path, skills_root, csk_home):

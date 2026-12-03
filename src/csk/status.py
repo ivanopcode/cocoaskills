@@ -4,6 +4,7 @@ from . import protocol_json
 from .terminal import terminal_text
 
 import json
+import sys
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -18,6 +19,7 @@ from . import (
     git_ops,
     gitignore_gate,
     hashing,
+    hook_trust,
     hybrid,
     install_marker,
     installer,
@@ -64,12 +66,14 @@ class ProjectStatus:
     capability_evidence_error: str | None = None
     mcp: tuple[mcp_project.ReportRow, ...] | None = None
     legacy_ignore: bool = False
+    shell_hook_files: tuple[dict[str, str], ...] = ()
 
     @property
     def clean(self) -> bool:
         return (
             self.skillfile_present
             and not self.errors
+            and all(row["state"] != "shell_hook_env_changed" for row in self.shell_hook_files)
             and all(skill.label == "up-to-date" for skill in self.skills)
             and all(build.current for build in self.builds)
             and all(row.action in {"current", "skipped: unsupported", "updated (informational)"} for row in self.mcp or ())
@@ -93,7 +97,18 @@ def collect_status(
         _collect_project_status(config, project)
         for project in _selected_projects(config, alias)
     ]
-    return _attach_capability_evidence(statuses)
+    unavailable: str | None = None
+    try:
+        approvals = hook_trust.status_records(config.path.parent)
+    except (OSError, ValueError) as exc:
+        # Untrusted approval state grants nothing; every fragment is reported
+        # as unapproved with the reason instead of aborting status (8.5, 8.6).
+        approvals, unavailable = {}, str(exc)
+    return _attach_capability_evidence([
+        replace(project, shell_hook_files=hook_trust.status_files(
+            config.path.parent, project.path, approvals, unavailable))
+        for project in statuses
+    ])
 
 
 def collect_global_status(config: GlobalConfig) -> ProjectStatus:
@@ -414,7 +429,7 @@ def _collect_resolved_scope(
     provider_identities: dict[str, build_source.BuildSourceIdentity] = {}
     provider_errors: dict[str, tuple[str, str]] = {}
     for node in nodes:
-        active = installer._active_build_command_names(node)
+        active = installer._active_local_build_command_names(node)
         if not active:
             continue
         persistent_snapshot = snapshot.snapshot_dir(
@@ -1233,6 +1248,66 @@ def _unavailable_recorded_builds(
     return tuple(result)
 
 
+def security_posture_rows(cfg: GlobalConfig) -> list[dict[str, str | int]]:
+    """Report effective policy and the shipped revisions in manager-profile order."""
+    gates: list[tuple[str, str | int, str]] = [
+        ("security_posture", cfg.security_posture, "profile"),
+        ("hook-trust", hook_trust.REVISION, "shipped"),
+        ("registry-policy", cfg.audit.registry_policy, "profile"),
+        ("audit-mode", cfg.audit.mode, "profile"),
+        ("source-allowlist", len(cfg.allowed_sources), "profile"),
+    ]
+    if cfg.schema_version >= 2:
+        hardened = cfg.security_posture == "hardened"
+        policy = cfg.environments
+        gates.extend([
+            ("env-passthrough", "s4-enforce", "shipped"),
+            ("transitive-system-modules", policy.get("transitive_system_modules", "error" if hardened else "drop"), "profile"),
+            ("provider-trust-roots", "revision-B", "shipped"),
+            ("source-signers", "true" if policy.get("require_source_signers", hardened) else "false", "profile"),
+            ("update-confirmation", "A-warning", "shipped"),
+            ("codex-seed", "C", "shipped"),
+            ("store-boundary", "enforced", "shipped"),
+            ("write-discipline", "enforced", "shipped"),
+            ("mcp-package-allowlist", len(policy.get("mcp_package_allowlist", [])), "profile"),
+        ])
+    return [
+        {"gate": gate, "value": value, "source": cfg.posture_sources.get(gate, source)}
+        for gate, value, source in gates
+    ]
+
+
+def warn_permissive_posture(cfg: GlobalConfig) -> None:
+    if cfg.security_posture == "permissive":
+        hint = "set security_posture: hardened in the machine configuration to adopt the hardened defaults"
+        if cfg.schema_version == 1:
+            hint += (
+                " after upgrading to configuration schema 2 or newer. Schema 1 rejects that field. "
+                "You can set audit.mode and audit.registry_policy to strict and list allowed_sources"
+            )
+        print(f"warning: security_posture_permissive: {hint}.", file=sys.stderr)
+
+
+def posture_check_errors(cfg: GlobalConfig) -> list[str]:
+    """The three hardened constraints which affect status currency."""
+    if cfg.security_posture != "hardened":
+        return []
+    errors = []
+    if not cfg.allowed_sources:
+        errors.append("source_allowlist_empty")
+    if cfg.environments.get("passable_env_names", []) is None:
+        errors.append("passable_env_names_unbounded_refused")
+    if not cfg.environments.get("mcp_package_allowlist"):
+        from .agent_profiles import installed_profile_has_mcp
+        if installed_profile_has_mcp(cfg.path.parent):
+            errors.append("mcp_package_allowlist_empty")
+    return errors
+
+
+def render_posture(rows: list[dict[str, str | int]]) -> str:
+    return "\n".join(f"{row['gate']}: {row['value']} ({row['source']})" for row in rows)
+
+
 def statuses_to_payload(statuses: list[ProjectStatus]) -> list[dict[str, Any]]:
     return [_project_to_payload(project) for project in statuses]
 
@@ -1269,6 +1344,8 @@ def _project_to_payload(project: ProjectStatus) -> dict[str, Any]:
             for skill in project.skills
         ],
     }
+    if project.shell_hook_files:
+        payload["shell_hook_files"] = list(project.shell_hook_files)
     if project.mcp is not None:
         payload["mcp"] = [
             {"server": row.server, "agent": row.agent, "path": row.path, "state": row.action, **({"local": True} if row.local else {}), **({"outcome": row.action, "code": None} if row.path is None else {})}
@@ -1303,6 +1380,10 @@ def _render_project_status(
         if global_scope
         else [f"Project {terminal_text(project.alias)} ({terminal_text(project.path)})"]
     )
+    for row in project.shell_hook_files:
+        approver = f" ({row['approved_by']})" if "approved_by" in row else ""
+        reason = f"; {terminal_text(row['reason'])}" if "reason" in row else ""
+        lines.append(f"  {terminal_text(row['path'])}: {row['state']}{approver}{reason}")
     for substitution in project.substitutions:
         lines.append(f"  SUBSTITUTION {terminal_text(substitution)}")
     if not project.skillfile_present:

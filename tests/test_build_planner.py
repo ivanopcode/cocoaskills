@@ -26,7 +26,7 @@ class _FakeToolchainSession:
             algorithm=toolchain.TOOLCHAIN_ALGORITHM,
             content_sha256="sha256:" + "a" * 64,
             go_relpath=toolchain.GO_RELPATH,
-            go_version="go version go1.27.3 darwin/arm64",
+            go_version="go version go1.27.4 darwin/arm64",
         )
         self.executable = Path("/trusted/go/bin/go")
         self._events = events
@@ -91,8 +91,8 @@ def test_go_version_alone_changes_the_build_cache_key(tmp_path: Path) -> None:
     root.mkdir()
     (root / "source.txt").write_text("source", encoding="utf-8")
     session = _FakeToolchainSession([])
-    old_identity = replace(session.toolchain, go_version="go version go1.27.3 darwin/arm64")
-    new_identity = replace(old_identity, go_version="go version go1.27.4 darwin/arm64")
+    old_identity = replace(session.toolchain, go_version="go version go1.27.4 darwin/arm64")
+    new_identity = replace(old_identity, go_version="go version go1.27.5 darwin/arm64")
     with source.freeze_snapshot(root) as frozen:
         before = metadata.GoBuildInput(
             build_source=frozen.identity, build_root="build", command="tool",
@@ -162,7 +162,7 @@ def test_plan_builds_is_provider_first_command_lexical_and_records_all_outcomes(
             goos=goos, goarch="arm64", tuning={"GOARM64": "v8.0"},
         )
         session.toolchain = replace(
-            session.toolchain, go_version=f"go version go1.27.3 {goos}/arm64",
+            session.toolchain, go_version=f"go version go1.27.4 {goos}/arm64",
         )
         return session
 

@@ -41,7 +41,7 @@ class RecordingRunner:
         self.goroot = goroot
         self.host = toolchain._native_host()
         self.version = version or (
-            f"go version go1.27.3 {self.host.goos}/{self.host.goarch}\n"
+            f"go version go1.27.4 {self.host.goos}/{self.host.goarch}\n"
         )
         self.environment_overrides = environment_overrides or {}
         self.calls: list[tuple[tuple[str, ...], Path, dict[str, str]]] = []
@@ -227,7 +227,7 @@ def _make_goroot(path: Path) -> Path:
     executable.parent.mkdir(parents=True)
     executable.write_bytes(_native_header(host) + b"fake-go")
     executable.chmod(0o755)
-    (path / "VERSION").write_text("go1.27.3\n", encoding="utf-8")
+    (path / "VERSION").write_text("go1.27.4\n", encoding="utf-8")
     (path / "src" / "runtime").mkdir(parents=True)
     (path / "pkg" / "tool").mkdir(parents=True)
     return path
@@ -802,7 +802,7 @@ def test_probe_returns_frozen_snapshot_and_removes_private_root(tmp_path: Path):
 
     assert snapshot.toolchain.algorithm == toolchain.TOOLCHAIN_ALGORITHM
     assert snapshot.toolchain.go_relpath == "bin/go"
-    assert snapshot.toolchain.go_version.startswith("go version go1.27.3 ")
+    assert snapshot.toolchain.go_version.startswith("go version go1.27.4 ")
     assert snapshot.toolchain.content_sha256.startswith("sha256:")
     assert not list(private_base.glob(".csk-go-probe-*"))
     assert runner.operation_roots
@@ -818,7 +818,7 @@ def test_tested_go_families_match_the_qualified_release_set() -> None:
 
 @pytest.mark.parametrize(
     ("family", "version"),
-    [("1.26", "1.26.10"), ("1.26", "1.26.11"), ("1.27", "1.27.3"), ("1.27", "1.27.4")],
+    [("1.26", "1.26.11"), ("1.26", "1.26.12"), ("1.27", "1.27.4"), ("1.27", "1.27.5")],
 )
 def test_qualified_new_go_toolchains_are_accepted_under_the_full_lockdown(
     tmp_path: Path,
@@ -853,19 +853,22 @@ def test_qualified_new_go_toolchains_are_accepted_under_the_full_lockdown(
 @pytest.mark.parametrize(
     ("version", "floor"),
     [
-        ("go1.26.9", "1.26.10"),
-        ("go1.27.3", "1.27.3"),
-        ("go1.27.0", "1.27.3"),
-        ("go1.27.2", "1.27.3"),
-        ("go1.27rc1", "1.27.3"),
-        ("go1.26beta1", "1.26.10"),
-        ("go1.27", "1.27.3"),
-        ("go1.27.3rc1", "1.27.3"),
-        ("go1.27.3-devel", "1.27.3"),
-        ("go1.26.10+patched", "1.26.10"),
-        ("go1.27.03", "1.27.3"),
-        ("go1.26.010", "1.26.10"),
-        ("devel go1.27-deadbeef", "1.27.3"),
+        ("go1.26.9", "1.26.11"),
+        ("go1.26.10", "1.26.11"),
+        # The 1.27 floor is the first release with the 2026-11-10 toolchain security fixes.
+        ("go1.27.3", "1.27.4"),
+        ("go1.27.4", "1.27.4"),
+        ("go1.27.0", "1.27.4"),
+        ("go1.27.2", "1.27.4"),
+        ("go1.27rc1", "1.27.4"),
+        ("go1.26beta1", "1.26.11"),
+        ("go1.27", "1.27.4"),
+        ("go1.27.4rc1", "1.27.4"),
+        ("go1.27.4-devel", "1.27.4"),
+        ("go1.26.10+patched", "1.26.11"),
+        ("go1.27.03", "1.27.4"),
+        ("go1.26.010", "1.26.11"),
+        ("devel go1.27-deadbeef", "1.27.4"),
     ],
 )
 def test_insecure_go_release_refuses_before_cache_read_or_build(
@@ -876,7 +879,8 @@ def test_insecure_go_release_refuses_before_cache_read_or_build(
     config, runner, goroot, private_base = _setup(
         tmp_path, version=f"go version {version} {host.goos}/{host.goarch}\n",
     )
-    if version == "go1.27.3":
+    if version == "go1.27.4":
+        # An admitted version contradicted by its VERSION file still refuses.
         (goroot / "VERSION").write_text("go1.26.9\n", encoding="utf-8")
     manager_home = tmp_path / "manager"
     manager_home.mkdir()
@@ -916,8 +920,8 @@ def test_insecure_go_release_refuses_before_cache_read_or_build(
     assert version in detail
     assert str(goroot / "bin" / ("go.exe" if host.windows else "go")) in detail
     assert f"minimum release: {floor}" in detail
-    assert '\nremediation: put Go 1.27.3 or newer first on PATH' in detail
-    assert 'go = "1.27.3"' in detail
+    assert '\nremediation: put Go 1.27.4 or newer first on PATH' in detail
+    assert 'go = "1.27.4"' in detail
     assert "brew upgrade go" in detail
     assert [call[0][1:] for call in runner.calls] == [("telemetry", "off"), ("version",)]
     assert cache_calls == []
@@ -931,19 +935,19 @@ def test_insecure_go_release_refuses_before_cache_read_or_build(
 @pytest.mark.parametrize(
     "metadata,accepted",
     [
-        (b"go1.27.3\n", True),
-        (b"go1.27.3\ntime 2026-10-19T22:20:36Z\n", True),
-        (b"go1.27.3\r\ntime 2026-10-19T22:20:36Z\r\n", True),
+        (b"go1.27.4\n", True),
+        (b"go1.27.4\ntime 2026-11-10T22:20:36Z\n", True),
+        (b"go1.27.4\r\ntime 2026-11-10T22:20:36Z\r\n", True),
         (b"go1.26.9\ntime 2026-10-01T00:00:00Z\n", False),
-        (b"go1.27.4\n", False),
+        (b"go1.27.5\n", False),
         (None, False),
         (b"", False),
-        (b"go1.27.3-custom\n", False),
-        (b"go1.27.3\ngo1.26.9\n", False),
-        (b"go1.27.3\ntime 2026-10-19T22:20:36Z\nextra\n", False),
-        (b"go1.27.3\n\n", False),
-        pytest.param(b"go1.27.3\n" + b"x" * 4096, False, id="oversized"),
-        (b"go1.27.3\n\xff", False),
+        (b"go1.27.4-custom\n", False),
+        (b"go1.27.4\ngo1.26.9\n", False),
+        (b"go1.27.4\ntime 2026-11-10T22:20:36Z\nextra\n", False),
+        (b"go1.27.4\n\n", False),
+        pytest.param(b"go1.27.4\n" + b"x" * 4096, False, id="oversized"),
+        (b"go1.27.4\n\xff", False),
     ],
 )
 def test_goroot_release_evidence_must_agree(
@@ -988,7 +992,7 @@ def test_goroot_release_evidence_must_agree(
             entry(config)
         _assert_code("insecure_go_release", raised)
         assert str(path) in raised.value.detail
-        assert "go1.27.3" in raised.value.detail
+        assert "go1.27.4" in raised.value.detail
         assert "remediation:" in raised.value.detail
         assert [call[0][1:] for call in runner.calls] in [
             [("version",)], [("telemetry", "off"), ("version",)],
@@ -1002,7 +1006,7 @@ def test_goroot_release_evidence_must_agree(
         assert all(not root.exists() for root in runner.operation_roots)
 
 
-@pytest.mark.parametrize("version", ["1.26.9", "1.27rc1", "1.27.3-devel"])
+@pytest.mark.parametrize("version", ["1.26.9", "1.26.10", "1.27.3", "1.27rc1", "1.27.4-devel"])
 def test_insecure_go_preflight_refuses_without_allocating_private_state(
     tmp_path: Path, version: str,
 ) -> None:
@@ -1018,7 +1022,7 @@ def test_insecure_go_preflight_refuses_without_allocating_private_state(
     assert list(private_base.iterdir()) == []
 
 
-@pytest.mark.parametrize("version", ["go1.27.3-devel", "devel go1.27-deadbeef"])
+@pytest.mark.parametrize("version", ["go1.27.4-devel", "devel go1.27-deadbeef"])
 def test_stored_go_version_syntax_stays_strict(version: str) -> None:
     # Probe-specific refusal diagnostics do not admit custom versions as stored identities.
     with pytest.raises(toolchain.ToolchainError) as raised:
@@ -1093,7 +1097,7 @@ def test_newer_go_family_can_be_refused_by_operator_policy(
     _assert_go_path_in_detail(config, raised.value.detail)
     assert ", ".join(toolchain.TESTED_GO_FAMILIES) in raised.value.detail
     assert "remediation:" in raised.value.detail
-    assert 'go = "1.27.3"' in raised.value.detail
+    assert 'go = "1.27.4"' in raised.value.detail
     assert "brew upgrade go" in raised.value.detail
     assert not list(private_base.glob(".csk-go-probe-*"))
 
@@ -1146,10 +1150,10 @@ def test_release_family_fails_closed(
     "payload",
     [
         b"",
-        b"go version go1.27.3 darwin/arm64",
-        b"go version go1.27.3 darwin/arm64\n\n",
-        b"go version go1.27.3\rdarwin/arm64\n",
-        b"go version go1.27.3 darwin/arm64\x00\n",
+        b"go version go1.27.4 darwin/arm64",
+        b"go version go1.27.4 darwin/arm64\n\n",
+        b"go version go1.27.4\rdarwin/arm64\n",
+        b"go version go1.27.4 darwin/arm64\x00\n",
         b"\xff\n",
         b"x" * 4096 + b"\n",
     ],
@@ -1161,7 +1165,7 @@ def test_version_normalization_rejects_malformed_output(payload: bytes):
 
 
 def test_version_normalization_accepts_lf_and_crlf():
-    expected = "go version go1.27.3 darwin/arm64"
+    expected = "go version go1.27.4 darwin/arm64"
     assert toolchain.normalize_go_version(expected.encode() + b"\n") == expected
     assert toolchain.normalize_go_version(expected.encode() + b"\r\n") == expected
 
@@ -1624,13 +1628,13 @@ def test_lf_crlf_mode_and_timestamp_are_identity_non_inputs(tmp_path: Path):
     executable.write_bytes(b"GO")
     lf = toolchain.fingerprint_toolchain(
         root.resolve(),
-        b"go version go1.27.3 darwin/arm64\n",
+        b"go version go1.27.4 darwin/arm64\n",
     )
     executable.chmod(0o555)
     os.utime(executable, (1_893_456_000, 1_893_456_000))
     crlf = toolchain.fingerprint_toolchain(
         root.resolve(),
-        b"go version go1.27.3 darwin/arm64\r\n",
+        b"go version go1.27.4 darwin/arm64\r\n",
     )
     assert lf == crlf
 
@@ -1815,7 +1819,7 @@ def test_tree_mutation_before_close_fails_and_still_deletes_private_state(
     config, _, goroot, _ = _setup(tmp_path)
     session = toolchain.establish_toolchain(config)
     operation_root = session.operation_root
-    (goroot / "VERSION").write_text("go1.27.4\n", encoding="utf-8")
+    (goroot / "VERSION").write_text("go1.27.5\n", encoding="utf-8")
 
     with pytest.raises(toolchain.ToolchainError) as raised:
         session.close()
@@ -1984,7 +1988,7 @@ def test_caller_deadline_overrides_an_unusably_small_operator_value(
     monkeypatch: pytest.MonkeyPatch,
 ):
     goroot = _make_goroot(tmp_path / "trusted-go")
-    stdout = b"go version go1.27.3 %s/%s\n" % (
+    stdout = b"go version go1.27.4 %s/%s\n" % (
         toolchain._native_host().goos.encode("ascii"),
         toolchain._native_host().goarch.encode("ascii"),
     )

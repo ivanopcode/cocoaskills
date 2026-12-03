@@ -1,0 +1,5 @@
+# Profile CLI resources
+
+CIP-0007 and protocol/tool-provisioning.md define a separate schema-10 dependencies.tools surface, two closed catalog namespaces, sealed tool receipts and exposure through a generation. Reuse the candidate's manifest selection, audit and command collision rules. Keep existing Skillfile/global consumers on their current supported schemas. Only a profile consumer which actually publishes the tool opens the new schema.
+
+Reference internal/toolprov/catalog.go at 902bc73f26dff006e8bc9ad940670d4cc89e4633 supplies the four uv 0.13.10 release pins and the curated google-colab-cli 0.8.0/Python 3.12 entry. Local archives must satisfy the same digest as downloaded bytes. Stage privately under the manager, admit only regular archive entries with portable and unambiguous paths, and publish a sealed tree before any profile points to it. No profile supplies a URL, shell command, installer flags or package-index credentials. Tests replace only the built-in artifact pin and vendor executable in an isolated fixture.

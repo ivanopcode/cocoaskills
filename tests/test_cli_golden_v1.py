@@ -92,6 +92,15 @@ def _run_command_copy(
     run_root = Path(os.path.realpath(tmp_path / f"{label}-{command_slug}"))
     shutil.copytree(pristine_root, run_root, symlinks=True)
     repoint_run_copy(run_root, pristine_root)
+    if os.name == "nt":
+        # A copied home inherits the temp directory's DACL (a CI runner's grants
+        # other principals write access) and the token owner, so both CLIs
+        # would replay the untrusted-home path and word it by release. csk
+        # provisions a home it creates; give the fixture that state, which the
+        # plain POSIX mkdir already has.
+        from csk.builds import cache
+
+        cache.provision_manager_home(run_root / "home")
 
     env = base_run_env(run_root)
     for key, value in command.env:
@@ -100,6 +109,71 @@ def _run_command_copy(
         )
     cwd = run_root / command.cwd_rel if command.cwd_rel else run_root
     return run_cli(source_root, render_argv(command, run_root), cwd=cwd, env=env), run_root
+
+
+# Independent expected schema-1 feature delta; every other released byte is still compared.
+_POSTURE_WARNING = (
+    b"warning: security_posture_permissive: set security_posture: hardened in the machine "
+    b"configuration to adopt the hardened defaults after upgrading to configuration schema 2 or newer. "
+    b"Schema 1 rejects that field. You can set audit.mode and audit.registry_policy "
+    b"to strict and list allowed_sources.\n"
+)
+_POSTURE_TEXT = (
+    b"security_posture: permissive (profile)\nhook-trust: A-warning (shipped)\n"
+    b"registry-policy: advisory (profile)\naudit-mode: advisory (profile)\nsource-allowlist: 0 (profile)\n"
+)
+
+
+def _posture_expected_json(released: bytes) -> bytes:
+    assert released.count(b'    "skillfile_present":') == 1
+    rows = [
+        {"gate": "security_posture", "source": "profile", "value": "permissive"},
+        {"gate": "hook-trust", "source": "shipped", "value": "A-warning"},
+        {"gate": "registry-policy", "source": "profile", "value": "advisory"},
+        {"gate": "audit-mode", "source": "profile", "value": "advisory"},
+        {"gate": "source-allowlist", "source": "profile", "value": 0},
+    ]
+    lines = json.dumps(rows, indent=2, sort_keys=True).splitlines()
+    field = '    "security_posture_rows": ' + lines[0] + '\n'
+    field += '\n'.join('    ' + line for line in lines[1:]) + ',\n'
+    return released.replace(b'    "skillfile_present":', field.encode() + b'    "skillfile_present":')
+
+
+def _windows_reader_activation(addition: bytes, fixtures: Path) -> bytes:
+    """Swap the POSIX activation's reader call for the native Windows reader's.
+
+    Only these two lines differ: under Git Bash or Cygwin the hook converts the
+    path for a native Windows reader with cygpath first. The rest stays bound.
+    """
+    head = (
+        b"    local _csk_packet _csk_key _csk_action _csk_notice _csk_bytes _csk_seen\n"
+        b'    _csk_packet="$(@READER@ posix @REVISION@ "$env_file" 2>/dev/null)" || _csk_packet=\n'
+    )
+    assert addition.startswith(head)
+    return (fixtures / "posix-windows-reader.txt").read_bytes() + addition[len(head):]
+
+
+# The Windows expectation for the emitted POSIX hook is checked on every host:
+# the reviewed fixtures, with the reader call swapped as the golden does on
+# Windows, are exactly the block a hook for a native Windows reader emits.
+# Control: a hook for a POSIX reader still emits the plain reviewed block.
+def test_windows_reader_activation_fixture_matches_the_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    from csk import shell_init
+
+    fixtures = PROJECT_ROOT / "tests/fixtures/shell-hook-activation"
+    plain = (fixtures / "posix.txt").read_bytes()
+    windows = _windows_reader_activation(plain, fixtures)
+    monkeypatch.setattr(shell_init, "_reader", lambda _shell: "READER")
+
+    def emitted(native: bool) -> bytes:
+        monkeypatch.setattr(shell_init, "_native_windows_reader", lambda: native)
+        return shell_init.shell_init("zsh").encode()
+
+    def bound(block: bytes) -> bytes:
+        return block.replace(b"@READER@", b"READER").replace(b"@REVISION@", b"A-warning")
+
+    assert emitted(True).count(bound(windows)) == 1 and bound(plain) not in emitted(True)
+    assert emitted(False).count(bound(plain)) == 1 and b"cygpath" not in emitted(False)
 
 
 @pytest.mark.parametrize("slug", _command_ids())
@@ -135,6 +209,53 @@ def test_cli_v1_golden_byte_identical(
             b"                        flag or 'auto' selects the standard Windows agent pipe\n"
             b"                        (env: CSK_BUILD_SSH_AGENT)\n"
         )
+        assert released.stdout.count(old) == 1
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=released.stdout.replace(old, new),
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+
+    if slug in {"shell-init-zsh", "shell-init-powershell"}:
+        # Bind only the new activation block to its reviewed bytes. The rest of
+        # each emitted hook, including its prompt and global behavior, stays frozen.
+        from dataclasses import replace
+        from csk.terminal import shell_word
+
+        shell = "posix" if slug == "shell-init-zsh" else "powershell"
+        helper = (PROJECT_ROOT / "src/csk/shell_hook_reader.py").resolve()
+        python = Path(sys.executable).absolute()
+        if shell == "powershell":
+            reader = "'" + str(python).replace("'", "''") + "' -I '" + str(helper).replace("'", "''") + "'"
+            old_start, old_end = b"    $env:CSK_OLD_PATH = $env:PATH", b"    $env:CSK_ACTIVE_ENV = $envFile\n"
+            old_test = b"    if (Test-Path $candidate) { $envFile = $candidate; break }"
+            assert released.stdout.count(old_test) == 1
+            released = replace(released, stdout=released.stdout.replace(old_test, old_test.replace(
+                b"Test-Path $candidate", b"Test-Path -LiteralPath $candidate -PathType Leaf")))
+        else:
+            shell_test = b'case "$SHELL" in\n  *zsh*)\n'
+            assert released.stdout.count(shell_test) == 1
+            released = replace(released, stdout=released.stdout.replace(shell_test, b'case "${ZSH_VERSION:+zsh}" in\n  zsh)\n'))
+            registration = b"    add-zsh-hook chpwd _csk_auto_env 2>/dev/null || true\n"
+            assert released.stdout.count(registration) == 1
+            released = replace(released, stdout=released.stdout.replace(registration, registration +
+                b"    add-zsh-hook -d precmd _csk_auto_env 2>/dev/null || true\n"
+                b"    add-zsh-hook precmd _csk_auto_env 2>/dev/null || true\n"))
+            reader = f"{shell_word(python.as_posix())} -I {shell_word(helper.as_posix())}"
+            old_start, old_end = b'    CSK_OLD_PATH="$PATH"', b'    . "$env_file"\n'
+        start = released.stdout.index(old_start)
+        end = released.stdout.index(old_end, start) + len(old_end)
+        fixtures = PROJECT_ROOT / "tests/fixtures/shell-hook-activation"
+        addition = (fixtures / f"{shell}.txt").read_bytes()
+        if shell == "posix" and os.name == "nt":
+            addition = _windows_reader_activation(addition, fixtures)
+        addition = addition.replace(b"@READER@", os.fsencode(reader)).replace(b"@REVISION@", b"A-warning")
+        released = replace(released, stdout=released.stdout[:start] + addition + released.stdout[end:])
+
+    if slug == "status-help":
+        # Only the attestation flag's compatibility note changes; the complete surrounding help stays exact.
+        old = b"  --attest    re-check installed skills against trusted audit registries\n"
+        new = old + b"              (incompatible with --json and --check)\n"
         assert released.stdout.count(old) == 1
         released = CLIOutput(
             exit_code=released.exit_code, stdout=released.stdout.replace(old, new),
@@ -200,6 +321,29 @@ def test_cli_v1_golden_byte_identical(
             terminal_width=released.terminal_width,
         )
 
+    if slug in {"bare", "help", "bootstrap-help"}:
+        # Optional bootstrap changes exactly these released help lines.
+        replacements = (
+            [(b"Create global config (interactive, or scripted with\n                        flags).",
+              b"Create the optional machine config."),
+             (b"csk bootstrap          create ~/.cocoaskills/config.json",
+              b"csk bootstrap          optionally create ~/.cocoaskills/config.json")]
+            if slug != "bootstrap-help" else
+            [(b"Asks for machine-level settings: skills_root, preferred_locale, and default_agents. "
+              b"Shell profile changes are not required. Flags override the prompts; "
+              b"--non-interactive disables prompting entirely.",
+              b"csk runs with in-memory defaults until a command writes machine settings. "
+              b"Use bootstrap to save them explicitly. The default skills root is the "
+              b"skills directory beside config.json."),
+             (b"never prompt; fail instead", b"accepted for compatibility; bootstrap never prompts")]
+        )
+        expected_stdout = released.stdout
+        for old_line, new_line in replacements:
+            assert expected_stdout.count(old_line) == 1
+            expected_stdout = expected_stdout.replace(old_line, new_line)
+        released = CLIOutput(exit_code=released.exit_code, stdout=expected_stdout, stderr=released.stderr,
+                             version=released.version, terminal_width=released.terminal_width)
+
     if slug in {"bare", "help", "init-help"}:
         # Only the declared init policy changes; all other help bytes remain
         # compared to the immutable release under the same interpreter.
@@ -233,10 +377,28 @@ def test_cli_v1_golden_byte_identical(
                 skill_help,
                 b"    ignore-mode         Show or migrate project-local ignore placement.\n" + skill_help,
             )
+            # The cache command adds exactly one choice and help line.
+            assert expected_stdout.count(b"status,gc,add") == 2
+            expected_stdout = expected_stdout.replace(b"status,gc,add", b"status,gc,cache,add")
+            add_line = b"    add                 "
+            assert expected_stdout.count(add_line) == 1
+            expected_stdout = expected_stdout.replace(
+                add_line, b"    cache               Manage cached snapshots.\n" + add_line,
+            )
         released = CLIOutput(
             exit_code=released.exit_code, stdout=expected_stdout,
             stderr=released.stderr, version=released.version,
             terminal_width=released.terminal_width,
+        )
+    if slug in {"status-alias", "status-bare", "status-all", "status-check", "status-json", "config-show", "audit-alias"}:
+        stdout = released.stdout
+        if slug == "status-json":
+            stdout = _posture_expected_json(stdout)
+        elif slug.startswith("status-"):
+            stdout = _POSTURE_TEXT + stdout
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=stdout, stderr=_POSTURE_WARNING + released.stderr,
+            version=released.version, terminal_width=released.terminal_width,
         )
     if slug == "init-empty":
         # Outside-Git init now refuses without writing either policy or manifest;
@@ -611,6 +773,7 @@ def test_status_json_golden_rejects_one_byte_product_drift_at_alternate_width(
             released.stdout, root=str(released_root), version=released.version
         )
     )
+    released_bytes = _posture_expected_json(released_bytes)
     assert len(candidate_bytes) == len(released_bytes) + 1
     assert candidate_bytes == released_bytes.replace(
         b'"alias": "demo"', b'"alias": "demox"', 1

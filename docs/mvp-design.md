@@ -333,7 +333,7 @@ Command behavior:
 
 | Command | Behavior |
 | --- | --- |
-| `bootstrap` | Interactively creates global config, preferred locale, and default agents. `--if-missing` supports idempotent repository automation without overwriting existing machine config. Shell profile activation is not required. |
+| `bootstrap` | Optionally saves machine configuration with explicit settings or built-in defaults. `--if-missing` supports idempotent repository automation without overwriting existing machine config. Shell profile activation is not required. |
 | `install` | Applies `Skillfile.json` using current local git refs. It does not fetch. |
 | `install <alias>` | Installs one configured project. |
 | `install .` / `install /path/to/project` | Finds `Skillfile.json` in or above the target directory, computes a checkout alias, updates global config for that checkout, then installs that checkout. |
