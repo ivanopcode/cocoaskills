@@ -65,6 +65,9 @@ class GcStats:
     consumers_pruned: int = 0
     warnings: list[str] = field(default_factory=list)
     snapshot_sweep_complete: bool = False
+    # An entry gc tried to inspect or remove raised an error. Retention by
+    # documented policy (uncertain references or boundaries) is only a warning.
+    cleanup_failed: bool = False
 
 
 @dataclass
@@ -150,10 +153,12 @@ def _collect_locked(
     if alive != known:
         consumers.replace_consumers(csk_home, alive)
 
+    failures: list[str] = []
     runtime_removed, runtime_warnings = _collect_runtime_entries(
         csk_home,
         references.runtime,
         guard=guard,
+        failures=failures,
     )
     stats.runtime_removed = runtime_removed
     stats.warnings.extend(runtime_warnings)
@@ -168,7 +173,7 @@ def _collect_locked(
             report, stats.snapshot_sweep_complete = retention.collect(
                 csk_home, references.snapshots, references.commits, [],
                 guard=guard, policy=retention.Policy(), now_ns=int(timestamp * retention.SECOND),
-                dry_run=False,
+                dry_run=False, failures=failures,
             )
             stats.snapshots_removed = sum(row["removed"] is True for row in report.entries)
             stats.warnings.extend(report.warnings)
@@ -195,6 +200,7 @@ def _collect_locked(
         stats.warnings.append(
             f"external build cache retained because collection could not prove its boundary: {exc}"
         )
+    stats.cleanup_failed = bool(failures)
     return stats
 
 
@@ -610,14 +616,17 @@ def _collect_runtime_entries(
     csk_home: Path,
     referenced: set[tuple[str, str]],
     *, guard: _GcLockWitness,
+    failures: list[str] | None = None,
 ) -> tuple[int, list[str]]:
+    failures = [] if failures is None else failures
     runtime_root = csk_home / "runtime"
     try:
         root_info = runtime_root.lstat()
     except FileNotFoundError:
         return 0, []
     except OSError as exc:
-        return 0, [f"runtime store retained: {exc}"]
+        failures.append(f"runtime store retained: {exc}")
+        return 0, [failures[-1]]
     if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
         return 0, [f"runtime store retained because it is not a real directory: {runtime_root}"]
     removed = 0
@@ -627,6 +636,7 @@ def _collect_runtime_entries(
             skill_info = skill_dir.lstat()
         except OSError as exc:
             warnings.append(f"runtime entry retained at {skill_dir}: {exc}")
+            failures.append(warnings[-1])
             continue
         if stat.S_ISLNK(skill_info.st_mode) or not stat.S_ISDIR(skill_info.st_mode):
             warnings.append(f"runtime entry retained because it is not a real directory: {skill_dir}")
@@ -639,6 +649,7 @@ def _collect_runtime_entries(
                 commit_info = commit_dir.lstat()
             except OSError as exc:
                 warnings.append(f"runtime generation retained at {commit_dir}: {exc}")
+                failures.append(warnings[-1])
                 continue
             if stat.S_ISLNK(commit_info.st_mode) or not stat.S_ISDIR(
                 commit_info.st_mode
@@ -650,8 +661,13 @@ def _collect_runtime_entries(
             if (skill_dir.name, commit_dir.name) not in referenced:
                 try:
                     published_trees.validate_legacy_runtime(commit_dir, home=csk_home)
-                except (published_trees.RuntimeTreeModified, published_trees.RuntimeInventoryUnavailable) as exc:
+                except published_trees.RuntimeTreeModified as exc:
+                    # A modified tree is retained by policy.
                     warnings.append(str(exc))
+                    continue
+                except published_trees.RuntimeInventoryUnavailable as exc:
+                    warnings.append(str(exc))
+                    failures.append(str(exc))
                     continue
                 # Rename the live generation first. The engine journals owner-write
                 # restoration on its private tomb, including interrupted cleanup.

@@ -312,8 +312,15 @@ def _prune_metadata(directory: Path) -> None:
 
 def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
             uncertainties: list[str], *, guard: HomeLockWitness, policy: Policy, now_ns: int,
-            dry_run: bool) -> tuple[Report, bool]:
-    """Caller holds the home lock; read the full inventory before any removal."""
+            dry_run: bool, failures: list[str] | None = None) -> tuple[Report, bool]:
+    """Caller holds the home lock; read the full inventory before any removal.
+
+    ``failures`` collects errors raised while reading the store or removing an
+    entry. Retention by policy (uncertain references, protected entries) is
+    reported as a warning only and is not a failure.
+    """
+    if failures is None:
+        failures = []
     guard.assert_held()
     root = home / snapshot.CACHE_DIRNAME
     report = Report(dry_run, {
@@ -328,6 +335,7 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
         leftovers = sorted(p for p in root.iterdir() if snapshot.REMOVAL_TOMB.fullmatch(p.name))
     except (OSError, ValueError) as exc:
         report.warnings.append(str(exc))
+        failures.append(str(exc))
         return report, False
     entries, warnings = snapshot.iter_snapshot_entries(home)
     report.warnings.extend(warnings)
@@ -358,6 +366,7 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
             inventory.append(entry)
         except (OSError, ValueError) as exc:
             report.warnings.append(str(exc))
+            failures.append(str(exc))
             ok = False
 
     certain = not uncertainties
@@ -370,6 +379,7 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
             except (OSError, ValueError) as exc:
                 ok = False
                 report.warnings.append(str(exc))
+                failures.append(str(exc))
     for entry, reason in decisions(inventory, certain, now_ns, policy):
         remove = reason == "unreachable"
         removed = False
@@ -392,6 +402,7 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
                 _prune_empty(item.commit_dir, root)
             except (OSError, ValueError) as exc:
                 report.warnings.append(str(exc))
+                failures.append(str(exc))
                 ok = False
         seconds, nanos = divmod(entry.used_ns, SECOND)
         iso = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")

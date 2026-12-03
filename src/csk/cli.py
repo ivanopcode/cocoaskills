@@ -1283,7 +1283,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         )
         for warning in stats.warnings:
             print(f"gc: warning: {terminal_text(warning)}", file=sys.stderr)
-        return EXIT_OK if stats.snapshot_sweep_complete else EXIT_PARTIAL_FAIL
+        return EXIT_PARTIAL_FAIL if stats.cleanup_failed else EXIT_OK
 
     if args.command in {"install", "update", "upgrade"}:
         dry_run_operation = (

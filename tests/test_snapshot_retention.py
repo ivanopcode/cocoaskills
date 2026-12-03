@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
@@ -603,7 +604,8 @@ def test_cli_snapshot_reference_status(cfg, monkeypatch, capsys, fault):
     for command in (["cache", "prune", "--json", "--dry-run"], ["cache", "prune", "--json"], ["gc"]):
         with monkeypatch.context() as patch:
             patch.setattr(Path, "lstat", observe)
-            assert cli.main(command) == 1
+            # Y2: cache prune exits 1 for an uncertain reference set; gc retains by policy and exits 0.
+            assert cli.main(command) == (0 if command == ["gc"] else 1)
         output = capsys.readouterr()
         if command[0] == "cache":
             report = json.loads(output.out)
@@ -644,7 +646,8 @@ def test_refused_snapshot_still_ranks_and_reports(cfg, monkeypatch, capsys):
     assert not earlier.exists() and latest.is_dir()
 
     for cmd in (["cache", "prune", "--json"], ["gc"]):
-        assert cli.main(cmd) == 1
+        # Y2: gc reports a protected entry as a warning and exits 0; cache prune keeps exit 1.
+        assert cli.main(cmd) == (0 if cmd == ["gc"] else 1)
         output = capsys.readouterr()
         if cmd[0] == "cache":
             result = json.loads(output.out)
@@ -681,3 +684,71 @@ def test_report_outer_snapshot_containing_reference(cfg):
         assert nested.is_dir() and latest.is_dir()
         clean, ok = plan(set(), retention.Policy())
         assert ok and clean.entries[0]["removed"] and not latest.exists()
+
+
+# Y2: csk gc exits 1 only when cleanup actually failed: an error while reading the snapshot store
+# inventory or while removing an entry. The warning names the cause and the entry stays. Control:
+# the same unreachable snapshot without the fault is removed with exit 0.
+@pytest.mark.parametrize("fault", ["remove", "inventory", None])
+def test_gc_exits_one_only_when_cleanup_fails(cfg, monkeypatch, capsys, fault):
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    tree = _snap(cfg.path.parent)
+
+    def broken(*args, **kwargs):
+        raise OSError(f"injected {fault} failure")
+
+    if fault == "remove":
+        monkeypatch.setattr(retention, "_detach", broken)
+    elif fault == "inventory":
+        monkeypatch.setattr(retention, "_sizes", broken)
+    code = cli.main(["gc"])
+    err = capsys.readouterr().err
+    if fault is None:
+        assert code == 0 and not tree.exists()
+        return
+    assert code == 1
+    assert f"gc: warning: injected {fault} failure" in err
+    assert tree.is_dir() and (tree / "payload").read_bytes() == b"abc"
+
+
+# Y2: retention by documented policy is not a failure. With a manager home writable by its group,
+# gc keeps the build cache with a warning and exits 0, as 0.24.1 did; nothing is removed from it.
+def test_gc_policy_retention_of_group_writable_home_exits_zero(cfg, monkeypatch, capsys):
+    if os.name != "posix":
+        pytest.skip("POSIX permission bits")
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    home = cfg.path.parent
+    mode = stat.S_IMODE(home.stat().st_mode)
+    home.chmod(mode | stat.S_IWGRP)
+    try:
+        code = cli.main(["gc"])
+    finally:
+        home.chmod(mode)
+    err = capsys.readouterr().err
+    assert "gc: warning:" in err and "retained" in err
+    assert code == 0, err
+
+
+# Y2 runtime: an unreferenced runtime generation whose inventory cannot be read is a cleanup failure
+# (exit 1); a generation retained because its tree was modified is retention by policy (exit 0).
+# Both keep the generation in place. Limit: the classification is injected at the validator.
+@pytest.mark.parametrize(("fault", "expected"), [("unavailable", 1), ("modified", 0)])
+def test_gc_runtime_failure_versus_policy_retention(cfg, monkeypatch, capsys, fault, expected):
+    from csk import published_trees
+
+    monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
+    generation = cfg.path.parent / "runtime" / "tool" / SHA
+    generation.mkdir(parents=True)
+    (generation / "bin").write_bytes(b"#!/bin/sh\n")
+    error = (published_trees.RuntimeInventoryUnavailable if fault == "unavailable"
+             else published_trees.RuntimeTreeModified)
+
+    def refuse(*args, **kwargs):
+        raise error(f"injected runtime {fault}")
+
+    monkeypatch.setattr(published_trees, "validate_legacy_runtime", refuse)
+    code = cli.main(["gc"])
+    err = capsys.readouterr().err
+    assert code == expected, err
+    assert f"gc: warning: injected runtime {fault}" in err
+    assert (generation / "bin").read_bytes() == b"#!/bin/sh\n"
