@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -118,21 +119,45 @@ def test_reservation_failure_before_start(launch, monkeypatch):
         assert not state(db, "active")
 
 
-# A live process that exceeds the frame budget is refused while still running.
-def test_headless_output_bound(tmp_path, monkeypatch):
+# POSIX refuses overflow while the child is live. An unsupported transport leaves the pipes untouched.
+@pytest.mark.parametrize("pipe_platform", ["posix", "nt"] if os.name == "posix" else [os.name])
+def test_headless_output_bound(tmp_path, monkeypatch, pipe_platform):
     import subprocess
+    from unittest.mock import Mock
     from csk import station_pipes
     from csk.station_store import StationError
+
+    if pipe_platform != os.name:
+        platform_os = Mock(wraps=os)
+        platform_os.name = pipe_platform
+        monkeypatch.setattr(station_pipes, "os", platform_os)
     monkeypatch.setattr(station_pipes, "MAX_RECEIPT", 2048)
-    with subprocess.Popen([sys.executable, "-I", "-c",
-            "import sys,time; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'x'*4096); sys.stdout.buffer.flush(); time.sleep(20)"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=tmp_path) as child:
+    program = """
+import sys, time
+payload = sys.stdin.buffer.read()
+if payload == b'control':
+    sys.stdout.buffer.write(payload)
+else:
+    sys.stdout.buffer.write(b'x' * 4096)
+    sys.stdout.buffer.flush()
+    time.sleep(20)
+"""
+    with subprocess.Popen([sys.executable, "-I", "-c", program],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=tmp_path) as child:
         try:
-            with pytest.raises(StationError, match="station_result_oversize"):
-                station_pipes.exchange_turn(child, b"synthetic")
-            assert child.poll() is None
+            if pipe_platform == "posix":
+                with pytest.raises(StationError, match="^station_result_oversize$"):
+                    station_pipes.exchange_turn(child, b"synthetic")
+                assert child.poll() is None
+            else:
+                with pytest.raises(StationError, match="^station_named_pipe_unsupported$"):
+                    station_pipes.exchange_turn(child, b"synthetic")
+                assert child.poll() is None
+                stdout, _ = child.communicate(b"control", timeout=5)
+                assert child.returncode == 0 and stdout == b"control"
         finally:
-            child.terminate()
+            if child.poll() is None:
+                child.terminate()
             child.wait(timeout=3)
 
 

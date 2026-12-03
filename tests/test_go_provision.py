@@ -623,7 +623,7 @@ def test_windows_selection_never_needs_geteuid(tmp_path, monkeypatch, selection)
     monkeypatch.setattr(provision, "_download", lambda *_: pytest.fail("Windows selection requested a download"))
     monkeypatch.setattr(provision.sys, "platform", "win32")
     monkeypatch.setattr(provision.platform, "machine", lambda: "AMD64")
-    monkeypatch.delattr(os, "geteuid")
+    monkeypatch.delattr(os, "geteuid", raising=False)  # Already absent on native Windows.
     windows_os = SimpleNamespace(**{key: getattr(os, key) for key in dir(os) if not key.startswith("__")})
     windows_os.name = "nt"
     assert not hasattr(windows_os, "geteuid")

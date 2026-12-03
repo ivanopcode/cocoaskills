@@ -8,6 +8,8 @@
 # The snapshot retention vectors are digest-pinned bytes; a CRLF checkout
 # changes their sha256 on Windows.
 tests/fixtures/snapshot-retention.json text eol=lf
+# Machine configuration schema cases are verified against their original SHA-256.
+tests/fixtures/agent_config/*/*.json -text
 CHANGELOG.md merge=union
 LOGBOOK.md merge=union
 # Native MCP config fixtures are golden byte inputs; CRLF conversion would
