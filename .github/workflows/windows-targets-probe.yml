@@ -1,0 +1,94 @@
+name: Windows candidate regression probe
+
+on:
+  push:
+    branches: [probe/csk-0250-windows-targets-r1]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-targets:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+          cache: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          allow-prereleases: true
+          cache: ""
+      - name: Check out the candidate using the runner's checkout settings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $candidate = git rev-parse --verify "$($env:GITHUB_SHA)^"
+          $parents = git show -s '--format=%P' $env:GITHUB_SHA
+          if ($parents -cne $candidate) { throw 'The diagnostic commit must have exactly one parent.' }
+          $files = @(git diff --name-only $candidate $env:GITHUB_SHA)
+          if ($files.Count -ne 1 -or $files[0] -cne '.github/workflows/windows-targets-probe.yml') {
+            throw 'The diagnostic commit must add only its workflow to the candidate.'
+          }
+
+          $root = Join-Path $env:RUNNER_TEMP ('wt-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $source = Join-Path $root 'src'
+          git clone --quiet --no-hardlinks --no-checkout -- $env:GITHUB_WORKSPACE $source
+          git -C $source checkout --quiet --detach $candidate
+          if ((git -C $source rev-parse HEAD) -cne $candidate) { throw 'Candidate checkout mismatch.' }
+          $fixtures = 'tests/fixtures/agent_config'
+          $initial = @(git ls-files --eol -- $fixtures)
+          $checked = @(git -C $source ls-files --eol -- $fixtures)
+          if (!$initial.Count -or (Compare-Object $initial $checked)) { throw 'Checkout line endings differ.' }
+          $tree = git -C $source rev-parse 'HEAD^{tree}'
+          Write-Output "Testing candidate $candidate (tree $tree)"
+          "Candidate $candidate (tree $tree)" >> $env:GITHUB_STEP_SUMMARY
+          "PROBE_ROOT=$root" >> $env:GITHUB_ENV
+      - name: Install and run the five Windows core files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = $env:PROBE_ROOT
+          Set-Location (Join-Path $root 'src')
+          $paths = @{
+            HOME='home'; USERPROFILE='home'; APPDATA='roaming'; LOCALAPPDATA='local';
+            TMP='tmp'; TEMP='tmp'; TMPDIR='tmp'; XDG_CACHE_HOME='cache';
+            XDG_CONFIG_HOME='config'; XDG_DATA_HOME='data'; XDG_STATE_HOME='state';
+            PIP_CACHE_DIR='pip'; UV_CACHE_DIR='uv'; GOCACHE='go-cache';
+            GOPATH='go-path'; GOMODCACHE='go-mod'
+          }
+          foreach ($entry in $paths.GetEnumerator()) {
+            $path = Join-Path $root $entry.Value
+            [System.IO.Directory]::CreateDirectory($path) | Out-Null
+            [Environment]::SetEnvironmentVariable($entry.Key, $path)
+          }
+          $env:GIT_CONFIG_GLOBAL = Join-Path $env:HOME '.gitconfig'
+          git config --global user.email ci@example.com
+          git config --global user.name CI
+          git config --global init.defaultBranch main
+          git config --global core.autocrlf false
+          git config --global core.symlinks false
+          $env:VIRTUAL_ENV = Join-Path $root 'venv'
+          python -m venv $env:VIRTUAL_ENV
+          $env:PATH = (Join-Path $env:VIRTUAL_ENV 'Scripts') + ';' + $env:PATH
+          python -m pip install --upgrade pip
+          python -m pip install '.[dev]'
+          $targets = @(
+            'tests/test_agents_machine.py'
+            'tests/test_terminal_cli_guard.py'
+            'tests/test_go_provision.py'
+            'tests/test_station_receipts.py'
+            'tests/test_unified_source_posture.py'
+          )
+          $temp = Join-Path $root 'pytest'
+          $cache = Join-Path $root 'pytest-cache'
+          python -m pytest -v -n 4 --dist=loadfile "--basetemp=$temp" -o "cache_dir=$cache" @targets
