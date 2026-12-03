@@ -25,7 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the refusal names the exact store entry to move away. `CSK_NO_AUTO_TOOLCHAIN`
   accepts `1`, `true`, `yes` or `on` to disable downloads and `0`, `false`, `no`,
   `off` or an empty value to allow them; other values are refused. A `GOROOT` or
-  `CSK_GO` that names csk's own stored Go selects that copy.
+  `CSK_GO` that names csk's own stored Go selects that copy. A slow download
+  keeps going for up to an hour; one that receives no data for 30 seconds or
+  runs longer fails with `toolchain_download_timeout`, separate from the 256 MiB
+  size limit.
 
 - csk can initialize, install and inspect projects before creating a machine configuration.
   Configuration writes create a validated schema-1 file on first use. The optional

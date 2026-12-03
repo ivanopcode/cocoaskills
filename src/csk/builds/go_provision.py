@@ -14,6 +14,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -36,7 +37,10 @@ RECEIPT = ".csk-tool-receipt.json"
 MAX_ARCHIVE = 256 << 20
 MAX_EXPANDED = 2 << 30
 MAX_ENTRIES = 100_000
-DOWNLOAD_TIMEOUT = 180
+# The overall ceiling admits the ~70 MB archive at about 160 kbit/s; a link that
+# delivers nothing for STALL_TIMEOUT seconds fails sooner, as a stall.
+DOWNLOAD_TIMEOUT = 3600
+STALL_TIMEOUT = 30
 HOST_ROOTS = (
     Path("/opt/homebrew/opt/go/libexec"),
     Path("/usr/local/go"),
@@ -87,21 +91,50 @@ class _OfficialRedirect(urllib.request.HTTPRedirectHandler):
         return urllib.request.Request(newurl)
 
 
+class DownloadTimeout(OSError):
+    """The pinned archive stalled or did not finish in time; nothing was published."""
+
+
+_TIMEOUT_REMEDY = "retry on a faster connection, or select Go with CSK_GO or GOROOT"
+
+
+def _stalled() -> DownloadTimeout:
+    return DownloadTimeout(
+        f"toolchain download stalled: no data received for {STALL_TIMEOUT} s; {_TIMEOUT_REMEDY}"
+    )
+
+
 def _download(pin: Pin, output: BinaryIO) -> None:
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), _OfficialRedirect()
     )
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT
     size = 0
-    with opener.open(pin.url, timeout=20) as response:
-        length = response.headers.get("Content-Length")
-        for chunk in iter(lambda: response.read(1 << 20), b""):
-            size += len(chunk)
-            if size > MAX_ARCHIVE or time.monotonic() > deadline:
-                raise ValueError("toolchain archive exceeds download limit")
-            output.write(chunk)
-        if length is not None and size != int(length):
-            raise ValueError("incomplete toolchain download")
+    try:
+        # The socket timeout bounds every connect and receive; read1 performs at most
+        # one receive, so a peer that sends nothing for STALL_TIMEOUT seconds fails here.
+        with opener.open(pin.url, timeout=STALL_TIMEOUT) as response:
+            length = response.headers.get("Content-Length")
+            for chunk in iter(lambda: response.read1(64 << 10), b""):
+                size += len(chunk)
+                if size > MAX_ARCHIVE:
+                    raise ValueError(
+                        f"toolchain archive exceeds the size limit of {MAX_ARCHIVE} bytes"
+                    )
+                if time.monotonic() > deadline:
+                    raise DownloadTimeout(
+                        f"toolchain download did not finish within {DOWNLOAD_TIMEOUT} s; "
+                        f"{_TIMEOUT_REMEDY}"
+                    )
+                output.write(chunk)
+    except TimeoutError as exc:
+        raise _stalled() from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise _stalled() from exc
+        raise
+    if length is not None and size != int(length):
+        raise ValueError("incomplete toolchain download")
 
 
 def _regular(path: Path, *, mode: int | None = None) -> os.stat_result:
@@ -557,6 +590,8 @@ def select(home: Path, *, allow_download: bool) -> tuple[Path, bool]:
         wait = None if os.environ.get("CSK_LOCK_TIMEOUT") else DOWNLOAD_TIMEOUT + 120
         with locking.ManagerHomeLock(home, timeout=wait) as guard:
             return _publish(physical, home, pin, guard), True
+    except DownloadTimeout as exc:
+        raise toolchain.ToolchainError("toolchain_download_timeout", str(exc)) from exc
     except (
         OSError,
         ValueError,

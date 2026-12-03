@@ -1465,7 +1465,11 @@ On macOS and Linux (amd64 and arm64), csk can download the official Go 1.27.4
 archive after checking the explicit selection, the validated stored toolchain and
 the compatible installation at each of these fixed roots in order:
 `/opt/homebrew/opt/go/libexec`, `/usr/local/go`, `/usr/lib/go`, `/usr/local/opt/go/libexec`. It verifies
-the entire archive digest before extraction. The manager publishes the toolchain at
+the entire archive digest before extraction. A download that receives no data for 30
+seconds, or does not finish within an hour (enough for the archive at about 160 kbit/s),
+refuses with `toolchain_download_timeout`; an archive larger than 256 MiB refuses with
+`toolchain_provisioning_failed`. Nothing is published, and the next run starts the
+download again. The manager publishes the toolchain at
 `<csk-home>/tools/store/go/1.27.4/<os>-<arch>/go` alongside a private csk receipt.
 `CSK_NO_AUTO_TOOLCHAIN` set to `1`, `true`, `yes` or `on` (case-insensitive, surrounding
 blanks ignored) disables the download and still allows a validated stored installation or

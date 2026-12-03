@@ -191,15 +191,24 @@ def test_shared_write_home_refuses_before_transfer(offline, bit):
 
 
 class FakeResponse:
+    """A response whose single receives return the given chunks; an exception chunk is raised."""
+
     def __init__(self, chunks, *, length=None, clock=None, step=0.0):
         self.chunks = list(chunks)
         self.headers = {} if length is None else {"Content-Length": str(length)}
         self.clock, self.step = clock, step
 
-    def read(self, _size):
+    def read1(self, size):
+        assert 0 < size <= 64 << 10
         if self.clock is not None:
             self.clock[0] += self.step
-        return self.chunks.pop(0) if self.chunks else b""
+        chunk = self.chunks.pop(0) if self.chunks else b""
+        if isinstance(chunk, BaseException):
+            raise chunk
+        return chunk
+
+    def read(self, _size):
+        raise AssertionError("a buffered read can wait across many receives; the transport must use read1")
 
     def __enter__(self):
         return self
@@ -249,7 +258,8 @@ def test_transport_disables_proxies_and_pins_redirects(transport, monkeypatch):
     proxies = [handler for handler in opened["handlers"] if isinstance(handler, urllib.request.ProxyHandler)]
     assert len(proxies) == 1 and proxies[0].proxies == {}
     assert sum(isinstance(handler, provision._OfficialRedirect) for handler in opened["handlers"]) == 1
-    assert opened["url"] == "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz" and opened["timeout"] == 20
+    assert opened["url"] == "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz"
+    assert opened["timeout"] == provision.STALL_TIMEOUT == 30
 
 
 # Only the same archive name below https://dl.google.com/go/ is a valid redirect target; another host,
@@ -281,8 +291,9 @@ def test_transport_size_cap(transport, monkeypatch):
     monkeypatch.setattr(provision, "MAX_ARCHIVE", 10)
     respond(FakeResponse([b"x" * 6, b"x" * 5, b"x"]))
     output = io.BytesIO()
-    with pytest.raises(ValueError, match="exceeds download limit"):
+    with pytest.raises(ValueError, match="exceeds the size limit of 10 bytes") as exc:
         download(TRANSPORT_PIN, output)
+    assert not isinstance(exc.value, provision.DownloadTimeout)
     assert output.getvalue() == b"x" * 6
     respond(FakeResponse([b"x" * 6, b"x" * 4]))
     output = io.BytesIO()
@@ -305,10 +316,10 @@ def test_transport_content_length(transport, chunks, length):
         download(TRANSPORT_PIN, output)
 
 
-# The overall transfer deadline refuses once the clock passes DOWNLOAD_TIMEOUT between reads, and a
-# transfer that ends inside it succeeds. The clock is the module's own monotonic source, faked here.
+# The overall ceiling refuses as a timeout, not as a size problem, once the clock passes
+# DOWNLOAD_TIMEOUT, and a transfer that ends inside it succeeds. The module clock is faked.
 @pytest.mark.parametrize(("step", "refused"), [(4.0, True), (3.0, False)])
-def test_transport_deadline(transport, monkeypatch, step, refused):
+def test_transport_overall_ceiling(transport, monkeypatch, step, refused):
     from types import SimpleNamespace
 
     download, respond, _ = transport
@@ -318,12 +329,65 @@ def test_transport_deadline(transport, monkeypatch, step, refused):
     respond(FakeResponse([b"a", b"b", b"c"], clock=clock, step=step))
     output = io.BytesIO()
     if refused:
-        with pytest.raises(ValueError, match="exceeds download limit"):
+        with pytest.raises(provision.DownloadTimeout, match="did not finish within 10 s"):
             download(TRANSPORT_PIN, output)
         assert output.getvalue() == b"ab"
     else:
         download(TRANSPORT_PIN, output)
         assert output.getvalue() == b"abc"
+
+
+# A slow link that keeps delivering bytes provisions: 60 receives 25 s apart take 25 minutes, far
+# beyond the former 180 s budget, yet stay under the overall ceiling and never stall.
+def test_transport_trickle_within_ceiling_succeeds(transport, monkeypatch):
+    from types import SimpleNamespace
+
+    download, respond, _ = transport
+    clock = [0.0]
+    monkeypatch.setattr(provision, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    assert provision.STALL_TIMEOUT > 25 and provision.DOWNLOAD_TIMEOUT >= 3600
+    respond(FakeResponse([b"x"] * 60, length=60, clock=clock, step=25.0))
+    output = io.BytesIO()
+    download(TRANSPORT_PIN, output)
+    assert output.getvalue() == b"x" * 60 and clock[0] > 180
+
+
+# A receive that times out (no bytes for STALL_TIMEOUT seconds), during the body or while connecting,
+# refuses as a stall with its own message; through selection it is toolchain_download_timeout and
+# publishes nothing, while an unrelated network error keeps toolchain_provisioning_failed.
+@pytest.mark.parametrize("where", ["body", "connect", "other-error"])
+def test_transport_stall_is_a_distinct_timeout(transport, offline, monkeypatch, where):
+    import urllib.error
+
+    download, respond, opened = transport
+    home, pin, _, _ = offline
+    if where == "body":
+        respond(FakeResponse([b"partial", TimeoutError("timed out")]))
+    else:
+        reason = TimeoutError("timed out") if where == "connect" else ConnectionRefusedError("refused")
+
+        def failing_opener(*handlers):
+            class Opener:
+                def open(self, url, timeout=None):
+                    raise urllib.error.URLError(reason)
+            return Opener()
+
+        monkeypatch.setattr(provision.urllib.request, "build_opener", failing_opener)
+    if where != "other-error":
+        with pytest.raises(provision.DownloadTimeout, match="stalled: no data received for 30 s"):
+            download(TRANSPORT_PIN, io.BytesIO())
+    if where == "body":
+        respond(FakeResponse([b"partial", TimeoutError("timed out")]))
+    monkeypatch.setattr(provision, "_download", download)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    if where == "other-error":
+        assert exc.value.code == "toolchain_provisioning_failed"
+    else:
+        assert exc.value.code == "toolchain_download_timeout"
+        assert "stalled: no data received for 30 s" in exc.value.detail
+        assert "select Go with CSK_GO or GOROOT" in exc.value.detail
+    no_publication(home, pin)
 
 
 # The operator's absolute selector wins over the store; conflicting or relative selectors never fall back.
