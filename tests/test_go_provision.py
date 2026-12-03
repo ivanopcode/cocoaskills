@@ -119,6 +119,213 @@ def test_archive_containment_and_file_types(offline, monkeypatch, tmp_path, shap
     assert provision.select(home, allow_download=True)[0].read_bytes() == b"offline launcher\n"
 
 
+def archive_of(*members):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz", compresslevel=1) as tar:
+        for name, contents in members:
+            entry = tarfile.TarInfo(name)
+            entry.mode = 0o755 if name.endswith("/go") else 0o644
+            entry.size = len(contents)
+            tar.addfile(entry, io.BytesIO(contents))
+    return buffer.getvalue()
+
+
+def deliver_archive(monkeypatch, pin, payload):
+    alternate = provision.Pin(pin.platform, hashlib.sha256(payload).hexdigest())
+    monkeypatch.setattr(provision, "_native_pin", lambda: alternate)
+    monkeypatch.setattr(provision, "_download", lambda selected, output: output.write(payload))
+    return alternate
+
+
+# Every member must sit below the top-level go/ directory: a top-level file or a look-alike prefix
+# refuses and publishes nothing, while the same names below go/ publish.
+@pytest.mark.parametrize("outside", ["VERSION", "goroot/bin/go"])
+def test_archive_members_outside_go_refuse(offline, monkeypatch, outside):
+    home, pin, _, _ = offline
+    rejected = deliver_archive(monkeypatch, pin, archive_of(
+        ("go/bin/go", b"offline launcher\n"), (outside, b"outside\n")))
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    assert exc.value.code == "toolchain_provisioning_failed" and "invalid Go archive member" in exc.value.detail
+    no_publication(home, rejected)
+    deliver_archive(monkeypatch, pin, archive_of(("go/bin/go", b"offline launcher\n"), ("go/" + outside, b"inside\n")))
+    launcher, managed = provision.select(home, allow_download=True)
+    assert managed and (launcher.parent.parent / outside).read_bytes() == b"inside\n"
+
+
+# The member count and the expanded size are capped before extraction completes: one entry or one byte
+# over the cap refuses with nothing published, and an archive exactly at both caps publishes.
+@pytest.mark.parametrize("cap", ["entries", "expanded"])
+def test_archive_entry_and_expanded_caps(offline, monkeypatch, cap):
+    home, pin, payload, _ = offline
+    total = len(b"offline launcher\n") + len(b"offline version\n")
+    limit, exact = ("MAX_ENTRIES", 2) if cap == "entries" else ("MAX_EXPANDED", total)
+    monkeypatch.setattr(provision, limit, exact - 1)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    assert exc.value.code == "toolchain_provisioning_failed"
+    assert ("unsupported or duplicate" if cap == "entries" else "exceeds extraction limit") in exc.value.detail
+    no_publication(home, pin)
+    monkeypatch.setattr(provision, limit, exact)
+    launcher, managed = provision.select(home, allow_download=True)
+    assert managed and launcher.read_bytes() == b"offline launcher\n"
+
+
+# A manager home writable by its group or by others never receives a toolchain: selection refuses
+# before any transfer and names the home and its repair. An owner-only home is the positive control.
+@pytest.mark.parametrize("bit", [stat.S_IWGRP, stat.S_IWOTH], ids=["group", "other"])
+def test_shared_write_home_refuses_before_transfer(offline, bit):
+    home, pin, _, downloads = offline
+    home.mkdir(mode=0o700)
+    home.chmod(0o700 | bit)
+    for allow in (True, False):
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=allow)
+        assert exc.value.code == "toolchain_provisioning_failed"
+        assert f"owned manager home without shared write access: {home}" in exc.value.detail
+        assert f"chmod go-w {home}" in exc.value.detail
+    assert downloads == [] and not (home / "tools").exists()
+    home.chmod(0o700)
+    launcher, managed = provision.select(home, allow_download=True)
+    assert managed and downloads == [pin]
+
+
+class FakeResponse:
+    def __init__(self, chunks, *, length=None, clock=None, step=0.0):
+        self.chunks = list(chunks)
+        self.headers = {} if length is None else {"Content-Length": str(length)}
+        self.clock, self.step = clock, step
+
+    def read(self, _size):
+        if self.clock is not None:
+            self.clock[0] += self.step
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+@pytest.fixture
+def transport(offline, monkeypatch):
+    """Drive the real transport through a fake opener that records its handlers and opens no socket."""
+    import csk_offline_go
+
+    assert csk_offline_go.original_download is not None
+    opened = {}
+
+    def respond(response):
+        class Opener:
+            def open(self, url, timeout=None):
+                opened["url"], opened["timeout"] = url, timeout
+                return response
+
+        def build_opener(*handlers):
+            opened["handlers"] = handlers
+            return Opener()
+
+        monkeypatch.setattr(provision.urllib.request, "build_opener", build_opener)
+
+    return csk_offline_go.original_download, respond, opened
+
+
+TRANSPORT_PIN = provision.Pin("linux-amd64", "0" * 64)
+
+
+# The transport ignores proxies, even ones exported in the environment, installs the pinned redirect
+# policy, opens the pinned go.dev URL with a socket timeout and writes the complete matching body.
+def test_transport_disables_proxies_and_pins_redirects(transport, monkeypatch):
+    import urllib.request
+
+    download, respond, opened = transport
+    for name in ("https_proxy", "HTTPS_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://proxy.invalid:3128")
+    respond(FakeResponse([b"ab", b"c"], length=3))
+    output = io.BytesIO()
+    download(TRANSPORT_PIN, output)
+    assert output.getvalue() == b"abc"
+    proxies = [handler for handler in opened["handlers"] if isinstance(handler, urllib.request.ProxyHandler)]
+    assert len(proxies) == 1 and proxies[0].proxies == {}
+    assert sum(isinstance(handler, provision._OfficialRedirect) for handler in opened["handlers"]) == 1
+    assert opened["url"] == "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz" and opened["timeout"] == 20
+
+
+# Only the same archive name below https://dl.google.com/go/ is a valid redirect target; another host,
+# plain http, another platform's archive, an added query or a different path refuses.
+@pytest.mark.parametrize(("target", "accepted"), [
+    ("https://dl.google.com/go/go1.27.4.linux-amd64.tar.gz", True),
+    ("https://evil.example/go/go1.27.4.linux-amd64.tar.gz", False),
+    ("http://dl.google.com/go/go1.27.4.linux-amd64.tar.gz", False),
+    ("https://dl.google.com/go/go1.27.4.darwin-arm64.tar.gz", False),
+    ("https://dl.google.com/go/go1.27.4.linux-amd64.tar.gz?mirror=1", False),
+    ("https://dl.google.com/other/go1.27.4.linux-amd64.tar.gz", False),
+])
+def test_redirect_target_is_pinned(target, accepted):
+    import urllib.request
+
+    handler = provision._OfficialRedirect()
+    request = urllib.request.Request(TRANSPORT_PIN.url)
+    if accepted:
+        assert handler.redirect_request(request, None, 302, "Found", {}, target).full_url == target
+        return
+    with pytest.raises(ValueError, match="unexpected toolchain download redirect"):
+        handler.redirect_request(request, None, 302, "Found", {}, target)
+
+
+# The archive size cap refuses as soon as the body exceeds it, before the excess is written;
+# a body of exactly the cap is accepted.
+def test_transport_size_cap(transport, monkeypatch):
+    download, respond, _ = transport
+    monkeypatch.setattr(provision, "MAX_ARCHIVE", 10)
+    respond(FakeResponse([b"x" * 6, b"x" * 5, b"x"]))
+    output = io.BytesIO()
+    with pytest.raises(ValueError, match="exceeds download limit"):
+        download(TRANSPORT_PIN, output)
+    assert output.getvalue() == b"x" * 6
+    respond(FakeResponse([b"x" * 6, b"x" * 4]))
+    output = io.BytesIO()
+    download(TRANSPORT_PIN, output)
+    assert output.getvalue() == b"x" * 10
+
+
+# A body shorter or longer than its Content-Length refuses as incomplete; a matching length passes
+# (see the proxy test) and an absent header is accepted.
+@pytest.mark.parametrize(("chunks", "length"), [([b"abc"], 10), ([b"abc", b"d"], 3), ([b"abc"], None)])
+def test_transport_content_length(transport, chunks, length):
+    download, respond, _ = transport
+    respond(FakeResponse(chunks, length=length))
+    output = io.BytesIO()
+    if length is None:
+        download(TRANSPORT_PIN, output)
+        assert output.getvalue() == b"abc"
+        return
+    with pytest.raises(ValueError, match="incomplete toolchain download"):
+        download(TRANSPORT_PIN, output)
+
+
+# The overall transfer deadline refuses once the clock passes DOWNLOAD_TIMEOUT between reads, and a
+# transfer that ends inside it succeeds. The clock is the module's own monotonic source, faked here.
+@pytest.mark.parametrize(("step", "refused"), [(4.0, True), (3.0, False)])
+def test_transport_deadline(transport, monkeypatch, step, refused):
+    from types import SimpleNamespace
+
+    download, respond, _ = transport
+    clock = [100.0]
+    monkeypatch.setattr(provision, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(provision, "DOWNLOAD_TIMEOUT", 10)
+    respond(FakeResponse([b"a", b"b", b"c"], clock=clock, step=step))
+    output = io.BytesIO()
+    if refused:
+        with pytest.raises(ValueError, match="exceeds download limit"):
+            download(TRANSPORT_PIN, output)
+        assert output.getvalue() == b"ab"
+    else:
+        download(TRANSPORT_PIN, output)
+        assert output.getvalue() == b"abc"
+
+
 # The operator's absolute selector wins over the store; conflicting or relative selectors never fall back.
 def test_explicit_selection_precedes_store(offline, monkeypatch, tmp_path):
     home, pin, _, downloads = offline

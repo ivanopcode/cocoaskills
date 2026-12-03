@@ -110,6 +110,31 @@ def _without_managed_go(monkeypatch: pytest.MonkeyPatch) -> str:
     return "go-v1 go_toolchain_missing: set CSK_GO or GOROOT on this platform"
 
 
+def _arm_managed_go_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[str, list[object]]:
+    """Allow a managed Go download whose transport only records the request.
+
+    Unlike ``_without_managed_go`` the download opt-out is cleared, so the
+    install's own dry-run flag is the only guard that keeps the transfer away.
+    """
+    from csk.builds import go_provision
+
+    monkeypatch.setattr(go_provision, "HOST_ROOTS", ())
+    for name in ("CSK_GO", "GOROOT", "CSK_NO_AUTO_TOOLCHAIN"):
+        monkeypatch.delenv(name, raising=False)
+    pin = go_provision.Pin("linux-amd64", "0" * 64)
+    monkeypatch.setattr(go_provision, "_native_pin", lambda: pin)
+    requests: list[object] = []
+    monkeypatch.setattr(
+        go_provision, "_download", lambda selected, _output: requests.append(selected)
+    )
+    return (
+        "go-v1 go_toolchain_missing: no sealed or compatible trusted host Go toolchain is available",
+        requests,
+    )
+
+
 def _stub_trusted_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
     host = _host_native_target()
 
@@ -1163,9 +1188,15 @@ def test_schema_v6_build_root_stays_out_of_dry_run_real_and_up_to_date_context(
     assert not (csk_home / "runtime" / "skill-build").exists()
 
 
+# A project dry run without a usable Go fails the whole plan and writes nothing, both when downloads
+# are opted out and when they are allowed: in the armed case the dry-run flag alone keeps the
+# managed download from starting, and the real install is the positive control that requests it.
+@pytest.mark.parametrize("downloads", ["opted-out", "armed"])
 def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
-    monkeypatch, tmp_path, skills_root, csk_home
+    monkeypatch, tmp_path, skills_root, csk_home, downloads
 ):
+    if downloads == "armed" and os.name == "nt":
+        pytest.skip("automatic Go provisioning is limited to POSIX hosts")
     project = make_project(tmp_path)
     make_skill_repo(
         skills_root,
@@ -1210,7 +1241,10 @@ def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
     watched = (project, csk_home, skills_root, Path.home())
     before = _filesystem_state(watched)
 
-    missing_go = _without_managed_go(monkeypatch)
+    if downloads == "armed":
+        missing_go, requests = _arm_managed_go_download(monkeypatch)
+    else:
+        missing_go, requests = _without_managed_go(monkeypatch), []
     result = installer.install(
         cfg,
         options=installer.InstallOptions(dry_run=True),
@@ -1222,6 +1256,11 @@ def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
     assert result.builds == []
     assert not any("(planned)" in message for message in result.messages)
     assert before == after
+    assert requests == [] and not (csk_home / "tools").exists()
+    if downloads == "armed":
+        real = installer.install(cfg)[0]
+        assert len(requests) == 1
+        assert real.errors == ["go-v1 toolchain_provisioning_digest_mismatch: linux-amd64"]
 
 
 def test_real_install_requires_build_toolchain_before_mutation(

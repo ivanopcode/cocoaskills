@@ -21,7 +21,7 @@ from conftest import (
     write_skillfile,
 )
 
-from test_install import _without_managed_go
+from test_install import _arm_managed_go_download, _without_managed_go
 
 from csk import cli, config, global_bins, global_install, installer, shims
 from csk.audit import pipeline as audit_pipeline
@@ -747,9 +747,15 @@ def test_global_build_planning_runs_after_all_trust_gates(
     ]
 
 
+# A global dry run without a usable Go fails the whole plan and writes nothing, both when downloads
+# are opted out and when they are allowed: in the armed case the dry-run flag alone keeps the
+# managed download from starting, and the real global install is the positive control.
+@pytest.mark.parametrize("downloads", ["opted-out", "armed"])
 def test_global_dry_run_missing_go_fails_whole_plan_without_mutation(
-    monkeypatch, tmp_path, skills_root, csk_home
+    monkeypatch, tmp_path, skills_root, csk_home, downloads
 ):
+    if downloads == "armed" and os.name == "nt":
+        pytest.skip("automatic Go provisioning is limited to POSIX hosts")
     project = make_project(tmp_path)
     cfg = make_config(csk_home, skills_root, project)
     make_skill_repo(
@@ -795,7 +801,10 @@ def test_global_dry_run_missing_go_fails_whole_plan_without_mutation(
     watched = (project, csk_home, skills_root, Path.home())
     before = _filesystem_state(watched)
 
-    missing_go = _without_managed_go(monkeypatch)
+    if downloads == "armed":
+        missing_go, requests = _arm_managed_go_download(monkeypatch)
+    else:
+        missing_go, requests = _without_managed_go(monkeypatch), []
     result = global_install.install(
         cfg,
         options=installer.InstallOptions(dry_run=True),
@@ -807,6 +816,11 @@ def test_global_dry_run_missing_go_fails_whole_plan_without_mutation(
     assert result.builds == []
     assert not any("(planned)" in message for message in result.messages)
     assert before == after
+    assert requests == [] and not (csk_home / "tools").exists()
+    if downloads == "armed":
+        real = global_install.install(cfg)
+        assert len(requests) == 1
+        assert real.errors == ["go-v1 toolchain_provisioning_digest_mismatch: linux-amd64"]
 
 
 def test_global_real_install_runs_all_trust_gates_before_build_planning(

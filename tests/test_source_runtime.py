@@ -478,6 +478,32 @@ def test_local_build_installs_receipt3_artifact_and_status_is_current(
     assert [skill.label for skill in statuses[0].skills] == ["up-to-date"]
 
 
+def test_schema2_dry_run_never_allows_toolchain_download(
+    tmp_path: Path, skills_root: Path, csk_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A schema-2 dry run hands the Go toolchain boundary a no-download selection.
+
+    The real install is the positive control: it allows the managed download.
+    """
+    _project, _source, cfg = _install_build_fixture(
+        tmp_path, skills_root, csk_home, monkeypatch
+    )
+    download_allowed: list[bool] = []
+    stub_session = build_toolchain.establish_toolchain
+
+    def record_session(toolchain_config: build_toolchain.ToolchainConfig) -> object:
+        download_allowed.append(toolchain_config.allow_toolchain_download)
+        return stub_session(toolchain_config)
+
+    monkeypatch.setattr(build_toolchain, "establish_toolchain", record_session)
+    _install_ok(cfg, dry_run=True)
+    assert download_allowed and not any(download_allowed)
+    planned = len(download_allowed)
+    _install_ok(cfg)
+    # The publishing plan allows the download; later read-only re-planning does not.
+    assert True in download_allowed[planned:]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="posix-shim-exec: executes POSIX shell shims")
 def test_built_shim_runs_frozen_artifact_after_live_edit(
     tmp_path: Path, skills_root: Path, csk_home: Path, monkeypatch: pytest.MonkeyPatch
