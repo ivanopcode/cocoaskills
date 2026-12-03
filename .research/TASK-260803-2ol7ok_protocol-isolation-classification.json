@@ -6,7 +6,7 @@
   "audited_files_sha256": {
     "tests/test_protocol_conformance.py": "1821ddc0a28cad79907569e3334bbda9acce986261d7dcf58c28947f5c339405",
     "tests/protocol_conformance_adapters.py": "544db7677d70969650c07d53259f78db1eddf54fca6ba9eba076cc7ccda34cf7",
-    "tests/protocol_lifecycle_observations.py": "309a08260fdc6fd7659a43ca22452c6e6d3e3bd915337f2f60cc899aa81b4f5a",
+    "tests/protocol_lifecycle_observations.py": "9c4d8bc1b09aed7123f464d1c5e5af809fb3b0954d394f020b27fb178f646d59",
     "tests/conftest.py": "eb1196188f471b0290520c7e7afc67c67af4780fa30c5363157de786c6b977a6",
     "tests/child_cli_environment.py": "d160163b0e7104581b0d8ac1d9f5623fe2e54ae322b403753bcce988a2d55e15"
   },
@@ -260,6 +260,14 @@
       "change": "Report the install result, effects, events and witness capture errors when the private-build failure phase was not observed.",
       "isolation_neutral": true,
       "rationale": "The observer records exceptions from the existing before and after captures, re-raises each exception and resets its local active flag in a finally block. It uses the same test parameters, fixtures, paths, processes and locks, so shard assignments and atomic clusters remain valid."
+    },
+    {
+      "file": "tests/protocol_lifecycle_observations.py",
+      "previous_sha256": "309a08260fdc6fd7659a43ca22452c6e6d3e3bd915337f2f60cc899aa81b4f5a",
+      "sha256": "9c4d8bc1b09aed7123f464d1c5e5af809fb3b0954d394f020b27fb178f646d59",
+      "change": "Preserve exactly the hard-link options supplied to the persistent mutation and live cache publication observers.",
+      "isolation_neutral": true,
+      "rationale": "Both observers record the same source and destination events with their original descriptor-relative paths. Forwarding the caller's options preserves the native operation, including Windows calls that omit follow_symlinks. The same fixtures, watched roots, processes, locks and shard assignments apply."
     }
   ],
   "method": {

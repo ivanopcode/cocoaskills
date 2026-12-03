@@ -42,6 +42,7 @@ def executable(tmp_path, name, code):
 
 
 # Verify the observed child and exit status, memberwise precedence, native suffix and the locked refusal before exec.
+@pytest.mark.skipif(os.name != "posix", reason="launch requires a materialized POSIX profile")
 def test_run_native_receipt(tmp_path, role):
     src, mgr, env = role
     (src / "agent-models.json").write_text(json.dumps({"schema_version": 1, "models": {"claude_code": {"model": "profile-model"}}}))
@@ -64,6 +65,7 @@ def test_run_native_receipt(tmp_path, role):
 
 
 # An addressed native queue needs a live binding and a unique new session in the selected Muse registry.
+@pytest.mark.skipif(os.name != "posix", reason="launch requires a materialized POSIX profile")
 def test_native_muse_target_and_down(tmp_path, role):
     src, mgr, env = role
     repo = tmp_path / "project"

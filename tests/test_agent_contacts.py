@@ -1,6 +1,7 @@
 """The 40 normative network-contact cases reach both profile entry points."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import zipfile
 
@@ -67,6 +68,13 @@ def test_contact_vectors(manager,tmp_path,monkeypatch,capsys,row,entry):
     rc=cli.main(args)
     report=capsys.readouterr()
     reg=manager/"environments/profiles"/(profile+".json")
+    if os.name != "posix":
+        # The detector vectors remain portable. Publishing a profile requires a protected home.
+        assert rc == 2 and "environment_platform_unsupported" in report.err
+        assert not (manager / "environments").exists()
+        if entry == "migrate-global":
+            assert before == {p.name: p.read_bytes() for p in legacy.iterdir()}
+        return
     if canary or findings:
         assert rc==2 and "profile_audit_blocked" in report.err,report.err
         assert not reg.exists()
@@ -91,12 +99,14 @@ def test_migration_missing_marker(manager,capsys):
     legacy=legacy_marker(manager)
     (legacy/".csk-install.json").unlink()
     assert cli.main(["profile","list"])==2
-    assert "environment_import_lossy" in capsys.readouterr().err
+    expected = "environment_import_lossy" if os.name == "posix" else "environment_platform_unsupported"
+    assert expected in capsys.readouterr().err
     assert not (manager/"environments/profiles/default.json").exists()
     assert (legacy/"SKILL.md").exists()
 
 
 # First profile use preserves installed bytes and selects the contextless builtin once.
+@pytest.mark.skipif(os.name != "posix", reason="first profile use materializes a POSIX home")
 def test_first_profile_use(manager,tmp_path,monkeypatch,capsys):
     legacy=legacy_marker(manager)
     files=[git_admission.SnapshotFile("SKILL.md",b"# fixture\n")]
@@ -121,7 +131,8 @@ def test_legacy_untouched_when_runtime_missing(manager,tmp_path,monkeypatch,caps
     legacy=legacy_marker(manager)
     monkeypatch.setenv("PATH",str(tmp_path/"no-tools"))
     assert cli.main(["profile","install",str(package(tmp_path/"new")),"--use"])==2
-    assert "adapter_runtime_missing" in capsys.readouterr().err
+    expected = "adapter_runtime_missing" if os.name == "posix" else "environment_platform_unsupported"
+    assert expected in capsys.readouterr().err
     assert not (manager/"environments/profiles/default.json").exists()
     assert (legacy/".csk-install.json").is_file()
 
@@ -141,6 +152,12 @@ def test_migration_preserves_scope(manager,activation,mode):
     if activation is not None:
         mark["activation"]=activation
     path.write_text(json.dumps(mark))
+    if os.name != "posix":
+        before = path.read_bytes()
+        with pytest.raises(ValueError, match="environment_platform_unsupported"):
+            inventory(manager)
+        assert path.read_bytes() == before
+        return
     result=inventory(manager)["network-skill"]
     assert result["mode"]==mode
     if activation and activation["commands"]:

@@ -158,11 +158,13 @@ def _build_recover_parser() -> argparse.ArgumentParser:
 
 def entry_parser_factories() -> dict[str, Callable[[], argparse.ArgumentParser]]:
     """Parser entry points, including commands kept outside the legacy root help."""
-    from . import mcp_settings
+    from functools import partial
+    from . import agent_cli, mcp_settings
 
     return {"": build_parser, "check": _build_check_parser,
             "dispatch": _build_dispatch_parser, "recover": _build_recover_parser,
-            "mcp": mcp_settings.parser, "hook": _build_hook_parser}
+            "mcp": mcp_settings.parser, "hook": _build_hook_parser,
+            **{name: partial(agent_cli.command_parser, name) for name in agent_cli.COMMANDS}}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -197,9 +199,9 @@ def _main(argv: list[str] | None = None) -> int:
 
     build_toolchain.reset_go_future_warning_state()
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments and arguments[0] in {"profile", "env", "run", "station", "mail-mcp", "agents"}:
-        from .agent_cli import main as agents_main
-        return agents_main(arguments)
+    from . import agent_cli
+    if arguments and arguments[0] in agent_cli.COMMANDS:
+        return agent_cli.main(arguments)
     is_check = bool(arguments and arguments[0] == "check")
     is_dispatch = bool(arguments and arguments[0] == "dispatch")
     is_recover = bool(arguments and arguments[0] == "recover")

@@ -2,6 +2,7 @@ import argparse
 import io
 import itertools
 import json
+import subprocess
 import sys
 
 import pytest
@@ -9,6 +10,9 @@ import pytest
 from csk import cli, snapshot_retention
 from csk.terminal import TerminalWriter, shell_word, terminal_document, terminal_text
 from test_terminal_build_ssh import doctor_operation, FIELDS, VALUES
+from terminal_agent_env_support import ENV_COVERAGE
+from terminal_agent_profiles_support import PROFILE_COVERAGE
+from terminal_station_support import STATION_COVERAGE
 
 
 def command_paths(parser, prefix=()):
@@ -129,6 +133,9 @@ def hook_operation(tmp_path, monkeypatch, capsys, field, marker):
 
 
 OPERATIONAL_COVERAGE = {
+    **ENV_COVERAGE,
+    **PROFILE_COVERAGE,
+    **STATION_COVERAGE,
     **{("hook", command): (hook_operation, (command,)) for command in ("approve", "approvals", "revoke")},
     ('config', 'build-ssh', 'doctor'): (doctor_operation, FIELDS),
     ('cache', 'prune'): (prune_operation, ('source', 'warning')),
@@ -262,3 +269,44 @@ def test_real_skill_json_bidi(tmp_path, capsys):
     assert cli.main(['skill', 'check', str(root)]) == 1
     output = capsys.readouterr()
     assert '\u202e' not in output.out + output.err
+
+
+# External verb names are discovered at runtime. A PATH-only match reaches the diagnostic renderer,
+# while a provider in a configured directory receives the operator's arguments unmodified.
+@pytest.mark.parametrize("value", VALUES)
+def test_external_provider_path_is_one_terminal_field(tmp_path, monkeypatch, capsys, value):
+    from csk import agent_discovery
+
+    config_path = tmp_path / "machine.json"
+    monkeypatch.setenv("HOME", str(tmp_path / "operator"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "operator"))
+    allowed = tmp_path / "providers"
+    allowed.mkdir()
+    config_path.write_text(json.dumps({
+        "schema_version": 2, "skills_root": str(tmp_path / "skills"), "projects": {},
+        "environments": {"provider_directories": [str(allowed)]},
+    }))
+    monkeypatch.setenv("CSK_CONFIG", str(config_path))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "system.json"))
+    hint = str(tmp_path / ("data-" + value))
+    which = agent_discovery.shutil.which
+    filename = "csk-custom-output" + (".exe" if sys.platform == "win32" else "")
+    def search(name, **options):
+        return hint if name == filename else which(name, **options)
+    monkeypatch.setattr(agent_discovery.shutil, "which", search)
+    assert cli.main(["custom-output", value]) == 2
+    refused = capsys.readouterr()
+    assert not refused.out and refused.err.count("\n") == 1
+    assert f"subcommand_provider_untrusted {terminal_text(hint)}" in refused.err
+
+    selected = allowed / filename
+    selected.touch(mode=0o700)
+    observed = []
+    def child(argv):
+        observed.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(agent_discovery.subprocess, "run", child)
+    assert cli.main(["custom-output", value]) == 0
+    output = capsys.readouterr()
+    assert observed == [[str(selected), value]]
+    assert not output.out and output.err == f"{terminal_text(selected)}\n"

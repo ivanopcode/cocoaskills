@@ -111,6 +111,8 @@ def _built(home: Path, cfg: config.GlobalConfig, store: Path, entries: dict[str,
            dest: Path, stack: ExitStack, lock: ManagerHomeLock,
            source_roots: tuple[Path, ...]) -> list[dict[str, Any]]:
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="csk-profile-build-")))
+    # A profile may be installed from anywhere, including the parent of the sealed Go store.
+    # Exclude every actual package input when admitting its compiler.
     protected_roots = (store, *source_roots)
     if cfg.skills_root.exists():
         protected_roots += (cfg.skills_root,)

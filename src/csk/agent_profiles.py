@@ -355,12 +355,14 @@ def _publish(home: Path, cfg: config.GlobalConfig, source: dict[str, Any], alias
         if updating and exc.code == "profile_audit_blocked":
             raise ProfileError("profile_update_blocked", str(exc)) from exc
         raise
-    from .installer import InstallError, update_registry_posture
-    network_members = [p.member["name"] for p in packages if "commit" in p.member]
+    from .installer import InstallError, InstallPostureError, update_registry_posture
+    network_members = [f"{p.member['name']}@{p.member['commit']}" for p in packages if "commit" in p.member]
     try:
         notices = update_registry_posture(cfg, network_members)
+    except InstallPostureError as exc:
+        raise ProfileError(exc.code, exc.detail) from exc
     except InstallError as exc:
-        raise ProfileError("registry_unreachable_during_install", str(exc)) from exc
+        raise ProfileError("profile_audit_blocked", str(exc)) from exc
     for notice in notices:
         print(notice, file=sys.stderr)
     from .agent_profiles_skills import derive,hash_value

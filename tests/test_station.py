@@ -27,6 +27,9 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX host and AF_UN
 
 @pytest.fixture
 def station(tmp_path):
+    # This fixture creates a real local station, including in modules that import it.
+    if os.name != "posix":
+        pytest.skip("the local station fixture requires a supported Unix host")
     path = tmp_path.resolve()
     (path / "project").mkdir()
     subprocess.run(["git", "init", "-q", str(path / "project")], check=True)

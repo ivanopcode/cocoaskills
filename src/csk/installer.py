@@ -87,6 +87,13 @@ class InstallError(Exception):
     pass
 
 
+class InstallPostureError(InstallError):
+    def __init__(self, code: str, detail: str):
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+        self.detail = detail
+
+
 _INSTALL_ORPHAN_RE = re.compile(r"^\..+\.(?:tmp|backup)-(\d+)$")
 
 
@@ -396,7 +403,7 @@ class _MessageResult(Protocol):
 
 def require_install_posture(config: GlobalConfig) -> None:
     if config.security_posture == "hardened" and not config.allowed_sources:
-        raise InstallError("source_allowlist_empty: configure allowed_sources before installing or updating")
+        raise InstallPostureError("source_allowlist_empty", "configure allowed_sources before installing or updating")
 
 
 def install(config: GlobalConfig, *, alias: str | None = None, options: InstallOptions | None = None) -> list[ProjectResult]:
@@ -4321,17 +4328,17 @@ def _registry_snapshots(
 
 def _registry_outage_notice(
     config: GlobalConfig, unreachable: set[str], without_evidence: Iterable[str]
-) -> str:
+) -> InstallPostureError | None:
     if not unreachable:
-        return ""
+        return None
     registries = sorted(
         f"{terminal_text(reg.name)} ({terminal_text(reg.url)})"
         for reg in config.trusted_registries() if reg.url in unreachable
     )
     artifacts = ", ".join(sorted({terminal_text(name) for name in without_evidence})) or "none"
-    return (
-        f"registry_unreachable_during_install: {', '.join(registries)}; "
-        f"artifacts without registry evidence: {artifacts}"
+    return InstallPostureError(
+        "registry_unreachable_during_install",
+        f"{', '.join(registries)}; artifacts without registry evidence: {artifacts}",
     )
 
 
@@ -4345,7 +4352,7 @@ def update_registry_posture(config: GlobalConfig, artifacts: Iterable[str]) -> l
     excluded, warnings = _registry_snapshots(config, read_only=True, unreachable=unreachable)
     notice = _registry_outage_notice(config, unreachable, artifact_names)
     if notice and config.security_posture == "hardened":
-        raise InstallError(notice)
+        raise notice
     if all(reg.url in excluded for reg in registries):
         raise InstallError("every trusted audit registry served a tampered snapshot")
     messages = [f"registry: {terminal_text(warning)}" for warning in warnings]
@@ -4439,7 +4446,7 @@ def _check_audit_registries(
     notice = _registry_outage_notice(config, unreachable, without_evidence)
     if notice:
         if config.security_posture == "hardened":
-            errors.append(notice)
+            errors.append(str(notice))
         else:
             result.messages.append(f"{terminal_text(alias)}: warning: {notice}")
     if errors:

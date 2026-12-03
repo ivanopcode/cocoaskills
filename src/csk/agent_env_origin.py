@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from . import protocol_json
-from .agent_env_adapters import native_path, check_native_path, wire
+from .agent_env_adapters import native_path, check_native_path, wire, write_wire_json
 from .agent_env_validation import _validator, _semantic
 
 SELECTORS = {"claude_code": "CLAUDE_CONFIG_DIR", "codex_cli": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR",
@@ -171,7 +171,7 @@ def origin_action(args: Any) -> int:
                 raise ValueError("environment_provisioning_origin_required")
             native, _ = origin(root,home,args.env_id,data,previous)
             _check_credentials(root,args.env_id,name,home,native,previous)
-            print(wire(protocol_json.loads(raw)).decode(),end="")
+            write_wire_json(wire(protocol_json.loads(raw)))
             return None
         if args.managed_target != str(home) or args.lock_sha256 != data["pin"]:
             raise ValueError("environment_provisioning_origin_invalid")

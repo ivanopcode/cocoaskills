@@ -55,6 +55,7 @@ with os.fdopen(os.open(Path(os.environ['CODEX_HOME']) / 'auth.json', os.O_CREAT|
 
 
 # MCP facade pulls the chosen backend, and a transport cannot be smuggled into an ordinary mailbox record.
+@pytest.mark.skipif(os.name != "posix", reason="mail facade test creates a local Unix station")
 def test_mail_facade(tmp_path, role):
     from csk.station_store import load
     from csk.station_mail import mail_op
@@ -86,7 +87,8 @@ def test_node_enrolment_refuses_before_input(tmp_path, role, capsys):
 def test_detached_native_route_refuses_before_provision(role):
     _, root, env = role
     res = command(env, "run", "claude_code", "--profile", "dev", "--", "--bg", check=False)
-    assert res.returncode == 2 and "environment_detached_lease_unverified" in res.stderr
+    expected = "environment_detached_lease_unverified" if os.name == "posix" else "environment_platform_unsupported"
+    assert res.returncode == 2 and expected in res.stderr
     assert not (root / "environments").exists()
 
 # Optional secret and control transports expose their exact pending-owner refusal without creating state.

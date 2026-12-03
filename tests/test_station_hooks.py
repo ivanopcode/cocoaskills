@@ -1,7 +1,6 @@
 """Native hooks execute only on genuine lifecycle callbacks in these isolated fixtures."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -48,6 +47,8 @@ def test_codex_hook_merge(station):
 
 # A fixed notice can continue an existing Stop once. An old launch token or stop_hook_active cannot ring it.
 def test_stop_hook_authority(station):
+    import fcntl
+
     path,rec=station
     # Make the fixture's public wake policy immediately eligible.
     rec["wake"].update(debounce=0,min_interval=0)

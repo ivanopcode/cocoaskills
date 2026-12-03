@@ -22,6 +22,7 @@ import argparse
 import ast
 import contextlib
 import io
+import json
 import os
 import random
 import re
@@ -460,30 +461,58 @@ def test_argparse_messages_of_this_python_are_all_classified():
     assert not unclassified, f"new argparse messages need classification: {sorted(unclassified)}"
 
 
-def _all_parsers():
-    seen = []
-
-    def walk(parser):
-        seen.append(parser)
+def _public_parsers():
+    def walk(parser, prefix):
+        yield prefix, parser
         for action in parser._actions:
             if isinstance(action, argparse._SubParsersAction):
-                for child in action.choices.values():
-                    walk(child)
+                for name, child in action.choices.items():
+                    yield from walk(child, (*prefix, name))
 
-    walk(cli.build_parser())
-    walk(cli._build_check_parser())
-    walk(cli._build_dispatch_parser())
-    return seen
+    for name, factory in cli.entry_parser_factories().items():
+        yield from walk(factory(), (name,) if name else ())
 
 
 def test_every_parser_and_subparser_uses_the_shared_error_path():
-    parsers = _all_parsers()
-    assert len(parsers) > 40
-    assert {p.prog for p in parsers} >= {"csk dispatch", "csk dispatch setup", "csk dispatch recover"}
-    for parser in parsers:
+    parsers = dict(_public_parsers())
+    legacy_prefixes = set(_prefixes())
+    assert len(legacy_prefixes) > 40 and legacy_prefixes <= parsers.keys()
+    assert {(), ("dispatch",), ("dispatch", "setup"), ("dispatch", "recover"),
+            ("agents",), ("profile", "install"), ("env", "resolve"), ("run",),
+            ("station", "deliver"), ("mail-mcp",)} <= parsers.keys()
+    for parser in parsers.values():
         assert isinstance(parser, cli._CskArgumentParser), parser.prog
         assert type(parser).error is cli._CskArgumentParser.error, parser.prog
         assert parser.allow_abbrev is False, parser.prog
+
+
+def test_agent_overview_accepts_only_help(tmp_path, monkeypatch, capsys):
+    # Overview discovery is read-only, and an unknown argument is a redacted usage error.
+    monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "config.json"))
+    assert cli.main(["agents"]) == 0
+    overview = capsys.readouterr()
+    assert "profile" in overview.out and not overview.err
+    assert cli.main(["agents", "--help"]) == 0
+    assert capsys.readouterr() == overview
+    assert cli.main(["agents", "--unknown", "UNTRUSTED_INPUT"]) == 2
+    refused = capsys.readouterr()
+    assert not refused.out and "UNTRUSTED_INPUT" not in refused.err
+    assert is_closed_usage_error(refused.err)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(("option", "converter"), [("--max-per-hour", "int"), ("--debounce", "float")])
+def test_station_numeric_converters_redact_invalid_values(tmp_path, monkeypatch, capsys, option, converter):
+    # Rejected numerical arguments never reach station creation or expose their original value.
+    monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "config.json"))
+    argv = ["station", "create", "demo", "--project", str(tmp_path), "--profile", "dev", "--agent", "pi", option]
+    parser = cli.entry_parser_factories()["station"]()
+    assert getattr(parser.parse_args([*argv[1:], "7"]), option[2:].replace("-", "_")) == 7
+    assert cli.main([*argv, "UNTRUSTED_INPUT"]) == 2
+    refused = capsys.readouterr()
+    assert not refused.out and "UNTRUSTED_INPUT" not in refused.err
+    assert error_message(refused.err) == f"argument {option}: invalid {converter} value: <value not shown>"
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_parser_actions_use_only_argv_free_types_and_no_opt_in_surfaces():
@@ -491,11 +520,37 @@ def test_parser_actions_use_only_argv_free_types_and_no_opt_in_surfaces():
     # argv bytes into the message; only the two audited callables are allowed,
     # and their messages are the static allowlisted texts.
     allowed = {None, cli._token_source_type, cli._token_env_type}
-    for parser in _all_parsers():
+    # Standard converters on the newer paths are reviewed at their precise actions.
+    # A different converter, or a newly typed option anywhere, still needs review.
+    typed_actions = {
+        Path: {
+            ("csk env claude-env inspect", "file"), ("csk env claude-env set", "file"),
+            ("csk env config validate", "file"), ("csk env materialize", "into"),
+            ("csk env posture resolve", "evidence"), ("csk env posture verify", "evidence"),
+            ("csk env posture verify", "record"), ("csk env project-context project", "file"),
+            ("csk env project-context verify", "file"), ("csk env trust policy verify", "evidence"),
+            ("csk env trust policy verify", "record"), ("csk env validate", "file"),
+            ("csk env verify-policy", "file"), ("csk hook approve", "path"), ("csk hook revoke", "path"),
+            ("csk mcp local-target", "project"), ("csk mcp migrate", "project"),
+            ("csk profile generations inspect-draft", "archive"), ("csk profile tools stage", "archive"),
+            ("csk run", "effective_posture"), ("csk station create", "project"),
+        },
+        int: {("csk env backups scrub", "older_than"), ("csk env lease bind", "if_revision"),
+              ("csk env lease break", "if_revision"), ("csk profile compose add", "weight"),
+              ("csk station create", "max_per_hour"), ("csk station reconcile", "if_attempt")},
+        float: {("csk station create", "debounce"), ("csk station create", "min_interval"),
+                ("csk station create", "poll_interval")},
+    }
+    found = {converter: set() for converter in typed_actions}
+    for _, parser in _public_parsers():
         for action in parser._actions:
-            assert action.type in allowed, (parser.prog, action.dest, action.type)
+            if action.type in typed_actions:
+                found[action.type].add((parser.prog, action.dest))
+            else:
+                assert action.type in allowed, (parser.prog, action.dest, action.type)
             assert not getattr(action, "deprecated", False), (parser.prog, action.dest)
         assert not getattr(parser, "suggest_on_error", False), parser.prog
+    assert found == typed_actions
     assert cli._TOKEN_SOURCE_MESSAGE in cli._STATIC_USAGE_MESSAGES
     assert cli._TOKEN_ENV_MESSAGE in cli._STATIC_USAGE_MESSAGES
     for function, bad in ((cli._token_source_type, V), (cli._token_env_type, "bad name")):
@@ -789,13 +844,22 @@ def test_legitimately_failing_command_keeps_its_own_output_and_exit_code(redacti
 
 # Rev-6 regression pins for the rev-5 panels. The real error() path is driven
 # at every public parser and at synthetic depth for kinds not enabled by csk.
-@pytest.mark.parametrize("prefix", _prefixes(), ids=lambda p: " ".join(p) or "root")
+@pytest.mark.parametrize("prefix", [prefix for prefix, _ in _public_parsers()], ids=lambda p: " ".join(p) or "root")
 @pytest.mark.parametrize("flag", ["--help=", "-h="])
 def test_rev6_ignored_explicit_argument_at_every_public_depth(prefix, flag, capsys):
     marker = "SECRETDEPTH_é中"
     assert cli.main([*prefix, flag + marker]) == 2
     output = capsys.readouterr()
-    assert output.out == ""
+    if len(prefix) == 3 and prefix[:2] == ("env", "lease"):
+        # Lease operations also return a machine-readable usage receipt on stdout.
+        reason = "revision_required" if prefix[2] in {"bind", "break"} else "invalid_flags"
+        assert json.loads(output.out) == {
+            "schema_version": 1, "operation": prefix[2], "ok": False, "exit": 2,
+            "code": "usage", "reason": reason, "result": None,
+            "details": {"lease_id": None, "revision": None, "holders": [], "count": 0},
+        }
+    else:
+        assert output.out == ""
     assert marker not in output.err
     assert error_message(output.err) == "argument -h/--help: ignored explicit argument <value not shown>"
     # Pin the emitting parser, not just an error bubbled back to the root.
