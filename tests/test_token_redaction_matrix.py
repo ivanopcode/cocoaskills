@@ -701,8 +701,12 @@ def test_scope_nonzero_result_keeps_output_and_exit_code(redaction_config, capsy
 
 
 # U11-p8: terminals and pipes preserve the entire audit result and the help/alias boundary.
+# Python 3.14 argparse colours help on a terminal; the environment switches it
+# off so the contract is checked on the text, not on colour codes.
 @pytest.mark.parametrize("tty", [False, True])
 def test_audit_warning_after_scope_selection(redaction_config, monkeypatch, capsys, tty):
+    monkeypatch.setenv("PYTHON_COLORS", "0")
+    monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr(sys.stdin, "isatty", lambda: tty)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: tty)
     assert cli.main(["global", "init"]) == cli.EXIT_OK
