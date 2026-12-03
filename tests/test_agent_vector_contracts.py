@@ -273,7 +273,8 @@ def test_preserve_without_repair_vector(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CSK_CONFIG", str(cfg))
     assert cli.main(case["argv"]) == 2
     result = capsys.readouterr()
-    assert not cfg.parent.exists() and result.out == "" and case["expected"]["diagnostic"] in result.err
+    expected = case["expected"]["diagnostic"] if os.name == "posix" else "environment_platform_unsupported"
+    assert not cfg.parent.exists() and result.out == "" and expected in result.err
 
 
 # Original context packages exercise detector admission, both excluded decoys and rejected material.

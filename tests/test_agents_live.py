@@ -1,6 +1,7 @@
 """Exercise complete protocol exchanges over actual subprocess pipes."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -68,6 +69,11 @@ def test_protocol_turn(tmp_path, kind, cls, plant):
     with subprocess.Popen([sys.executable, "-I", str(server), kind, "1" if plant else ""], cwd=tmp_path,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
         try:
+            if os.name != "posix":
+                with pytest.raises(StationError, match="^station_named_pipe_unsupported$"):
+                    Wire(child)
+                assert child.poll() is None
+                return
             wire = Wire(child)
             record = {"project": str(tmp_path), "agent": {"model": None, "effort": None}}
             if cls is ACP:

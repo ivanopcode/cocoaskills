@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import zipfile
 
@@ -96,10 +97,9 @@ def test_synthetic_never_starts(tmp_path, monkeypatch, capsys):
     path = tmp_path / "posture"
     path.write_bytes(pinned("default-yolo.ccj"))
     args = ["run","codex_cli","--effective-posture",str(path)]
-    assert cli.main(args) == 2
-    assert "posture_unqualified" in capsys.readouterr().err
-    assert cli.main(args + ["--no-tools"]) == 2
-    assert "posture_downgrade" in capsys.readouterr().err
-    assert cli.main(args+["--","changed"]) == 2
-    assert "posture_suffix_changed" in capsys.readouterr().err
-    assert not target.exists()
+    for suffix, reason in (([], "posture_unqualified"), (["--no-tools"], "posture_downgrade"),
+                           (["--", "changed"], "posture_suffix_changed")):
+        assert cli.main(args + suffix) == 2
+        expected = reason if os.name == "posix" else "environment_platform_unsupported"
+        assert expected in capsys.readouterr().err
+        assert not target.exists()

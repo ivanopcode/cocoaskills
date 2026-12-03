@@ -32,7 +32,7 @@ def role(tmp_path):
     mgr.mkdir(mode=0o700)
     (tmp_path / "tools").mkdir()
     return src, mgr, {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "CSK_CONFIG": str(mgr/"config.json"),
-                      "CSK_SYSTEM_CONFIG": str(tmp_path/"system"), "PATH": str(tmp_path/"tools") + ":" + os.defpath}
+                      "CSK_SYSTEM_CONFIG": str(tmp_path/"system"), "PATH": os.pathsep.join((str(tmp_path/"tools"), os.defpath))}
 
 
 def executable(tmp_path, name, code):
