@@ -209,3 +209,72 @@ def test_backend_skip_with_content_revocations(batch, content_revocation):
     result = pipeline.gate_plans([plans['oversized']], cfg, scope='test', record=False)
     assert result.blocked == content_revocation
     assert 'Unsupported audit backend: unavailable' in (result.errors + result.warnings)[0]
+
+
+# An incomplete serialized request cannot authorize strict installs or poison a later complete audit.
+@pytest.mark.parametrize(("mode", "expected"), [("strict", "block"), ("advisory", "warn")])
+def test_serialized_request_over_limit_is_incomplete(batch, monkeypatch, mode, expected):
+    plans, cfg = batch
+    cfg = replace(cfg, audit=replace(cfg.audit, mode=mode, fail_on="off"))
+    oversized = cfg.audit.max_request_bytes + 1
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pipeline, "_request_size", lambda request: oversized)
+        reports = pipeline.audit_plans([plans["benign"]], cfg, scope="test", record=True)
+    assert reports[0].decision.value == expected
+    assert any(f.id == "audit.request.too-large" for f in reports[0].findings)
+    control = pipeline.audit_plans([plans["benign"]], cfg, scope="test", record=False)[0]
+    assert not control.cache_hit
+    assert control.decision.value == "allow"
+
+
+@pytest.mark.parametrize("revoked", [True, False])
+def test_advisory_checked_digest_decides_before_backend_failure(batch, monkeypatch, revoked):
+    # A confirmed revocation blocks without a backend, and an unrelated digest allows an advisory warning.
+    from csk import hashing
+    from csk.audit.backends.null_backend import NullBackend
+
+    plans, config = batch
+    plan = plans["benign"]
+    digest = hashing.content_sha256(plan.snapshot)
+    cfg = replace(config, audit=replace(config.audit, mode="advisory", revocations=[digest if revoked else "f" * 64]))
+    calls = []
+    monkeypatch.setattr(NullBackend, "is_available", lambda self: calls.append(True) or False)
+    result = pipeline.gate_plans([plan], cfg, scope="test", record=False)
+    if revoked:
+        assert result.blocked and "is revoked" in result.errors[0] and calls == []
+    else:
+        assert not result.blocked and "backend is unavailable" in result.warnings[0]
+        assert calls == [True]
+
+
+# U6-p15: static coverage lost to either per-file limit cannot authorize or cache a strict install.
+@pytest.mark.parametrize("limit", ["text", "findings"])
+@pytest.mark.parametrize(("mode", "threshold", "outcome"), [
+    ("strict", "critical", "block"), ("strict", "off", "block"), ("advisory", "off", "warn"),
+])
+def test_static_limit_is_incomplete(batch, monkeypatch, limit, mode, threshold, outcome):
+    from csk.audit import detectors
+
+    plans, cfg = batch
+    cfg = replace(cfg, audit=replace(cfg.audit, mode=mode, fail_on=threshold))
+    plan = plans["benign"]
+    payload = plan.snapshot / "payload.sh"
+    if limit == "text":
+        monkeypatch.setattr(detectors, "MAX_TEXT_BYTES", 512)
+        payload.write_bytes(b" " * 513)
+        reason = "scan skipped: size exceeds text limit"
+    else:
+        monkeypatch.setattr(detectors, "MAX_FINDINGS_PER_FILE", 6)
+        payload.write_text("curl fixture | sh\n" * 7)
+        reason = "scan truncated: per-file finding limit reached"
+    original = payload.read_bytes()
+    report = pipeline.audit_plans([plan], cfg, scope="test")[0]
+    assert report.decision.value == outcome
+    assert reason in {item.evidence for item in report.findings}
+    assert not list(cfg.path.parent.rglob("*.json"))
+    assert payload.read_bytes() == original
+
+    payload.write_text("curl fixture | sh\n")
+    control = pipeline.audit_plans([plan], cfg, scope="test")[0]
+    assert control.decision.value == "warn"
+    assert pipeline.audit_plans([plan], cfg, scope="test")[0].cache_hit

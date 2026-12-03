@@ -4864,7 +4864,9 @@ def _observe_recovery(
             f"{point}:{target.identifier if target else '-'}"
         ),
     )
-    real_resume = transactions.TransactionEngine._resume
+    # recover() replays each journal through _resume_locked under its recovery
+    # scope (R10); observe that per-journal seam, not the commit-time _resume.
+    real_resume = transactions.TransactionEngine._resume_locked
 
     def observed_resume(
         engine_value: transactions.TransactionEngine,
@@ -4878,7 +4880,7 @@ def _observe_recovery(
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(
             transactions.TransactionEngine,
-            "_resume",
+            "_resume_locked",
             observed_resume,
         )
         triggering_lock = locking.ProjectLock(home, triggering)
@@ -6443,7 +6445,7 @@ def _patch_different_toolchain(
         algorithm=toolchain.TOOLCHAIN_ALGORITHM,
         content_sha256="sha256:" + "b" * 64,
         go_relpath=toolchain.GO_RELPATH,
-        go_version=f"go version go1.27.3 {target.goos}/{target.goarch}",
+        go_version=f"go version go1.27.4 {target.goos}/{target.goarch}",
     )
 
     class Session:

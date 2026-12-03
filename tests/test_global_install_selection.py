@@ -449,3 +449,32 @@ def test_global_install_without_only_still_removes_undeclared_skills(
     installed = csk_home / "global" / "skills"
     assert (installed / "skill-a").is_dir()
     assert not (installed / "skill-b").exists()
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_selective_runtime_dependency_keeps_prior_direct_activation(monkeypatch, tmp_path, skills_root, csk_home, direct):
+    # A runtime-only requirement preserves a previously direct provider and never promotes an indirect one.
+    project = make_project(tmp_path)
+    cfg = make_config(csk_home, skills_root, project, agents=["codex_cli"])
+    _save_config(monkeypatch, cfg)
+    _make_command_skill(skills_root, "provider", "demo")
+    provider = skills_root / "provider"
+    spec = {"schema_version": 4, "capabilities": {"exec": "none", "network": "none"},
+            "dependencies": {"skills": {"provider": {"git": str(provider),
+                "ref": {"kind": "tag", "value": "v1"}, "mode": "runtime"}}}}
+    make_skill_repo(skills_root, "consumer", {"csk-skill.json": json.dumps(spec)}, tag="v1")
+    _write_global_skillfile(csk_home, ["consumer"])
+    if direct:
+        path = global_install.global_skillfile(csk_home)
+        data = json.loads(path.read_bytes())
+        data["skills"].append({"name": "provider", "tag": "v1", "git": str(provider)})
+        path.write_text(json.dumps(data), encoding="utf-8")
+    marker = csk_home / "global" / "skills" / "provider" / ".csk-install.json"
+    assert cli.main(["global", "install"]) == 0
+    before = json.loads(marker.read_bytes())
+    assert before["activation"]["context"] == direct
+    assert cli.main(["global", "install", "--only", "consumer"]) == 0
+    after = json.loads(marker.read_bytes())
+    assert after["activation"] == before["activation"]
+    assert after["requirers"] == before["requirers"]
+    assert cli.main(["global", "status", "--check"]) == 0

@@ -779,6 +779,16 @@ class ManagerHomeLock(_ExclusiveFileLock):
         super().assert_held()
 
 
+def held_manager_home_lock(home: Path) -> ManagerHomeLock | None:
+    """Reuse this thread's witness for the same home without reacquiring its lock."""
+    held = _STATE.home
+    if held is not None:
+        held.assert_held()
+        if held.home_identity != canonical_manager_home_identity(home):
+            raise LockOrderError("this thread holds a different manager-home lock")
+    return held
+
+
 class GlobalLock(ManagerHomeLock):
     """Backward-compatible name for the single manager-home mutation lock."""
 

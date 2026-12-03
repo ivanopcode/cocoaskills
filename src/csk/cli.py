@@ -11,7 +11,7 @@ import json
 import re
 import stat
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, NoReturn
 from collections.abc import Callable
@@ -35,6 +35,7 @@ from . import (
     gitignore_gate,
     global_install,
     hybrid,
+    hook_trust,
     identifiers,
     installer,
     mcp_declarations,
@@ -45,6 +46,8 @@ from . import (
     skillcheck,
     skillspec,
     source_update,
+    snapshot_retention,
+    transactions,
     status,
     usage_errors,
 )
@@ -53,7 +56,7 @@ from .audit import runner as audit_runner
 from .audit import trust as audit_trust
 from .audit.backends import AuditBackendError
 from .audit.model import Decision
-from .locking import GlobalLock, LockError
+from .locking import GlobalLock, LockError, ProjectLock
 from .registry_token import registry_token
 from .tool_paths import resolve_tool
 from .sources import diagnostics as source_diagnostics
@@ -137,6 +140,16 @@ def _token_env_type(value: str) -> str:
     return value
 
 
+def _build_hook_parser() -> argparse.ArgumentParser:
+    parser = _CskArgumentParser(prog="csk hook", description="Manage approvals for project shell fragments.")
+    operations = parser.add_subparsers(dest="hook_command", required=True)
+    for verb, help_text in (("approve", "Approve the current bytes."), ("revoke", "Revoke an approval.")):
+        operations.add_parser(verb, help=help_text).add_argument("path", type=Path)
+    operations.add_parser("approvals", help="List recorded approvals.")
+    parser.set_defaults(command="hook", version=False)
+    return parser
+
+
 def _build_recover_parser() -> argparse.ArgumentParser:
     parser = _CskArgumentParser(prog="csk recover", description="Roll back one unfinished installation using its recorded preimages.")
     parser.add_argument("--rollback", required=True, metavar="TRANSACTION_ID")
@@ -149,7 +162,7 @@ def entry_parser_factories() -> dict[str, Callable[[], argparse.ArgumentParser]]
 
     return {"": build_parser, "check": _build_check_parser,
             "dispatch": _build_dispatch_parser, "recover": _build_recover_parser,
-            "mcp": mcp_settings.parser}
+            "mcp": mcp_settings.parser, "hook": _build_hook_parser}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -193,7 +206,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser: argparse.ArgumentParser
     factory = entry_parser_factories().get(arguments[0] if arguments else "", build_parser)
     parser = factory()
-    if is_check or is_dispatch or is_recover:
+    if is_check or is_dispatch or is_recover or arguments[:1] == ["hook"]:
         arguments = arguments[1:]
     try:
         args = parser.parse_args(arguments)
@@ -270,7 +283,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     del draft
     epilog = (
         "Local documentation index:\n"
-        "  csk bootstrap          create ~/.cocoaskills/config.json\n"
+        "  csk bootstrap          optionally create ~/.cocoaskills/config.json\n"
         "  csk init [path]        create project Skillfile.json and local exclude block\n"
         "  csk install [target]   apply Skillfile.json; clone missing URL sources\n"
         "  csk update             fetch local skill repositories\n"
@@ -347,7 +360,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     status_parser.add_argument(
         "--attest",
         action="store_true",
-        help="re-check installed skills against trusted audit registries",
+        help="re-check installed skills against trusted audit registries (incompatible with --json and --check)",
     )
     status_parser.add_argument(
         "--json",
@@ -361,6 +374,17 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
             "entries plus dead consumer registry entries."
         ),
     )
+    cache = sub.add_parser("cache", help="Manage cached snapshots.")
+    prune = cache.add_subparsers(dest="cache_action", required=True).add_parser(
+        "prune", help="Remove unreachable snapshots outside retention windows.",
+        epilog="An uncertain reference set or an incomplete removal exits 1. csk gc also reports an incomplete snapshot sweep.",
+    )
+    prune.add_argument("--keep-last", metavar="N",
+                       help="retain the newest N snapshots of each source")
+    prune.add_argument("--older-than", metavar="D",
+                       help="remove snapshots older than a duration or whole days")
+    prune.add_argument("--dry-run", action="store_true", help="show the plan without deleting state")
+    prune.add_argument("--json", action="store_true", help="print a machine-readable retention report")
     add_parser = sub.add_parser("add", help="Add or replace a skill declaration in the project Skillfile.")
     add_parser.add_argument("name")
     add_parser.add_argument("--git", help="git clone URL")
@@ -583,12 +607,12 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
 def _add_bootstrap(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = sub.add_parser(
         "bootstrap",
-        help="Create global config (interactive, or scripted with flags).",
+        help="Create the optional machine config.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Asks for machine-level settings: skills_root, preferred_locale, "
-            "and default_agents. Shell profile changes are not required. Flags override the prompts; "
-            "--non-interactive disables prompting entirely."
+            "csk runs with in-memory defaults until a command writes machine settings. "
+            "Use bootstrap to save them explicitly. The default skills root is the "
+            "skills directory beside config.json."
         ),
         epilog=(
             "Files written:\n  ~/.cocoaskills/config.json.\n\n"
@@ -606,7 +630,7 @@ def _add_bootstrap(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
             "(known: claude_code, codex_cli, cursor, gemini, opencode, windsurf)"
         ),
     )
-    parser.add_argument("--non-interactive", action="store_true", help="never prompt; fail instead")
+    parser.add_argument("--non-interactive", action="store_true", help="accepted for compatibility; bootstrap never prompts")
     existing = parser.add_mutually_exclusive_group()
     existing.add_argument("--force", action="store_true", help="overwrite an existing config without asking")
     existing.add_argument(
@@ -855,7 +879,7 @@ def _add_global_only_argument(parser: argparse.ArgumentParser) -> None:
         help=(
             "restrict the operation to this declared global skill (repeatable); "
             "its required skills still join the closure, every other installed "
-            "skill is left untouched"
+            "skill is left untouched. A present unreadable retained marker stops the operation"
         ),
     )
 
@@ -937,7 +961,11 @@ def _add_global(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         action="store_true",
         help="print machine-readable JSON instead of the table",
     )
-    install = global_sub.add_parser("install", help="install global skills")
+    go_help = (
+        "Go builds use CSK_GO or GOROOT, then a verified manager toolchain. "
+        "Set CSK_NO_AUTO_TOOLCHAIN=1 to disable downloading the pinned Go release."
+    )
+    install = global_sub.add_parser("install", help="install global skills", epilog=go_help)
     install.add_argument("--dry-run", action="store_true", help="validate without modifying files")
     install.add_argument("--verbose", action="store_true", help="print detailed progress")
     install.add_argument("--strict-tags", action="store_true", help="fail if a tag was locally moved to another commit")
@@ -952,7 +980,9 @@ def _add_global(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     _add_build_ssh_arguments(install)
     update = global_sub.add_parser("update", help="fetch global skill source repositories")
     _add_global_only_argument(update)
-    upgrade = global_sub.add_parser("upgrade", help="fetch global skill sources, then install")
+    upgrade = global_sub.add_parser(
+        "upgrade", help="fetch global skill sources, then install", epilog=go_help,
+    )
     upgrade.add_argument("--dry-run", action="store_true", help="validate install without modifying installed files")
     upgrade.add_argument("--verbose", action="store_true", help="print detailed progress")
     upgrade.add_argument("--strict-tags", action="store_true", help="fail if a tag was locally moved to another commit")
@@ -1011,20 +1041,89 @@ def _add_audit(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     )
 
 
+def _cmd_hook(args: argparse.Namespace) -> int:
+    home = config.config_path().parent
+    try:
+        if args.hook_command == "approvals":
+            for record in sorted(hook_trust.records(home).values(), key=lambda item: item.path):
+                print(f"{terminal_text(record.path)}  {record.sha256}  {record.approved_by}  {record.approved_at}")
+        else:
+            updated = hook_trust.mutate(home, args.path, revoke=args.hook_command == "revoke")
+            if updated is None:
+                print(f"No approval to revoke for {terminal_text(args.path)}")
+            else:
+                action = "Approved" if args.hook_command == "approve" else "Revoked"
+                print(f"{action} {terminal_text(updated.path)}")
+    except (OSError, ValueError, transactions.TransactionError) as exc:
+        print(f"error: {terminal_text(exc)}", file=sys.stderr)
+        return EXIT_CONFIG
+    return EXIT_OK
+
+
+def _warn_permissive_posture() -> None:
+    # Manager profile 7.1 fixes the code and the migration hint. This csk reads
+    # configuration schema 1 only, where the knob is rejected (profile section 1),
+    # so the hint is qualified and names the per-knob settings schema 1 offers.
+    print(
+        "warning: security_posture_permissive: set security_posture: hardened in the machine "
+        "configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+        "schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+        "to strict and list allowed_sources.",
+        file=sys.stderr,
+    )
+
+
+def _cmd_cache_prune(args: argparse.Namespace) -> int:
+    try:
+        keep_last = None if args.keep_last is None else snapshot_retention.keep_count(args.keep_last)
+    except ValueError:
+        print("cache prune: --keep-last requires a non-negative whole number", file=sys.stderr)
+        return EXIT_CONFIG
+    try:
+        older_than = None if args.older_than is None else snapshot_retention.duration_ns(args.older_than)
+    except ValueError:
+        print("cache prune: --older-than requires a non-negative duration or whole days within range", file=sys.stderr)
+        return EXIT_CONFIG
+    policy = snapshot_retention.Policy(keep_last, older_than)
+    cfg = config.load_config()
+    try:
+        report, ok = gc.prune_snapshots(cfg, policy, dry_run=args.dry_run)
+    except (OSError, ValueError, transactions.TransactionError, LockError) as exc:
+        print(f"cache prune: {terminal_text(exc)}", file=sys.stderr)
+        return EXIT_PARTIAL_FAIL
+    if args.json:
+        print(json.dumps(asdict(report), ensure_ascii=False))
+    else:
+        for row in report.entries:
+            print(terminal_text(f"{row['action']} {row['source']}@{row['commit']} ({row['reason']})"))
+        for warning in report.warnings:
+            print(f"cache prune: {terminal_text(warning)}", file=sys.stderr)
+    return EXIT_OK if ok else EXIT_PARTIAL_FAIL
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     from . import skillfile_deprecations
     if args.command == "recover":
-        from . import transactions
         from .locking import ManagerHomeLock
 
         home = config.config_path().parent
         try:
             with ManagerHomeLock(home) as lock:
                 engine = transactions.TransactionEngine(home, pre_write_hook=source_publish.make_publication_hook())
-                engine.rollback(lock, args.rollback)
+                outcome = engine.rollback(lock, args.rollback)
         except transactions.TransactionError as exc:
             print(f"error: {terminal_text(exc)}", file=sys.stderr)
             return EXIT_PARTIAL_FAIL
+        for project, common in outcome.missing_projects:
+            print(terminal_text(
+                f"warning: transaction {args.rollback}: discarded the journal part for missing project "
+                f"{project} (Git common directory {common}) without inspecting or changing it. "
+                "If the project still exists elsewhere, its files may hold published or partial bytes and "
+                f"{transactions.sidecar_pattern(args.rollback)} sidecars with its original bytes may remain there."
+            ), file=sys.stderr)
+        if outcome.committed:
+            print("Installation was already committed; cleanup finished.")
+            return EXIT_OK
         print("Unfinished installation rolled back; rerun csk install to review a fresh plan.")
         print("Empty directories may remain; previous directory modes are not restored "
               "and may remain more restrictive. Rollback does not widen directory permissions.")
@@ -1050,8 +1149,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             if result["deprecated_ignore_mode"] is not None:
                 print("Deprecated ignore_mode: " + result["deprecated_ignore_mode"])
         return EXIT_OK
+    if args.command == "hook":
+        return _cmd_hook(args)
+    if args.command == "cache":
+        return _cmd_cache_prune(args)
     if args.command == "bootstrap":
-        return _cmd_bootstrap_refusing_eof(args)
+        return _cmd_bootstrap(args)
     if args.command == "init":
         return _cmd_init(args)
     if args.command == "config" and args.config_command == "show":
@@ -1098,6 +1201,12 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(_render_list(cfg, show_paths=args.paths))
         return EXIT_OK
     if args.command == "status":
+        if args.attest and (args.json or args.check):
+            raise ValueError("--attest cannot be combined with --json or --check")
+        _warn_permissive_posture()
+        rows = status.security_posture_rows(cfg)
+        if not args.json:
+            print(status.render_posture(rows))
         cfg, alias = _cfg_and_alias_for_target(cfg, args)
         if getattr(args, "attest", False):
             results = attest.attest_projects(cfg, alias=alias)
@@ -1105,7 +1214,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             return EXIT_PARTIAL_FAIL if attest.has_revocation(results) else EXIT_OK
         statuses = status.collect_status(cfg, alias=alias)
         if args.json:
-            print(json.dumps(status.statuses_to_payload(statuses), indent=2, sort_keys=True))
+            projects = status.statuses_to_payload(statuses)
+            for project_payload in projects:
+                project_payload["security_posture_rows"] = rows
+            print(json.dumps(projects, indent=2, sort_keys=True))
         else:
             print(status.render_collected(statuses))
         digest_problems: list[str] = []
@@ -1133,22 +1245,23 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command in {"add", "remove"}:
         project_root = _resolve_project_root(cfg, args.project)
         apply_command = "install"
-        if args.command == "add":
-            ref_kind, ref = _global_ref_from_args(args)
-            manifest.add_skill_decl(
-                project_root,
-                name=args.name,
-                ref_kind=ref_kind,
-                ref=ref,
-                git=args.git,
-                source=args.source,
-            )
-            print(f"Added skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)} ({terminal_text(project_root / 'Skillfile.json')})")
-        else:
-            updated_manifest = manifest.remove_skill_decl(project_root, args.name)
-            if updated_manifest.schema_version in (2, 3):
-                apply_command = "upgrade"
-            print(f"Removed skill {terminal_text(args.name)} ({terminal_text(project_root / 'Skillfile.json')})")
+        with ProjectLock(cfg.path.parent, project_root):
+            if args.command == "add":
+                ref_kind, ref = _global_ref_from_args(args)
+                manifest.add_skill_decl(
+                    project_root,
+                    name=args.name,
+                    ref_kind=ref_kind,
+                    ref=ref,
+                    git=args.git,
+                    source=args.source,
+                )
+                print(f"Added skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)} ({terminal_text(project_root / 'Skillfile.json')})")
+            else:
+                updated_manifest = manifest.remove_skill_decl(project_root, args.name)
+                if updated_manifest.schema_version in (2, 3):
+                    apply_command = "upgrade"
+                print(f"Removed skill {terminal_text(args.name)} ({terminal_text(project_root / 'Skillfile.json')})")
         print(f"Run 'csk {apply_command}' to apply.")
         return EXIT_OK
 
@@ -1157,6 +1270,11 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "gc":
         with GlobalLock(cfg.path.parent) as home_lock:
+            try:
+                gc.recover_for_collection(cfg.path.parent, home_lock, dry_run=False)
+            except (OSError, ValueError, transactions.TransactionError) as exc:
+                print(f"gc: {terminal_text(exc)}", file=sys.stderr)
+                return EXIT_PARTIAL_FAIL
             stats = gc.collect_runtime(
                 cfg,
                 cfg.path.parent,
@@ -1170,7 +1288,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         )
         for warning in stats.warnings:
             print(f"gc: warning: {terminal_text(warning)}", file=sys.stderr)
-        return EXIT_OK
+        return EXIT_PARTIAL_FAIL if stats.cleanup_failed else EXIT_OK
 
     if args.command in {"install", "update", "upgrade"}:
         dry_run_operation = (
@@ -1194,34 +1312,40 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 
 def _dispatch_global(args: argparse.Namespace) -> int:
-    csk_home = config.config_path().parent
+    cfg = config.load_config()
+    csk_home = cfg.path.parent
     if args.global_command == "init":
-        default_agents = _global_default_agents()
-        path = global_install.init(csk_home, default_agents=default_agents)
+        with GlobalLock(csk_home):
+            config.ensure_config_file(cfg)
+            default_agents = cfg.default_agents
+            path = global_install.init(csk_home, default_agents=default_agents)
         print(f"Initialized global CocoaSkills at {terminal_text(path.parent)}")
         return EXIT_OK
     if args.global_command == "add":
         ref_kind, ref = _global_ref_from_args(args)
-        global_install.add_decl(
-            csk_home,
-            name=args.name,
-            ref_kind=ref_kind,
-            ref=ref,
-            git=args.git,
-            source=args.source,
-            default_agents=_global_default_agents(),
-        )
+        with GlobalLock(csk_home):
+            config.ensure_config_file(cfg)
+            global_install.add_decl(
+                csk_home,
+                name=args.name,
+                ref_kind=ref_kind,
+                ref=ref,
+                git=args.git,
+                source=args.source,
+                default_agents=cfg.default_agents,
+            )
         print(f"Added global skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)}")
         return EXIT_OK
     if args.global_command == "remove":
-        global_install.remove_decl(csk_home, args.name)
+        with GlobalLock(csk_home):
+            global_install.remove_decl(csk_home, args.name)
+            config.ensure_config_file(cfg)
         print(f"Removed global skill {terminal_text(args.name)}")
         return EXIT_OK
     if args.global_command == "list":
         print(global_install.list_declared(csk_home))
         return EXIT_OK
 
-    cfg = config.load_config()
     if args.global_command == "status":
         collected = status.collect_global_status(cfg)
         if args.json:
@@ -1261,14 +1385,6 @@ def _dispatch_global(args: argparse.Namespace) -> int:
     raise ValueError(f"Unknown global command: {args.global_command}")
 
 
-def _global_default_agents() -> list[str]:
-    try:
-        cfg = config.load_config()
-    except config.ConfigError:
-        return list(config.DEFAULT_AGENTS)
-    return list(cfg.default_agents or config.DEFAULT_AGENTS)
-
-
 def _global_ref_from_args(args: argparse.Namespace) -> tuple[str, str]:
     for ref_kind in ("tag", "branch", "revision"):
         value = getattr(args, ref_kind, None)
@@ -1281,19 +1397,23 @@ def _cmd_hybrid(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     csk_home = cfg.path.parent
     if args.hybrid_command == "add":
         ref_kind, ref = _global_ref_from_args(args)
-        hybrid.add_hybrid_decl(
-            csk_home,
-            name=args.name,
-            ref_kind=ref_kind,
-            ref=ref,
-            git=args.git,
-            targets=list(args.target),
-        )
+        with GlobalLock(csk_home):
+            config.ensure_config_file(cfg)
+            hybrid.add_hybrid_decl(
+                csk_home,
+                name=args.name,
+                ref_kind=ref_kind,
+                ref=ref,
+                git=args.git,
+                targets=list(args.target),
+            )
         print(f"Added hybrid skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)} -> {terminal_text(', '.join(args.target))}")
         print("Apply with 'csk install' in a targeted project.")
         return EXIT_OK
     if args.hybrid_command == "remove":
-        hybrid.remove_hybrid_decl(csk_home, args.name)
+        with GlobalLock(csk_home):
+            hybrid.remove_hybrid_decl(csk_home, args.name)
+            config.ensure_config_file(cfg)
         print(f"Removed hybrid skill {terminal_text(args.name)}")
         print("Run 'csk install' in previously targeted projects to clean up.")
         return EXIT_OK
@@ -1328,29 +1448,7 @@ def _cmd_hybrid(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _cmd_bootstrap_refusing_eof(args: argparse.Namespace) -> int:
-    """Run bootstrap; an interactive prompt that hits end of input refuses cleanly.
-
-    ``sys.stdin.isatty()`` is not a reliable interactivity check on every
-    platform: on Windows the ``NUL`` device reports as a character device, so a
-    redirected stdin passes the TTY gate and the first ``input()`` raises
-    ``EOFError``. Treat that exactly like the missing-terminal refusal. The
-    command body stays in ``_cmd_bootstrap`` so its filesystem call sites keep
-    their pinned function.
-    """
-    try:
-        return _cmd_bootstrap(args)
-    except EOFError:
-        print(
-            "error: csk bootstrap requires an interactive terminal; "
-            "pass --non-interactive with the required options",
-            file=sys.stderr,
-        )
-        return EXIT_CONFIG
-
-
 def _cmd_bootstrap(args: argparse.Namespace) -> int:
-    non_interactive = getattr(args, "non_interactive", False)
     path = config.config_path()
     try:
         path.stat()
@@ -1364,79 +1462,35 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
     if config_present and getattr(args, "if_missing", False):
         print(f"Kept existing config: {terminal_text(path)}")
         return EXIT_OK
-    if not non_interactive and (sys.stdin is None or not sys.stdin.isatty()):
-        print(
-            "error: csk bootstrap requires an interactive terminal; "
-            "pass --non-interactive with the required options",
-            file=sys.stderr,
-        )
+    if config_present and not args.force:
+        print(f"error: config exists at {terminal_text(path)}; pass --force to overwrite", file=sys.stderr)
         return EXIT_CONFIG
-
-    if config_present:
-        if non_interactive:
-            if not getattr(args, "force", False):
-                print(f"error: config exists at {terminal_text(path)}; pass --force to overwrite", file=sys.stderr)
-                return EXIT_CONFIG
-        elif not getattr(args, "force", False):
-            answer = input(f"Config exists at {terminal_text(path)}. Overwrite? [y/N] ").strip().lower()
-            if answer != "y":
+    if not config_present:
+        config.config_file_missing(path)
+    requested_fields = frozenset(
+        key for key in ("skills_root", "preferred_locale", "default_agents")
+        if getattr(args, key) is not None
+    )
+    cfg = config.default_config(path, explicit_fields=requested_fields)
+    if args.skills_root is not None:
+        if not args.skills_root.strip():
+            raise config.ConfigError("skills_root must not be empty")
+        cfg = replace(cfg, skills_root=Path(args.skills_root.strip()).expanduser())
+    if args.preferred_locale is not None:
+        cfg = replace(cfg, preferred_locale=args.preferred_locale)
+    if args.default_agents is not None:
+        agents = [item.strip() for item in args.default_agents.split(",") if item.strip()]
+        cfg = replace(cfg, default_agents=agents or list(config.DEFAULT_AGENTS))
+    if args.force:
+        config.save_config(cfg)
+    else:
+        try:
+            config.create_config_file(cfg)
+        except FileExistsError:
+            if args.if_missing:
                 print(f"Kept existing config: {terminal_text(path)}")
                 return EXIT_OK
-    skills_root = (getattr(args, "skills_root", None) or "").strip()
-    if not skills_root and not non_interactive:
-        skills_root = input("skills_root: ").strip()
-    if not skills_root:
-        print("error: skills_root must not be empty", file=sys.stderr)
-        return EXIT_CONFIG
-    preferred_locale = getattr(args, "preferred_locale", None)
-    if preferred_locale is None and not non_interactive:
-        preferred_locale = input("preferred_locale [none]: ").strip() or None
-    default_agents_raw = getattr(args, "default_agents", None)
-    if default_agents_raw is None and not non_interactive:
-        default_agents_raw = input("default_agents comma-separated [codex_cli]: ").strip()
-    default_agents = [item.strip() for item in (default_agents_raw or "").split(",") if item.strip()] or ["codex_cli"]
-    build_ssh_rules: tuple[build_ssh.BuildSSHRule, ...] = ()
-    if not non_interactive:
-        wants_ssh = input(
-            "Configure SSH credentials for private build repositories now? [y/N] "
-        ).strip().lower()
-        if wants_ssh in {"y", "yes"}:
-            scope_raw = input("Scope (host or host/namespace): ").strip()
-            agent_answer = input(("Use your ssh-agent (standard Windows pipe)? [Y/n] " if sys.platform == "win32" else "Use your ssh-agent (SSH_AUTH_SOCK)? [Y/n] ")).strip().lower()
-            agent = "auto" if agent_answer in {"", "y", "yes"} else None
-            identity_raw = input(
-                "Identity file (a .pub pins which agent key is offered; empty for none): "
-            ).strip()
-            try:
-                build_ssh.validate_scope(scope_raw)
-                if agent is None and not identity_raw:
-                    raise build_ssh.BuildSSHError(
-                        "select at least one of agent or identity"
-                    )
-                build_ssh_rules = (
-                    build_ssh.BuildSSHRule(
-                        scope=scope_raw,
-                        agent=agent,
-                        identity=identity_raw or None,
-                        known_hosts=None,
-                    ),
-                )
-                build_ssh.parse_rules(build_ssh.serialize_rules(build_ssh_rules))
-            except build_ssh.BuildSSHError as exc:
-                build_ssh_rules = ()
-                print(f"Skipping build-ssh setup: {terminal_text(exc)}")
-                print("You can configure it later with: csk config build-ssh add")
-    cfg = config.GlobalConfig(
-        path=path,
-        skills_root=Path(skills_root).expanduser(),
-        preferred_locale=preferred_locale,
-        default_agents=default_agents,
-        adapter_mode="auto",
-        worktree_alias_pattern=config.DEFAULT_WORKTREE_ALIAS_PATTERN,
-        projects={},
-        build_ssh=build_ssh_rules,
-    )
-    config.save_config(cfg)
+            raise config.ConfigError(f"Another command created {path}; inspect it with csk config show") from None
     print(f"Wrote {terminal_text(path)}")
     print("Shell profile changes are not required: agent skills resolve project and global command shims directly.")
     print("Optional bare project commands for humans: csk shell-init --install")
@@ -1475,19 +1529,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     if not _is_inside_git_worktree(root):
         raise manifest.ManifestError("A git repository is required for csk init")
-    loaded = manifest.load_manifest(root)
-    if loaded is not None:
-        skillfile_deprecations.require_writable({
-            "mcp_servers": loaded.mcp_servers,
-            **({"ignore_mode": loaded.ignore_mode} if loaded.ignore_mode is not None else {}),
-        })
-    ignore_mode = gitignore_gate.effective_mode(root, loaded.ignore_mode if loaded else None)
-    entries = adapters.all_gitignore_entries() + [dev_substitutions.DEV_MANIFEST_NAME]
-    if ignore_mode == "gitignore":
-        gitignore_gate.append_entries(root / ".gitignore", entries)
-    else:
-        gitignore_gate.ensure_ignored(root, entries, mode=ignore_mode)
-    manifest.ensure_project_manifest(root, alias=alias, agents=agents)
+    with ProjectLock(config.config_path().parent, root):
+        loaded = manifest.load_manifest(root)
+        if loaded is not None:
+            skillfile_deprecations.require_writable({
+                "mcp_servers": loaded.mcp_servers,
+                **({"ignore_mode": loaded.ignore_mode} if loaded.ignore_mode is not None else {}),
+            })
+        ignore_mode = gitignore_gate.effective_mode(root, loaded.ignore_mode if loaded else None)
+        entries = adapters.all_gitignore_entries() + [dev_substitutions.DEV_MANIFEST_NAME]
+        if ignore_mode == "gitignore":
+            gitignore_gate.append_entries(root / ".gitignore", entries)
+        else:
+            gitignore_gate.ensure_ignored(root, entries, fix=True, mode=ignore_mode)
+        manifest.ensure_project_manifest(root, alias=alias, agents=agents)
     print(f"Initialized CocoaSkill project at {terminal_text(root)}")
     return EXIT_OK
 
@@ -1496,14 +1551,25 @@ def _cmd_config_show() -> int:
     path = config.config_path()
     print(f"Config path: {terminal_text(path)}")
     try:
-        content = protocol_json.read_bytes(path).decode("utf-8")
+        content = protocol_json.read_bytes(path, follow_symlinks=False).decode("utf-8")
         content = content.replace("\r\n", "\n").replace("\r", "\n")
-    except (FileNotFoundError, NotADirectoryError):
-        print("Config does not exist")
+    except FileNotFoundError:
+        cfg = config.load_config(path)
+        _warn_permissive_posture()
+        print("Config does not exist; using in-memory defaults")
+        print(terminal_document(json.dumps(config.validate_config(cfg), indent=2)))
     except OSError as exc:
         print(f"error: cannot read config at {terminal_text(path)}: {terminal_text(exc)}", file=sys.stderr)
         return EXIT_CONFIG
     else:
+        # This command remains a raw-file diagnostic even for a damaged file.
+        # Only a recognized schema-1 document can establish its implicit posture.
+        try:
+            document = protocol_json.loads(content)
+        except protocol_json.ProtocolJSONError:
+            document = None
+        if isinstance(document, dict) and type(document.get("schema_version")) is int and document["schema_version"] == 1:
+            _warn_permissive_posture()
         print(terminal_document(content), end="")
     return EXIT_OK
 
@@ -1512,7 +1578,10 @@ def _cmd_config_build_ssh(args: argparse.Namespace) -> int:
     if args.build_ssh_command == "doctor":
         config_status = None
         try:
-            rules = config.load_config(quiet=True).build_ssh
+            cfg = config.load_config(quiet=True)
+            rules = cfg.build_ssh
+            if cfg.user_file_was_missing:
+                config_status = "Config: using effective defaults (optional machine config is absent)"
         except (config.ConfigError, OSError, RuntimeError):
             rules = ()
             config_status = "Config: unavailable or invalid; inspecting explicit options and environment only"
@@ -1720,7 +1789,12 @@ def _cmd_project_add(alias: str, path: Path) -> int:
 
     cfg = config.load_config()
     home = cfg.path.parent
-    project_root = path.expanduser()
+    try:
+        project_root = path.expanduser().resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise manifest.ManifestError(f"project path does not exist: {path}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise manifest.ManifestError(f"Cannot access project path {path}: {exc}") from exc
     if dispatch.manager_home_inside_root(home, project_root):
         print(
             f"error: cannot register project {terminal_text(alias)}: the manager home "
@@ -1736,7 +1810,7 @@ def _cmd_project_add(alias: str, path: Path) -> int:
             file=sys.stderr,
         )
         return EXIT_CONFIG
-    updated = config.add_project(cfg, alias, path)
+    updated = config.add_project(cfg, alias, project_root)
     config.validate_config(updated)
     skillfile_deprecations.check_path(project_root / "Skillfile.json")
     manifest.ensure_project_manifest(project_root, alias=alias, agents=cfg.default_agents)
@@ -2189,13 +2263,14 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             reason=args.reason or "",
             pinned_by=getpass.getuser(),
         )
+        _warn_permissive_posture()
         print(f"Pinned audit trust for {terminal_text(args.allow.lower())}: {terminal_text(path)}")
         return EXIT_OK
     errors: list[str] = []
     if args.all:
         if args.target is not None or args.global_scope:
             raise ValueError("--all cannot be combined with a project target or --global")
-        reports = audit_runner.audit_projects(cfg, alias=None, errors=errors) + audit_runner.audit_global(cfg, errors=errors)
+        reports = audit_runner.audit_all(cfg, errors=errors)
     elif args.global_scope:
         if getattr(args, "target", None) is not None or getattr(args, "all", False):
             raise ValueError("--global cannot be combined with a project target or --all")
@@ -2204,6 +2279,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         cfg, alias = _cfg_and_alias_for_target(cfg, args)
         reports = audit_runner.audit_projects(cfg, alias=alias, errors=errors)
 
+    _warn_permissive_posture()
     if args.json:
         payload = audit_pipeline.reports_to_payload(reports)
         if errors:
@@ -2227,6 +2303,7 @@ def _cmd_audit_publish(args: argparse.Namespace) -> int:
     except OSError as exc:
         raise ValueError(f"cannot read audit record file {args.publish}: {exc}") from exc
     registry_url = config.canonical_registry_url(args.registry, field="--registry")
+    _warn_permissive_posture()
     try:
         response = audit_registry.http_publish_record(registry_url, token, record_json)
     except Exception:
@@ -2367,15 +2444,12 @@ def _missing_current_project_message(command: str, start: Path, cfg: config.Glob
 
 
 def _init_agents(args: argparse.Namespace) -> list[str]:
+    cfg = config.load_config()
     if args.agents is not None:
         agents = [item.strip() for item in args.agents.split(",") if item.strip()]
         if not agents:
             raise manifest.ManifestError("--agents must contain at least one agent")
         return agents
-    try:
-        cfg = config.load_config()
-    except config.ConfigError:
-        return list(config.DEFAULT_AGENTS)
     return list(cfg.default_agents or config.DEFAULT_AGENTS)
 
 

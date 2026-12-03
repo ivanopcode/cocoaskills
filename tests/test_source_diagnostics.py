@@ -80,14 +80,14 @@ def test_schema2_manifest_needs_no_legacy_opt_in_hint() -> None:
 
 
 def test_remediation_table_completeness_derived_from_error_modules() -> None:
-    """Every error-module code is rendered or explicitly extra (13 + 3)."""
+    """Every error-module code is rendered or explicitly extra (14 + 3)."""
 
     collected = _code_constants(source_errors) | _code_constants(repository_policy)
-    assert len(collected) == 16, sorted(collected)
+    assert len(collected) == 17, sorted(collected)
     assert set(source_diagnostics.REMEDIATION_BY_CODE) == set(
         source_diagnostics.STABLE_DIAGNOSTIC_CODES
     )
-    assert len(source_diagnostics.STABLE_DIAGNOSTIC_CODES) == 13
+    assert len(source_diagnostics.STABLE_DIAGNOSTIC_CODES) == 14
     assert collected - set(source_diagnostics.REMEDIATION_BY_CODE) == set(
         source_diagnostics.NON_PROTOCOL_SOURCE_CODES
     )
@@ -106,6 +106,7 @@ def test_stable_codes_follow_protocol_order() -> None:
         "source_member_invalid",
         "source_name_conflict",
         "source_output_overlap",
+        "source_ownership_unproven",
         "source_snapshot_changed",
         "source_snapshot_unavailable",
         "source_lock_stale",

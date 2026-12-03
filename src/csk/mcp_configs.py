@@ -144,12 +144,6 @@ def _entries_in_file(path: Path) -> dict[str, object]:
         elif path.name in _OPENCODE_FILES:
             loaded = protocol_json.loads_compatible(protocol_json.read_bytes(path))
             servers = loaded.get("mcp", {}) if isinstance(loaded, dict) else {}
-            if isinstance(servers, dict):
-                servers = {
-                    name: entry
-                    for name, entry in servers.items()
-                    if not (isinstance(entry, dict) and entry.get("enabled") is False)
-                }
         else:
             loaded = protocol_json.loads_compatible(protocol_json.read_bytes(path))
             servers = loaded.get("mcpServers", {}) if isinstance(loaded, dict) else {}
@@ -157,7 +151,11 @@ def _entries_in_file(path: Path) -> dict[str, object]:
         return {}
     if not isinstance(servers, dict):
         return {}
-    return {name: entry for name, entry in servers.items() if isinstance(name, str) and name}
+    entries = {name: entry for name, entry in servers.items() if isinstance(name, str) and name}
+    if path.suffix == ".toml" or path.name in _OPENCODE_FILES:
+        entries = {name: entry for name, entry in entries.items()
+                   if not (isinstance(entry, dict) and entry.get("enabled") is False)}
+    return entries
 
 
 def _claude_disabled_servers(project_root: Path) -> set[str]:

@@ -595,9 +595,9 @@ def test_go_toolchain_family_and_patch_change_identity_and_cache_key() -> None:
     # Family and patch changes independently select distinct source-aware cache keys.
     build = _local_build_input()
     versions = (
-        "go version go1.27.3 darwin/arm64",
-        "go version go1.26.10 darwin/arm64",
         "go version go1.27.4 darwin/arm64",
+        "go version go1.26.11 darwin/arm64",
+        "go version go1.27.5 darwin/arm64",
     )
     identities = [replace(build.toolchain, go_version=version) for version in versions]
     inputs = [

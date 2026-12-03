@@ -39,6 +39,7 @@ from . import (
     gitignore_gate,
     mcp_project,
     hashing,
+    hook_trust,
     hybrid,
     install_marker,
     locale,
@@ -639,9 +640,6 @@ def _install_schema2_once(
     mcp_plan = None
     try:
         if project_manifest.schema_version == 3:
-            if not options.dry_run:
-                with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
-                    _transaction_engine(config.path.parent).recover(recovery_lock)
             mcp_plan = mcp_project.plan_project(
                 project.path,
                 project_manifest.agents or project.agents or config.default_agents,
@@ -923,11 +921,29 @@ def _generation_after_gate_writes(
     return current
 
 
+def _recover_source_plan(
+    home: Path,
+    project_root: Path,
+    declaration: manifest.ProjectManifest,
+    guard: locking.ManagerHomeLock,
+) -> None:
+    """Revalidate a project declaration under its home lock before a source write."""
+    guard.assert_held()
+    if transactions.TransactionEngine(home).first_pending_transaction() is not None:
+        _transaction_engine(home).recover(guard)
+        # Replay may restore either the declaration or the ignore policy itself.
+        raise _concurrent_state_change("project state changed during transaction recovery")
+    if manifest.load_manifest(project_root) != declaration:
+        raise _concurrent_state_change("project declaration changed during recovery")
+
+
 def _publish_empty_dispatch_scope(
     config: GlobalConfig,
     project: ProjectConfig,
     options: InstallOptions,
     result: ProjectResult,
+    *,
+    source_declaration: manifest.ProjectManifest | None = None,
 ) -> None:
     """Publish an empty dispatch scope for a registered-but-skipped project.
 
@@ -957,7 +973,9 @@ def _publish_empty_dispatch_scope(
         )
         return
     try:
-        with locking.ManagerHomeLock(config.path.parent):
+        with locking.ManagerHomeLock(config.path.parent) as guard:
+            if source_declaration is not None:
+                _recover_source_plan(config.path.parent, project.path, source_declaration, guard)
             # A skipped project cannot install, so the migration remedy
             # could never run: always a plain boundary, never a tombstone.
             _generation, warnings = dispatch.publish_empty_scope(
@@ -1008,6 +1026,25 @@ def _install_project_once(
             _publish_empty_dispatch_scope(config, project, options, result)
             return result
 
+        if project_manifest.schema_version in (2, 3):
+            # Resolve journals before any ignore repair, skip or ownership scan.
+            # Only recovery may consume prepared sidecars.
+            recovery = transactions.TransactionEngine(config.path.parent)
+            try:
+                if options.dry_run:
+                    recovery.check_recovery_for_plan()
+                elif recovery.first_pending_transaction() is not None:
+                    with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
+                        _recover_source_plan(config.path.parent, project.path, project_manifest, recovery_lock)
+            except transactions.TransactionError as exc:
+                result.status = "failed"
+                message = _schema2_failure_text(exc, verbose=options.verbose)
+                if project_manifest.schema_version == 3:
+                    _record_mcp_failure(result, None, exc, dry_run=options.dry_run, detail=message)
+                else:
+                    result.errors.append(message)
+                return result
+
         agents = project_manifest.agents or project.agents or config.default_agents
         expected_ignore = adapters.required_gitignore_entries(agents)
         ignore_mode = gitignore_gate.effective_mode(project.path, project_manifest.ignore_mode)
@@ -1021,10 +1058,15 @@ def _install_project_once(
                     proposed = gitignore_gate.plan_ignored(project.path, expected_ignore, fix=True, mode=ignore_mode)
                     with tempfile.TemporaryDirectory(prefix=".csk-ignore-") as temporary:
                         gitignore_gate.verify_planned_ignored(project.path, expected_ignore, proposed, Path(temporary), mode=ignore_mode)
+                elif project_manifest.schema_version == 2 and options.fix_gitignore and not options.dry_run:
+                    # A different project can leave a journal after the initial clean scan.
+                    with locking.ManagerHomeLock(config.path.parent) as recovery_lock:
+                        _recover_source_plan(config.path.parent, project.path, project_manifest, recovery_lock)
+                        gitignore_gate.ensure_ignored(project.path, expected_ignore, fix=True, mode=ignore_mode)
                 else:
                     gitignore_gate.ensure_ignored(
                         project.path, expected_ignore,
-                        fix=options.fix_gitignore and not options.dry_run, mode=ignore_mode,
+                        fix=ignore_mode == "exclude" or (options.fix_gitignore and not options.dry_run), mode=ignore_mode,
                     )
         except gitignore_gate.GitignoreError as exc:
             if ignore_mode == "exclude":
@@ -1033,7 +1075,10 @@ def _install_project_once(
                 return result
             result.status = "skipped"
             result.messages.append(f"{terminal_text(project.alias)}: {terminal_text(exc.code)}: {exc}; skipped")
-            _publish_empty_dispatch_scope(config, project, options, result)
+            _publish_empty_dispatch_scope(
+                config, project, options, result,
+                source_declaration=project_manifest if project_manifest.schema_version == 2 else None,
+            )
             return result
 
         if project_manifest.schema_version in (2, 3):
@@ -1058,12 +1103,12 @@ def _install_project_once(
                     "strict audit refuses substituted installs"
                 )
             try:
-                gitignore_gate.ensure_ignored(
-                    project.path,
-                    [dev_substitutions.DEV_MANIFEST_NAME],
-                    fix=options.fix_gitignore and not options.dry_run,
-                    mode=ignore_mode,
-                )
+                # The full exclude plan already includes the dev manifest.
+                if ignore_mode != "exclude":
+                    gitignore_gate.ensure_ignored(
+                        project.path, [dev_substitutions.DEV_MANIFEST_NAME],
+                        fix=options.fix_gitignore and not options.dry_run, mode=ignore_mode,
+                    )
             except gitignore_gate.GitignoreError as exc:
                 result.status = "skipped"
                 result.messages.append(f"{terminal_text(project.alias)}: {exc}; skipped")
@@ -1180,10 +1225,18 @@ def _install_project_once(
                     generation_probe,
                     expected_generation,
                 )
-            if options.strict_tags:
-                _check_moved_tags_strict(project.path / ".agents" / "skills", plans)
-            else:
-                result.messages.extend(_moved_tag_warnings(project.path / ".agents" / "skills", plans))
+            marker_roots = {project.path / ".agents" / "skills": [
+                plan for plan in plans if plan.decl.name not in hybrid_store_names
+            ]}
+            if hybrid_store_names:
+                marker_roots[hybrid.hybrid_skills_root(config.path.parent)] = [
+                    plan for plan in plans if plan.decl.name in hybrid_store_names
+                ]
+            for marker_root, scope_plans in marker_roots.items():
+                if options.strict_tags:
+                    _check_moved_tags_strict(marker_root, scope_plans)
+                else:
+                    result.messages.extend(_moved_tag_warnings(marker_root, scope_plans))
 
             if operator_search_path is None:
                 raise AssertionError("build planning requires an operator search path")
@@ -1196,6 +1249,7 @@ def _install_project_once(
                 build_planner.plan_builds(
                     build_providers,
                     manager_home=config.path.parent,
+                    allow_toolchain_download=not options.dry_run,
                     operator_search_path=operator_search_path,
                     go_future_families=config_module.resolve_go_future_families(
                         config.builds
@@ -2432,27 +2486,18 @@ def _publish_external_builds(
             tempfile.TemporaryDirectory(prefix="csk-external-build-operation-")
         )
     )
-    session = stack.enter_context(
-        build_toolchain.establish_toolchain(
-            build_toolchain.ToolchainConfig(
-                private_base=private_base,
-                operator_search_path=operator_search_path,
-                forbidden_roots=tuple(
-                    path
-                    for path in (
-                        config.path.parent,
-                        project_root,
-                        config.skills_root,
-                        *(node.repo for node in nodes),
-                    )
-                    if path.exists()
-                ),
-                go_future_families=config_module.resolve_go_future_families(
-                    config.builds
-                ),
-            )
-        )
+    toolchain_config = build_toolchain.ToolchainConfig(
+        private_base=private_base,
+        operator_search_path=operator_search_path,
+        forbidden_roots=tuple(
+            path for path in (project_root, config.skills_root, *(node.repo for node in nodes))
+            if path.exists()
+        ),
+        go_future_families=config_module.resolve_go_future_families(config.builds),
+        provisioning_home=config.path.parent,
+        allow_toolchain_download=not dry_run,
     )
+    session = stack.enter_context(build_toolchain.establish_toolchain(toolchain_config))
     compiler = build_repository_pipeline.ExistingGoV1Session(session)
     store = build_repository_pipeline.DiskProtectedStore(
         config.path.parent / "external-builds"
@@ -2803,6 +2848,8 @@ def _materialization_targets(
     adapters.warn_unknown_agents(agents)
     home = Path(os.path.abspath(config.path.parent))
     project_root = Path(os.path.abspath(project.path))
+    if dispatch.publish_supported():
+        dispatch.check_project_home_separation(home, project_root)
     project_skills = project_root / ".agents" / "skills"
     hybrid_skills = hybrid.hybrid_skills_root(home)
     runtime_root = home / "runtime"
@@ -2954,6 +3001,11 @@ def _materialization_targets(
                 identifier=name,
                 live_path=project_root / ".agents" / name,
             )
+        )
+
+    if hook_trust.approval_store_problem(home) is None:
+        targets.append(
+            _MaterializationTarget("55-hook-approvals", "project-shell", home / hook_trust.STATE_FILE)
         )
 
     project_context_names = tuple(
@@ -3198,30 +3250,22 @@ def _build_private_misses(
         )
     selected_executable = next(iter(selected_executables))
     assert selected_executable is not None
-    forbidden = tuple(
-        path
-        for path in (
-            config.path.parent,
-            *operation_roots,
-            config.skills_root,
-            *(node.repo for node in nodes),
-            *(provider.snapshot.path for provider in providers),
-        )
-        if path.exists()
-    )
-    session = stack.enter_context(
-        build_toolchain.establish_toolchain(
-            build_toolchain.ToolchainConfig(
-                private_base=private_base,
-                operator_search_path=operator_search_path,
-                forbidden_roots=forbidden,
-                go_executable=selected_executable,
-                go_future_families=config_module.resolve_go_future_families(
-                    config.builds
-                ),
+    toolchain_config = build_toolchain.ToolchainConfig(
+        private_base=private_base,
+        operator_search_path=operator_search_path,
+        forbidden_roots=tuple(
+            path
+            for path in (
+                *operation_roots, config.skills_root, *(node.repo for node in nodes),
+                *(provider.snapshot.path for provider in providers),
             )
-        )
+            if path.exists()
+        ),
+        go_future_families=config_module.resolve_go_future_families(config.builds),
+        provisioning_home=config.path.parent,
+        go_executable=selected_executable,
     )
+    session = stack.enter_context(build_toolchain.establish_toolchain(toolchain_config))
     for plan in plans:
         if isinstance(plan.input, build_metadata.SourceAwareBuildInput):
             if not allow_source_aware:
@@ -3881,6 +3925,14 @@ def _stage_materialization(
     )
     shims.remove_stale_shims(staged_project, expected_commands)
     env_files.write_env_files(staged_project)
+    if not any(target.target_class == "55-hook-approvals" for target in materialization_targets):
+        # The shell hook treats these fragments as unapproved and still sources
+        # them, so an unsafe approval store warns instead of failing the install.
+        problem = hook_trust.approval_store_problem(config.path.parent) or "approval state changed"
+        messages.append(
+            f"{project.alias}: warning: shell_hook_env_unapproved: approvals for .agents/env.sh "
+            f"and .agents/env.ps1 were not recorded: {terminal_text(problem)}"
+        )
     _prune_staged_runtime(
         config,
         project.path,
@@ -3943,6 +3995,10 @@ def _stage_materialization(
             desired[key] = (
                 staged_project / ".agents" / target.identifier
             )
+        elif target.target_class == "55-hook-approvals":
+            staged_approvals = staged_home / hook_trust.STATE_FILE
+            hook_trust.stage_manager_records(config.path.parent, project.path, staged_project, staged_approvals)
+            desired[key] = staged_approvals
         elif target.target_class == "80-removal":
             desired[key] = None
         else:

@@ -92,6 +92,49 @@ def _host_native_target() -> build_toolchain.NativeTarget:
     return build_toolchain.NativeTarget(goos=goos, goarch=goarch, tuning=tuning)
 
 
+def _without_managed_go(monkeypatch: pytest.MonkeyPatch) -> str:
+    import platform
+    import sys
+
+    from csk.builds import go_provision
+
+    # The missing-toolchain case has no compatible host root, cached compiler or download.
+    monkeypatch.setattr(go_provision, "HOST_ROOTS", ())
+    monkeypatch.delenv("CSK_GO", raising=False)
+    monkeypatch.delenv("GOROOT", raising=False)
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
+    if sys.platform in {"darwin", "linux"} and platform.machine().lower() in {
+        "amd64", "x86_64", "arm64", "aarch64",
+    }:
+        return "go-v1 go_toolchain_missing: no sealed or compatible trusted host Go toolchain is available"
+    return "go-v1 go_toolchain_missing: set CSK_GO or GOROOT on this platform"
+
+
+def _arm_managed_go_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[str, list[object]]:
+    """Allow a managed Go download whose transport only records the request.
+
+    Unlike ``_without_managed_go`` the download opt-out is cleared, so the
+    install's own dry-run flag is the only guard that keeps the transfer away.
+    """
+    from csk.builds import go_provision
+
+    monkeypatch.setattr(go_provision, "HOST_ROOTS", ())
+    for name in ("CSK_GO", "GOROOT", "CSK_NO_AUTO_TOOLCHAIN"):
+        monkeypatch.delenv(name, raising=False)
+    pin = go_provision.Pin("linux-amd64", "0" * 64)
+    monkeypatch.setattr(go_provision, "_native_pin", lambda: pin)
+    requests: list[object] = []
+    monkeypatch.setattr(
+        go_provision, "_download", lambda selected, _output: requests.append(selected)
+    )
+    return (
+        "go-v1 go_toolchain_missing: no sealed or compatible trusted host Go toolchain is available",
+        requests,
+    )
+
+
 def _stub_trusted_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
     host = _host_native_target()
 
@@ -101,7 +144,7 @@ def _stub_trusted_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
             algorithm=build_toolchain.TOOLCHAIN_ALGORITHM,
             content_sha256="sha256:" + "a" * 64,
             go_relpath=build_toolchain.GO_RELPATH,
-            go_version=f"go version go1.27.3 {host.goos}/{host.goarch}",
+            go_version=f"go version go1.27.4 {host.goos}/{host.goarch}",
         )
 
         def __init__(self, toolchain_config: build_toolchain.ToolchainConfig):
@@ -1145,9 +1188,15 @@ def test_schema_v6_build_root_stays_out_of_dry_run_real_and_up_to_date_context(
     assert not (csk_home / "runtime" / "skill-build").exists()
 
 
+# A project dry run without a usable Go fails the whole plan and writes nothing, both when downloads
+# are opted out and when they are allowed: in the armed case the dry-run flag alone keeps the
+# managed download from starting, and the real install is the positive control that requests it.
+@pytest.mark.parametrize("downloads", ["opted-out", "armed"])
 def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
-    monkeypatch, tmp_path, skills_root, csk_home
+    monkeypatch, tmp_path, skills_root, csk_home, downloads
 ):
+    if downloads == "armed" and os.name == "nt":
+        pytest.skip("automatic Go provisioning is limited to POSIX hosts")
     project = make_project(tmp_path)
     make_skill_repo(
         skills_root,
@@ -1192,6 +1241,10 @@ def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
     watched = (project, csk_home, skills_root, Path.home())
     before = _filesystem_state(watched)
 
+    if downloads == "armed":
+        missing_go, requests = _arm_managed_go_download(monkeypatch)
+    else:
+        missing_go, requests = _without_managed_go(monkeypatch), []
     result = installer.install(
         cfg,
         options=installer.InstallOptions(dry_run=True),
@@ -1199,15 +1252,15 @@ def test_project_dry_run_missing_go_fails_whole_plan_without_mutation(
 
     after = _filesystem_state(watched)
     assert result.status == "failed"
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not any("(planned)" in message for message in result.messages)
     assert before == after
+    assert requests == [] and not (csk_home / "tools").exists()
+    if downloads == "armed":
+        real = installer.install(cfg)[0]
+        assert len(requests) == 1
+        assert real.errors == ["go-v1 toolchain_provisioning_digest_mismatch: linux-amd64"]
 
 
 def test_real_install_requires_build_toolchain_before_mutation(
@@ -1247,14 +1300,10 @@ def test_real_install_requires_build_toolchain_before_mutation(
     cfg = make_config(csk_home, skills_root, project)
     set_path_with_git_without_go(monkeypatch, tmp_path)
 
+    missing_go = _without_managed_go(monkeypatch)
     result = installer.install(cfg)[0]
 
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not (project / ".agents").exists()
     assert not (csk_home / "build-cache").exists()
@@ -1424,7 +1473,7 @@ def test_compiled_dry_run_preserves_every_persistent_surface(
             algorithm=build_toolchain.TOOLCHAIN_ALGORITHM,
             content_sha256="sha256:" + "a" * 64,
             go_relpath=build_toolchain.GO_RELPATH,
-            go_version="go version go1.27.3 darwin/arm64",
+            go_version="go version go1.27.4 darwin/arm64",
         )
 
         def __enter__(self):
@@ -2078,11 +2127,42 @@ def test_marker_schema_mismatch_is_repaired_without_aliasing_v2_as_v3(tmp_path, 
     marker["schema_version"] = 3
     marker_path.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
 
+    # A mistagged marker never proves currentness; its valid v2 inventory permits replacement.
+    with pytest.raises(install_marker.InstallMarkerError):
+        install_marker.read_install_marker(marker_path.read_bytes())
     result = installer.install(cfg)[0]
 
     assert not result.errors
     repaired = json.loads(marker_path.read_text(encoding="utf-8"))
     assert repaired["schema_version"] == 2
+
+
+# A mistagged marker must validate in full as v2 and belong to the exact context being replaced.
+@pytest.mark.parametrize("fault", ["files", "name", "version"])
+def test_unproven_mistagged_inventory_preserves_context(tmp_path, skills_root, csk_home, fault):
+    project = make_project(tmp_path)
+    make_skill_repo(skills_root, "skill-a", tag="v1")
+    write_skillfile(project, {"schema_version": 1, "skills": [{"name": "skill-a", "tag": "v1"}]})
+    cfg = make_config(csk_home, skills_root, project)
+    assert not installer.install(cfg)[0].errors
+    context = project / ".agents/skills/skill-a"
+    path = context / ".csk-install.json"
+    original = path.read_bytes()
+    marker = json.loads(original)
+    marker["schema_version"] = 3
+    if fault == "files":
+        marker["files"] = False
+    elif fault == "name":
+        marker["name"] = "other-skill"
+    else:
+        marker["schema_version"] = 11
+    path.write_text(json.dumps(marker), encoding="utf-8")
+    before = (path.read_bytes(), (context / "SKILL.md").read_bytes())
+    refused = installer.install(cfg)[0]
+    assert any("runtime_inventory_unavailable" in error for error in refused.errors)
+    assert (path.read_bytes(), (context / "SKILL.md").read_bytes()) == before
+    path.write_bytes(original)
+    assert not installer.install(cfg)[0].errors
 
 
 def test_snapshot_cache_reused_for_same_skill_commit_across_projects(tmp_path, skills_root, csk_home):

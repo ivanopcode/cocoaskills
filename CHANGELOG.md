@@ -7,6 +7,172 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Status reports machine security posture and the origin of effective settings. Project shell environments can be approved by digest, listed and revoked. Diagnostic commands report permissive posture.
+  The shell hook checks the selected project `.agents/env.sh` or `.agents/env.ps1`
+  against these approvals: it starts the csk interpreter once per project
+  activation and warns once per session with `shell_hook_env_unapproved` or
+  `shell_hook_env_changed` and the `csk hook approve` command. This release
+  (revision `A-warning`) still sources the file by its path. Rerun
+  `csk shell-init --install` after upgrading or moving csk to refresh a cached
+  hook.
+
+- Go-built skills can reuse a trusted system installation or provision the pinned
+  Go 1.27.4 release on macOS and Linux (amd64 and arm64). Set `CSK_GO` or
+  `GOROOT` to select an installation, including on Windows. Go 1.26 requires
+  at least 1.26.11 and Go 1.27 at least 1.27.4. Set `CSK_NO_AUTO_TOOLCHAIN=1`
+  to disable downloads.
+  A system installation is reused only when it and its parent directories belong
+  to root or the current user, are not writable by other users, and are writable
+  by their group only for root (gid 0) or, on macOS, admin (gid 80). A standard
+  Homebrew prefix is usable; a prefix shared through another group is skipped
+  with `go_root_skipped`, and csk downloads Go unless `CSK_GO` is set. A damaged stored
+  toolchain is kept, a qualified system installation still serves the build, and
+  the refusal names the exact store entry to move away. `CSK_NO_AUTO_TOOLCHAIN`
+  accepts `1`, `true`, `yes` or `on` to disable downloads and `0`, `false`, `no`,
+  `off` or an empty value to allow them; other values are refused. A `GOROOT` or
+  `CSK_GO` that names csk's own stored Go selects that copy. A slow download
+  keeps going for up to an hour; one that receives no data for 30 seconds or
+  runs longer fails with `toolchain_download_timeout`, separate from the 256 MiB
+  size limit.
+
+- csk can initialize, install and inspect projects before creating a machine configuration.
+  Configuration writes create a validated schema-1 file on first use. The optional
+  `csk bootstrap` uses the skills directory beside the config file by default.
+- Added `csk cache prune` with per-source retention, age windows, dry runs and JSON
+  reports. Snapshot garbage collection now honors source locks and a 24-hour grace period.
+  Snapshot ages count from publication on every platform, Windows included.
+
+### Changed
+
+- Automatic recovery keeps a transaction journal whose recorded project and Git common directory are missing, because a moved, renamed or unmounted project looks the same as a deleted one. It changes nothing and reports `transaction_project_missing` with the journal ID and project path. Restore the project at that path and rerun `csk install`, or, after confirming the deletion, run `csk recover --rollback ID`. That command now also finishes cleanup of a committed journal whose project is missing, and warns which project part it discarded. If it stops after giving the project up, rerun it: csk never touches files at a given-up path again, even when the project returns.
+
+- A schema-1 user configuration without `skills_root` now fails even when the system configuration supplies it, because the frozen schema requires the field in the user file. The error names both files and the value to add; copy `skills_root` from the system file into the user file.
+
+- `csk gc` now exits 1 when reading the snapshot or runtime store, or removing an entry, fails, so scripts can detect an unfinished cleanup. Entries retained on purpose (uncertain references or cache boundaries, unexpected files beside a snapshot, a modified runtime tree) only produce warnings and exit 0, as in 0.24.1.
+
+- Publishing a Skillfile, a project `.gitignore` or Git `info/exclude` now refuses when csk cannot keep the file's POSIX owner and group, for example in a group-writable shared repository where another user owns the file. 0.24.1 replaced the file and made the current user its owner.
+
+- `csk init`, `csk add` and `csk remove` share one project lock. The first `csk init` may create that lock file in the manager directory, even before a machine `config.json` exists.
+
+- Strict audit (`audit.mode: strict`) blocks a skill that contains a file larger than 1,000,000 bytes, binary files included, whatever `fail_on` says, because csk cannot scan such a file completely. The default advisory audit only warns.
+
+- Expanded regression coverage for interrupted transactions, external build activation and retention of uncertain runtime and snapshot state.
+
+- **Breaking:** Go builds no longer take `go` from `PATH` or from goenv, asdf or
+  mise shims. `CSK_GO` or an exported `GOROOT` now selects Go strictly and is
+  never overridden: an old `export GOROOT` that names an unsupported Go now
+  refuses instead of falling back to a newer Go on `PATH`. Windows and Linux
+  other than amd64 and arm64 need `CSK_GO` or `GOROOT`. Elsewhere csk reuses a
+  qualified system Go at the fixed roots or downloads Go 1.27.4 (about 70 MB)
+  from go.dev on the first build. Go 1.26.10 and 1.27.3 are now refused: the
+  floors 1.26.11 and 1.27.4 are the first releases with the 2026-11-10 toolchain
+  security fixes (cgo, the go command, the compiler, the linker and net/http),
+  which also carry the 2026-10-19 crypto/x509 fix. The downloaded Go takes about
+  230 MB in `<csk-home>/tools/store/go/<version>/` and is never removed
+  automatically; to reclaim it, stop csk and delete that directory (see
+  `docs/cli.md`).
+- The shell hook warns once per session when the selected project `.agents/env.sh`
+  or `.agents/env.ps1` is unapproved or changed, and still sources it by its path
+  as before. Fragments written by every earlier csk release, LF or CRLF, and
+  edited fragments keep their `CSK_PROJECT_ROOT` and `PATH`.
+
+- A fragment whose trust cannot be established (a linked fragment or `.agents`
+  directory, an unreadable file, or a linked or group-writable manager home) is
+  reported once as `shell_hook_env_unapproved` and still sourced; the hook no
+  longer skips activation or repeats a message on every prompt. With a
+  group-writable manager home, `csk install` and `csk status` keep working:
+  install does not record approvals and prints the reason with the remedy
+  (`chmod go-w <home>`), and status reports each fragment as unapproved with a
+  `reason`.
+
+- The shell hook starts its trust check through Homebrew's stable `opt` path
+  instead of the versioned `Cellar` keg, and site installations run it by module
+  name, so `brew upgrade` followed by cleanup no longer breaks activation.
+  Run `csk shell-init --install` once after upgrading to 0.25.0 to regenerate a
+  cached hook, and again after moving or removing the csk installation.
+
+### Fixed
+
+- On Windows, csk running elevated accepts a manager home and shell-hook approval
+  file owned by its token's default owner (`BUILTIN\Administrators`), the owner
+  Windows gives the files csk creates there; permissions are still checked.
+
+- Posture rows report a value that an unlocked system default supplies as
+  `profile`, not `explicit`, and report both audit rows as `lock` when the
+  system file locks `audit`, as the manager profile defines provenance.
+
+- The `security_posture_permissive` warning no longer reads as an instruction
+  to add `security_posture` to a schema-1 machine configuration, which made
+  every command fail; it names the schema-1 settings instead. A
+  `security_posture` field in a schema-1 machine or system file is refused with
+  an error naming the field and the schema it requires. Approval writes report
+  their own failures as shell-hook approvals.
+
+- `csk status` reports a linked, special or unreadable project shell fragment as
+  one row with a `reason` and continues; it no longer prints a traceback or
+  aborts `--all` and `--check` for every project.
+
+- Serialize project initialization. Preserve POSIX ownership and synchronize the directory when publishing project manifests and ignore files.
+
+- Apply incomplete-audit policy consistently and identify download pipelines that invoke a supported interpreter through an explicit path or wrapper.
+
+- Recover independent transactions after a project disappears and identify journals that need manual repair.
+
+- A manager home or project below a system or user link, such as macOS `/tmp` and `/var` or Fedora Atomic `/home`, works again for installs and `csk gc`. Links inside the manager home or a project are still refused.
+
+- Windows with Python 3.12 or later no longer reports an unchanged consumer registry, source lock or ignore file as changed while csk reads it.
+
+- Report obstructed user command directories when selecting a fallback.
+
+- Resolve relative hybrid project paths at registration.
+
+- Read legacy consumer registries and give repair guidance when verification fails. The consumer registry is read through a linked or execute-only directory above the manager home; a damaged registry and an unreachable manager home now report different errors that name the file and a supported remedy.
+
+- Report blocked snapshot removals and retain the ordering of complete snapshots with unexpected neighbors.
+
+- `csk gc` ignores Finder `.DS_Store` files in the runtime and skill stores and plain files such as a README in a skill store, and says when it skips the snapshot sweep. A linked cache root stays preserved and no longer counts as a failed cleanup.
+
+- Creating a missing Git `info/exclude` or project `.gitignore` works again on file systems without hard links, such as exFAT, FAT, SMB and some FUSE mounts.
+
+- Report configuration read errors consistently and preserve inherited settings across writes.
+
+- The read-only build SSH doctor identifies effective defaults when the optional
+  machine file is absent and reports configuration read failures separately.
+
+- Report incompatible attestation flags, missing audit scopes and unproven source
+  ownership. Recover interrupted source installs before classifying canonical
+  entries and report pending recovery during dry runs. Preserve dry-run state, honor existing audit pins, and classify
+  local packages and mixed Go build commands correctly. Resolve registered
+  paths at registration, preserve native PowerShell PATH entries, and retain
+  external cache entries with unreadable boundaries.
+
+- Preserve installed state when a context marker or consumer registry cannot be
+  validated. Global installs preserve all runtimes and report uncertain consumer
+  membership while publishing migration refusals for unknown project histories.
+  Check moved tags in the owning project or hybrid store.
+- Honor spaced source revocation patterns, block truncated finding inventories
+  at the critical threshold, recognize versioned Python pipe targets, and block
+  oversized backend requests in strict audit mode.
+- Suppress askpass programs during Git credential lookup, disclose unverified
+  MCP package-manager commands before consent, and exclude disabled Codex MCP
+  entries from configured dependencies.
+- Selective global installs preserve context and commands for a directly declared, installed provider reached through a runtime dependency.
+- Global command publication reports a skipped linked user bin even when it finds a usable fallback.
+
+- Concurrent installs now publish complete snapshots from private staging directories.
+  Legacy runtime validation can read snapshots through a linked cache root. Garbage
+  collection continues to preserve it. External repository SSH accepts POSIX agent
+  socket and known-hosts paths containing spaces and refuses paths that OpenSSH
+  could expand to a different location.
+
+- Publish Skillfile and project ignore edits atomically and refuse linked files.
+  Selective global installation stops when an unselected marker cannot be read.
+  Publication accepts a stable alias above an admitted project or manager home.
+  Preparing transactions can discard private Git exclude staging after a consumer
+  disappears if the recorded Git common directory still proves its identity.
+
 ## [0.24.1] - 2026-12-01
 
 ### Fixed

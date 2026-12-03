@@ -191,6 +191,12 @@ def test_audit_refuses_incomplete_selection_without_publication(
                     "malformed": "source_member_invalid", "unreadable": "source_member_invalid"}[bad]
         assert expected in captured.err
         assert not captured.out.strip()  # No partial success payload on selection failure.
+        # Only aggregate audit returns a JSON error for an empty selected scope, with a single scope label.
+        if bad == "empty":
+            assert cli.main(["audit", "--all", "--json"]) == 2
+            aggregate = json.loads(capsys.readouterr().out)
+            assert aggregate["reports"] == []
+            assert "app: no selected skills to audit" in aggregate["errors"]
         assert before_project == _tree(project)
         assert not (csk_home / "runtime").exists()
         assert not (csk_home / "store").exists()

@@ -185,6 +185,78 @@ def test_operator_identity_reaches_ssh_and_admits_the_locked_commit(
     assert "StrictHostKeyChecking=yes" in argv
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX OpenSSH configuration syntax")
+@pytest.mark.parametrize("directory", ["operator", "operator  data"])
+def test_openssh_preserves_operator_path_values(tmp_path: Path, directory: str) -> None:
+    # The actual OpenSSH parser must preserve each -o path, including repeated spaces.
+    ssh = shutil.which("ssh")
+    if ssh is None:
+        pytest.skip("OpenSSH is unavailable")
+    root = tmp_path / directory
+    root.mkdir()
+    config = root / "config"
+    config.touch()
+    agent = root / "agent.sock"
+    policy = git_admission.SSHPolicy(
+        wrapper=root / "wrapper", ssh=Path(ssh), expected_host=EXPECTED_HOST,
+        repository_path=EXPECTED_PATH, empty_config=config,
+        known_hosts=root / "known_hosts", empty_known_hosts=root / "empty",
+        agent_socket=agent,
+    )
+    argv = git_admission.exact_ssh_command(
+        policy, [str(policy.wrapper), EXPECTED_HOST, f"git-upload-pack '{EXPECTED_PATH}'"],
+    )
+    result = subprocess.run(
+        [argv[0], "-G", *argv[1:]], cwd=root, env={"HOME": str(root), "LC_ALL": "C"},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert f"identityagent {agent}" in lines
+    assert f"userknownhostsfile {policy.known_hosts}" in lines
+    assert f"globalknownhostsfile {policy.empty_known_hosts}" in lines
+
+
+@pytest.mark.parametrize("token", ["%h", "${HOME}"])
+@pytest.mark.parametrize("field", ["agent_socket", "known_hosts", "empty_known_hosts", "identity"])
+def test_ssh_command_refuses_expandable_paths(tmp_path: Path, token: str, field: str) -> None:
+    # Pinned trust, identity and agent paths refuse expansion before SSH runs.
+    from dataclasses import replace
+
+    root = tmp_path.resolve()
+    policy = git_admission.SSHPolicy(
+        wrapper=root / "wrapper", ssh=root / "ssh", expected_host=EXPECTED_HOST,
+        repository_path=EXPECTED_PATH, empty_config=root / "config",
+        known_hosts=root / "known hosts", empty_known_hosts=root / "empty",
+        agent_socket=root / "agent socket",
+    )
+    argv = [str(policy.wrapper), EXPECTED_HOST, f"git-upload-pack '{EXPECTED_PATH}'"]
+    assert git_admission.exact_ssh_command(policy, argv)[0] == str(policy.ssh)
+    bad = replace(policy, **{field: root / f"first {token}"})
+    with pytest.raises(git_admission.GitAdmissionError, match="SSH would expand the pinned path") as error:
+        git_admission.exact_ssh_command(bad, argv)
+    assert error.value.code == git_admission.IDENTITY_INVALID
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX operator symlinks")
+def test_operator_ssh_refuses_expandable_symlink_target(tmp_path: Path) -> None:
+    # A literal operator alias must not hide a token in its resolved target.
+    valid = _known_hosts(tmp_path / "first last")
+    alias = tmp_path / "alias"
+    alias.symlink_to(valid)
+    selected = git_admission.OperatorSSHCredentials(known_hosts=alias)
+    assert git_admission.validate_operator_ssh_credentials(selected).known_hosts == valid.resolve()
+    bad = valid.with_name("known%h")
+    valid.rename(bad)
+    alias.unlink()
+    alias.symlink_to(bad)
+    with pytest.raises(git_admission.GitAdmissionError, match="SSH would expand the pinned path") as error:
+        git_admission.validate_operator_ssh_credentials(selected)
+    assert error.value.code == git_admission.IDENTITY_INVALID
+    assert alias.readlink() == bad and bad.read_bytes() == b"fixture.test ssh-ed25519 AAAA\n"
+
+
 def test_operator_agent_pins_the_selected_identity(
     tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:
@@ -206,7 +278,7 @@ def test_operator_agent_pins_the_selected_identity(
     argv = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
     # Pinning both keeps a populated agent from exhausting the server's
     # MaxAuthTries budget before it offers the key that authenticates.
-    assert f"IdentityAgent={agent}" in argv
+    assert f'IdentityAgent="{agent}"' in argv
     assert "IdentitiesOnly=yes" in argv
     assert argv[argv.index("-i") + 1] == os.fspath(credentials.identity)
 
@@ -226,7 +298,7 @@ def test_agent_only_selection_delegates_every_key_to_the_agent(
         _tool(ssh, credentials),
     )
     argv = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
-    assert f"IdentityAgent={agent}" in argv
+    assert f'IdentityAgent="{agent}"' in argv
     assert "IdentitiesOnly=no" in argv
     assert "IdentityFile=none" in argv
     assert "-i" not in argv
@@ -574,7 +646,7 @@ def test_windows_agent_argument_survives_ssh_config_parsing(tmp_path: Path) -> N
     command = git_admission.exact_ssh_command(
         policy, [str(policy.wrapper), EXPECTED_HOST, f"git-upload-pack '{EXPECTED_PATH}'"]
     )
-    assert "IdentityAgent=//./pipe/openssh-ssh-agent" in command
+    assert 'IdentityAgent="//./pipe/openssh-ssh-agent"' in command
     assert r"IdentityAgent=\\.\pipe\openssh-ssh-agent" not in command
     assert "BatchMode=yes" in command
     assert "NumberOfPasswordPrompts=0" in command
@@ -726,7 +798,7 @@ def test_windows_real_git_ssh_clean_environment_matrix(
         assert command[0] == str(inspected_ssh)
         assert (command[command.index('-i') + 1] if '-i' in command else None) == (
             str(inspected_identity) if inspected_identity is not None else None)
-        expected_agent = inspected_agent.as_posix() if inspected_agent is not None else 'none'
+        expected_agent = f'"{inspected_agent.as_posix()}"' if inspected_agent is not None else 'none'
         assert f'IdentityAgent={expected_agent}' in command
         assert 'csk: refused unexpected ssh invocation' in script
         return result

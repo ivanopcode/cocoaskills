@@ -511,3 +511,70 @@ def test_read_only_runtime_upgrade_and_uninstall_under_darwin_eacces_simulator(
     assert not new_runtime.exists()
     assert not (project / '.agents/bin/write-tool').exists()
     assert not list((home / 'state/transactions/v1').glob('*.json*'))
+
+
+# A present corrupt marker protects context bytes until the valid marker is restored.
+def test_corrupt_context_marker_preserves_tree(installed_runtime, capsys):
+    project, _home, _, commit, _ = installed_runtime
+    if commit is None:
+        pytest.skip("legacy install path")
+    context = project / ".agents/skills/writer"
+    marker = context / ".csk-install.json"
+    original = marker.read_bytes()
+    marker.write_bytes(b"broken marker")
+    before = tree_state(context)
+    assert cli.main(["install", "app"]) == 1
+    output = capsys.readouterr()
+    assert "runtime_inventory_unavailable" in output.out + output.err
+    assert tree_state(context) == before
+    marker.write_bytes(original)
+    assert cli.main(["install", "app"]) == 0
+
+
+@pytest.mark.parametrize("fault", ["directory", "symlink", "inspection", "read"])
+def test_context_marker_inspection_failures_keep_context(tmp_path, monkeypatch, fault):
+    # Present unsafe or inaccessible markers refuse without editing the context or linked target.
+    context = tmp_path / "context"
+    context.mkdir()
+    marker = context / ".csk-install.json"
+    sentinel = context / "SKILL.md"
+    sentinel.write_bytes(b"keep")
+    foreign = tmp_path / "foreign"
+    foreign.write_bytes(b"keep foreign")
+    if fault == "directory":
+        marker.mkdir()
+    elif fault == "symlink":
+        try:
+            marker.symlink_to(foreign)
+        except OSError:
+            pytest.skip("unavailable symlinks")
+    else:
+        marker.write_bytes(b"original bytes")
+    before = tree_state(context, foreign)
+    with monkeypatch.context() as patch:
+        if fault == "inspection":
+            original_lstat = Path.lstat
+
+            def lstat(path, *args, **kwargs):
+                if path == marker:
+                    raise PermissionError("marker inspection unavailable")
+                return original_lstat(path, *args, **kwargs)
+
+            patch.setattr(Path, "lstat", lstat)
+        elif fault == "read":
+            def deny(path, **kwargs):
+                assert path == marker
+                raise OSError("marker read unavailable")
+
+            patch.setattr(published_trees.protocol_json, "read_bytes", deny)
+        with pytest.raises(published_trees.RuntimeInventoryUnavailable) as called:
+            published_trees.validate_context(context, home=tmp_path)
+        assert str(marker) in str(called.value)
+        assert "restore the original install marker from backup" in str(called.value)
+    assert tree_state(context, foreign) == before
+    if fault == "directory":
+        marker.rmdir()
+    else:
+        marker.unlink()
+    published_trees.validate_context(context, home=tmp_path)
+    assert sentinel.read_bytes() == b"keep" and foreign.read_bytes() == b"keep foreign"

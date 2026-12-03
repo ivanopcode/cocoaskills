@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import os
+import sys
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -35,11 +37,13 @@ def detect_shell(
     return "bash"
 
 
-def shell_init(shell: str, *, include_global: bool = True) -> str:
+def shell_init(shell: str, *, include_global: bool = True, revision: str = "A-warning") -> str:
+    if revision not in {"A-warning", "B-enforcing"}:
+        raise ValueError("unsupported shell hook revision")
     if shell in {"zsh", "bash"}:
-        return _posix_hook(include_global=include_global)
+        return _posix_hook(include_global=include_global, revision=revision)
     if shell == "powershell":
-        return _powershell_hook(include_global=include_global)
+        return _powershell_hook(include_global=include_global, revision=revision)
     raise ValueError(f"Unsupported shell: {shell}")
 
 
@@ -68,7 +72,7 @@ def install_shell_hook(shell: str, csk_home: Path, *, include_global: bool = Tru
 def source_command(shell: str, hook_path: Path) -> str:
     value = str(hook_path)
     if shell == "powershell":
-        return ". '" + value.replace("'", "''") + "'"
+        return ". " + powershell_word(value)
     if shell in {"zsh", "bash"}:
         from .terminal import shell_word, terminal_text
 
@@ -78,7 +82,72 @@ def source_command(shell: str, hook_path: Path) -> str:
     raise ValueError(f"Unsupported shell: {shell}")
 
 
-def _posix_hook(*, include_global: bool) -> str:
+def powershell_word(value: str) -> str:
+    from .terminal import terminal_text
+
+    # PowerShell also interprets typographic quotation marks as delimiters.
+    if terminal_text(value) != value or any(c in value for c in "‘’‚‛“”„‟"):
+        encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+        return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _stable_interpreter(executable: Path) -> Path:
+    """Prefer a Homebrew ``opt`` alias over the versioned keg in ``Cellar``.
+
+    The keg path disappears after ``brew upgrade`` and ``brew cleanup``; the
+    ``opt`` link follows the linked keg. The alias is used only while it points
+    at the keg that runs now and reaches an executable interpreter.
+    """
+    parts = executable.parts
+    for index in range(len(parts) - 3):
+        if parts[index] != "Cellar":
+            continue
+        keg = Path(*parts[: index + 3])
+        alias = Path(*parts[:index], "opt", parts[index + 1])
+        candidate = alias.joinpath(*parts[index + 3:])
+        try:
+            if alias.resolve(strict=True) == keg.resolve(strict=True) and os.access(candidate, os.X_OK):
+                return candidate
+        except (OSError, RuntimeError):
+            pass
+        break
+    return executable
+
+
+def _site_installed(package_root: Path) -> bool:
+    """Whether an isolated (-I) interpreter imports this package by name."""
+    import site
+
+    try:
+        roots = {Path(entry).resolve() for entry in site.getsitepackages()}
+    except AttributeError:
+        return False
+    return package_root.resolve() in roots
+
+
+def _reader_argv() -> list[str | Path]:
+    interpreter = _stable_interpreter(Path(sys.executable).absolute())
+    package_root = Path(__file__).resolve().parent.parent
+    if _site_installed(package_root):
+        # -I implies -P (Python 3.11+): neither the working directory nor
+        # PYTHONPATH can supply the module. The versioned site-packages path is
+        # never embedded, so a package upgrade keeps the cached hook working.
+        return [interpreter, "-I", "-m", "csk.shell_hook_reader"]
+    # Editable and user-site installs live outside the isolated search path.
+    return [interpreter, "-I", package_root / "csk" / "shell_hook_reader.py"]
+
+
+def _reader(shell: str) -> str:
+    # Paths are quoted for the target shell; the fixed option words need none.
+    argv = _reader_argv()
+    if shell == "powershell":
+        return " ".join(powershell_word(str(item)) if isinstance(item, Path) else item for item in argv)
+    from .terminal import shell_word
+    return " ".join(shell_word(item.as_posix()) if isinstance(item, Path) else item for item in argv)
+
+
+def _posix_hook(*, include_global: bool, revision: str) -> str:
     global_part = r'''
 _csk_global_env_file() {
   local cfg="${CSK_CONFIG:-$HOME/.cocoaskills/config.json}"
@@ -151,6 +220,35 @@ _csk_auto_env() {{
     unset CSK_OLD_PATH
   fi
   if [ -n "$env_file" ] && [ "$CSK_ACTIVE_ENV" != "$env_file" ]; then
+    local _csk_packet _csk_key _csk_action _csk_notice _csk_bytes _csk_seen
+    _csk_packet="$({_reader("posix")} posix {revision} "$env_file" 2>/dev/null)" || _csk_packet=
+    _csk_key=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
+    _csk_action=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
+    _csk_notice=${{_csk_packet%%$'\\n'*}}; _csk_packet=${{_csk_packet#*$'\\n'}}
+    _csk_bytes=${{_csk_packet%.}}
+    case "$_csk_action:$_csk_packet" in
+      skip:*.|legacy:*.|eval:*.|root-prepend:*.|root-append:*.) ;;
+      *)
+        # The trust check did not run (for example a removed interpreter), so
+        # the file is unapproved. Revision A still sources it by path.
+        _csk_key="path:$env_file"
+        _csk_action={"legacy" if revision == "A-warning" else "skip"}
+        case "$env_file" in
+          *[[:cntrl:]]*) _csk_notice="$(printf '%q' "$env_file")" ;;
+          *) _csk_notice="$env_file" ;;
+        esac
+        _csk_notice="csk: shell_hook_env_unapproved: $_csk_notice. Run csk hook approve $(printf '%q' "$env_file") (the trust check could not run; rerun csk shell-init --install)" ;;
+    esac
+    if [ -n "$_csk_notice" ]; then
+      for _csk_seen in ${{_csk_warned_keys[@]+"${{_csk_warned_keys[@]}}"}}; do
+        [ "$_csk_seen" != "$_csk_key" ] || {{ _csk_notice=; break; }}
+      done
+      if [ -n "$_csk_notice" ]; then
+        printf '%s\\n' "$_csk_notice" >&2
+        _csk_warned_keys+=("$_csk_key")
+      fi
+    fi
+    [ "$_csk_action" != skip ] || return 0
     CSK_OLD_PATH="$PATH"
     export CSK_OLD_PATH
     # Mark the environment active before sourcing it. zsh runs chpwd hooks for
@@ -158,15 +256,28 @@ _csk_auto_env() {{
     # recursively source the same file.
     CSK_ACTIVE_ENV="$env_file"
     export CSK_ACTIVE_ENV
-    . "$env_file"
+    case "$_csk_action" in
+      legacy) . "$env_file" ;;
+      eval) builtin eval "$_csk_bytes" ;;
+      root-prepend|root-append)
+        CSK_PROJECT_ROOT="$(cd "${{env_file%/*}}/.." && pwd)"
+        export CSK_PROJECT_ROOT
+        if [ "$_csk_action" = root-prepend ]; then
+          export PATH="$CSK_PROJECT_ROOT/.agents/bin:$PATH"
+        else
+          export PATH="${{PATH:+$PATH:}}$CSK_PROJECT_ROOT/.agents/bin"
+        fi ;;
+    esac
   fi
 }}
 
-case "$SHELL" in
-  *zsh*)
+case "${{ZSH_VERSION:+zsh}}" in
+  zsh)
     autoload -Uz add-zsh-hook 2>/dev/null || true
     add-zsh-hook -d chpwd _csk_auto_env 2>/dev/null || true
     add-zsh-hook chpwd _csk_auto_env 2>/dev/null || true
+    add-zsh-hook -d precmd _csk_auto_env 2>/dev/null || true
+    add-zsh-hook precmd _csk_auto_env 2>/dev/null || true
     ;;
 esac
 case ";${{PROMPT_COMMAND:-}};" in
@@ -177,7 +288,7 @@ _csk_auto_env
 '''
 
 
-def _powershell_hook(*, include_global: bool) -> str:
+def _powershell_hook(*, include_global: bool, revision: str) -> str:
     global_part = r'''
 function Get-CskGlobalEnvFile {
   $cfg = if ($env:CSK_CONFIG) { $env:CSK_CONFIG } else { Join-Path $HOME ".cocoaskills/config.json" }
@@ -211,7 +322,7 @@ function Invoke-CskAutoEnv {{
   $envFile = $null
   while ($dir) {{
     $candidate = Join-Path $dir ".agents/env.ps1"
-    if (Test-Path $candidate) {{ $envFile = $candidate; break }}
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {{ $envFile = $candidate; break }}
     $parent = Split-Path -Parent $dir
     if ($parent -eq $dir) {{ break }}
     $dir = $parent
@@ -222,9 +333,68 @@ function Invoke-CskAutoEnv {{
     Remove-Item Env:\\CSK_OLD_PATH -ErrorAction SilentlyContinue
   }}
   if ($envFile -and $env:CSK_ACTIVE_ENV -ne $envFile) {{
+    $packet = $null
+    try {{
+      $packetText = & {_reader("powershell")} powershell {revision} $envFile 2>$null
+      if ($LASTEXITCODE -eq 0) {{
+        $packet = Microsoft.PowerShell.Utility\\ConvertFrom-Json -InputObject ([string]::Join("`n", @($packetText)))
+      }}
+    }} catch {{
+      $packet = $null
+    }}
+    if ($null -eq $packet -or @('skip', 'legacy', 'eval', 'root-prepend-windows', 'root-append-windows', 'root-append') -notcontains $packet.action) {{
+      # The trust check did not run (for example a removed interpreter), so
+      # the file is unapproved. Revision A still sources it by path.
+      if ($envFile -match '[\\p{{C}}\\u2018-\\u201F]') {{
+        $word = "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($envFile)) + "')))"
+      }} else {{
+        $word = "'" + $envFile.Replace("'", "''") + "'"
+      }}
+      $shown = [regex]::Replace($envFile, '\\p{{C}}', {{ param($m) '\\u{{0:x4}}' -f [int][char]$m.Value }})
+      $packet = [pscustomobject]@{{
+        key = "path:$envFile"; action = '{"legacy" if revision == "A-warning" else "skip"}'; data = ''
+        notice = "csk: shell_hook_env_unapproved: $shown. Run csk hook approve $word (the trust check could not run; rerun csk shell-init --install)"
+      }}
+    }}
+    if ($packet.notice) {{
+      if ($null -eq $global:CskHookWarnedPaths) {{ $global:CskHookWarnedPaths = @{{}} }}
+      if (-not $global:CskHookWarnedPaths.ContainsKey($packet.key)) {{
+        [Console]::Error.WriteLine($packet.notice)
+        $global:CskHookWarnedPaths[$packet.key] = $true
+      }}
+    }}
+    if ($packet.action -eq 'skip') {{ return }}
     $env:CSK_OLD_PATH = $env:PATH
-    . $envFile
     $env:CSK_ACTIVE_ENV = $envFile
+    if ($packet.action -eq 'legacy') {{
+      . $envFile
+    }} elseif ($packet.action -eq 'eval') {{
+      try {{
+        $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($packet.data))
+        # PowerShell's own script decoding: a byte order mark wins, otherwise
+        # UTF-8 on PowerShell 7 and the ANSI code page on Windows PowerShell.
+        $decoder = [IO.StreamReader]::new($stream, [Text.Encoding]::Default, $true)
+        try {{ $source = $decoder.ReadToEnd() }} finally {{ $decoder.Dispose() }}
+        $tokens = $null; $parseErrors = $null
+        $tree = [Management.Automation.Language.Parser]::ParseInput($source, $envFile, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors) {{ throw $parseErrors[0].Message }}
+        . ($tree.GetScriptBlock())
+      }} catch {{
+        [Console]::Error.WriteLine("csk: $envFile`: $_")
+      }}
+    }} else {{
+      $agents = [IO.Path]::GetDirectoryName($envFile)
+      $root = [IO.Path]::GetDirectoryName($agents)
+      $env:CSK_PROJECT_ROOT = $root
+      if ($packet.action -eq 'root-append') {{
+        $bin = [IO.Path]::Combine($agents, 'bin')
+        if ($env:PATH) {{ $env:PATH += [IO.Path]::PathSeparator + $bin }} else {{ $env:PATH = $bin }}
+      }} elseif ($packet.action -eq 'root-append-windows') {{
+        if ($env:PATH) {{ $env:PATH = "$env:PATH;$root\\.agents\\bin" }} else {{ $env:PATH = "$root\\.agents\\bin" }}
+      }} else {{
+        $env:PATH = "$root\\.agents\\bin;$env:PATH"
+      }}
+    }}
   }}
 }}
 if (-not $global:CskPromptWrapped) {{

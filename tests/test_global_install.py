@@ -21,6 +21,8 @@ from conftest import (
     write_skillfile,
 )
 
+from test_install import _arm_managed_go_download, _without_managed_go
+
 from csk import cli, config, global_bins, global_install, installer, shims
 from csk.audit import pipeline as audit_pipeline
 from csk.builds import planner as build_planner
@@ -745,9 +747,15 @@ def test_global_build_planning_runs_after_all_trust_gates(
     ]
 
 
+# A global dry run without a usable Go fails the whole plan and writes nothing, both when downloads
+# are opted out and when they are allowed: in the armed case the dry-run flag alone keeps the
+# managed download from starting, and the real global install is the positive control.
+@pytest.mark.parametrize("downloads", ["opted-out", "armed"])
 def test_global_dry_run_missing_go_fails_whole_plan_without_mutation(
-    monkeypatch, tmp_path, skills_root, csk_home
+    monkeypatch, tmp_path, skills_root, csk_home, downloads
 ):
+    if downloads == "armed" and os.name == "nt":
+        pytest.skip("automatic Go provisioning is limited to POSIX hosts")
     project = make_project(tmp_path)
     cfg = make_config(csk_home, skills_root, project)
     make_skill_repo(
@@ -793,6 +801,10 @@ def test_global_dry_run_missing_go_fails_whole_plan_without_mutation(
     watched = (project, csk_home, skills_root, Path.home())
     before = _filesystem_state(watched)
 
+    if downloads == "armed":
+        missing_go, requests = _arm_managed_go_download(monkeypatch)
+    else:
+        missing_go, requests = _without_managed_go(monkeypatch), []
     result = global_install.install(
         cfg,
         options=installer.InstallOptions(dry_run=True),
@@ -800,15 +812,15 @@ def test_global_dry_run_missing_go_fails_whole_plan_without_mutation(
 
     after = _filesystem_state(watched)
     assert result.status == "failed"
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not any("(planned)" in message for message in result.messages)
     assert before == after
+    assert requests == [] and not (csk_home / "tools").exists()
+    if downloads == "armed":
+        real = global_install.install(cfg)
+        assert len(requests) == 1
+        assert real.errors == ["go-v1 toolchain_provisioning_digest_mismatch: linux-amd64"]
 
 
 def test_global_real_install_runs_all_trust_gates_before_build_planning(
@@ -1091,6 +1103,31 @@ def test_global_build_planning_rejects_conflicts_across_isolated_closures(
     assert "consumer-b" in result.errors[0]
 
 
+# U6-p13: membership added before the first fingerprint must be included in the retried plan.
+def test_global_registration_during_generation_capture(monkeypatch, tmp_path, skills_root, csk_home):
+    from csk import consumers
+
+    project = make_project(tmp_path)
+    new_root = make_project(tmp_path, "new-consumer")
+    cfg = make_config(csk_home, skills_root, project)
+    _write_global_skillfile(csk_home, {"schema_version": 1, "skills": []})
+    factory = global_install._global_generation_probe
+    observed = []
+
+    def add_before_capture(config, registered):
+        observed.append(registered)
+        probe = factory(config, registered)
+        if len(observed) == 1:
+            consumers.record_consumer(csk_home, new_root)
+        return probe
+
+    monkeypatch.setattr(global_install, "_global_generation_probe", add_before_capture)
+    result = global_install.install(cfg, options=installer.InstallOptions(dry_run=True))
+    assert not result.errors
+    assert observed == [[], [new_root]]
+    assert consumers.load_consumers(csk_home) == [new_root]
+
+
 def test_global_dry_run_retries_all_gates_after_generation_change(
     monkeypatch, tmp_path, skills_root, csk_home
 ):
@@ -1122,7 +1159,7 @@ def test_global_dry_run_retries_all_gates_after_generation_change(
     monkeypatch.setattr(
         global_install,
         "_global_generation_probe",
-        lambda _config: Generation(),
+        lambda _config, _registered: Generation(),
     )
     monkeypatch.setattr(global_install.audit_pipeline, "gate_plans", audit)
 
@@ -1330,14 +1367,10 @@ def test_global_real_install_requires_toolchain_for_active_builds_atomically(
     )
     set_path_with_git_without_go(monkeypatch, tmp_path)
 
+    missing_go = _without_managed_go(monkeypatch)
     result = global_install.install(cfg)
 
-    assert result.errors == [
-        (
-            "go-v1 go_toolchain_missing: captured operator PATH contains no "
-            "Go executable"
-        )
-    ]
+    assert result.errors == [missing_go]
     assert result.builds == []
     assert not (csk_home / "global" / "skills" / "skill-build").exists()
     assert not (csk_home / "global" / "skills" / "skill-plain").exists()
@@ -2133,6 +2166,36 @@ def test_global_user_bin_refuses_symlinked_user_bin_preserving_foreign_files(tmp
     assert (target_dir / "foreign-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho foreign\n"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires ordinary POSIX directory symlinks")
+@pytest.mark.parametrize("shape", ["leaf-link", "parent-link", "real"])
+def test_fallback_bin_keeps_the_skipped_directory_warning(tmp_path, csk_home, shape):
+    linked = shape != "real"
+    # Both planning and publication explain a skipped link even when another bin is usable.
+    local_bin = tmp_path / ".local" / "bin"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if shape == "parent-link":
+        (outside / "bin").mkdir()
+        local_bin.parent.symlink_to(outside, target_is_directory=True)
+    else:
+        local_bin.parent.mkdir()
+        if linked:
+            local_bin.symlink_to(outside, target_is_directory=True)
+        else:
+            local_bin.mkdir()
+    fallback = tmp_path / "bin"
+    fallback.mkdir()
+    env = {"PATH": os.pathsep.join(map(str, (local_bin, fallback)))}
+    selected = fallback if linked else local_bin
+    targets, plan = global_bins.plan_user_bin_targets(csk_home, set(), env=env, home=tmp_path)
+    assert all(target.live_path.parent == selected for target in targets)
+    refreshed = global_bins.refresh_user_bin_shims(csk_home, set(), env=env, home=tmp_path)
+    for messages in (plan, refreshed):
+        assert any(str(local_bin) in message and "symbolic link" in message for message in messages) == linked
+    assert (selected / ".csk-managed.json").is_file()
+    assert not list(outside.rglob(".csk-managed.json"))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Creates POSIX directory symlinks")
 def test_global_install_succeeds_with_symlinked_user_claude_dir_preserving_unmanaged_files(
     monkeypatch, tmp_path, skills_root, csk_home
@@ -2161,3 +2224,51 @@ def test_global_install_succeeds_with_symlinked_user_claude_dir_preserving_unman
     assert cli.main(["global", "install"]) == 0
     assert not (dotfiles_claude / "skills" / "skill-a").exists()
     assert unmanaged.read_text(encoding="utf-8") == "keep-me\n"
+
+
+@pytest.mark.parametrize("obstacle", ["leaf-file", "parent-file", "inspect", "not-writable", "ready"])
+def test_skipped_preferred_bin_explains_obstruction(csk_home, tmp_path, monkeypatch, obstacle):
+    # A preferred path on PATH identifies its obstruction even when the next preference is used.
+    preferred = tmp_path / ".local/bin"
+    fallback = tmp_path / "bin"
+    fallback.mkdir()
+    if obstacle == "parent-file":
+        preferred.parent.write_bytes(b"keep")
+    else:
+        preferred.parent.mkdir()
+        if obstacle == "leaf-file":
+            preferred.write_bytes(b"keep")
+        else:
+            preferred.mkdir()
+    if obstacle == "inspect":
+        lstat = Path.lstat
+
+        def denied(path, *args, **kwargs):
+            if path == preferred:
+                raise PermissionError("fixture inspection denied")
+            return lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", denied)
+    if obstacle == "not-writable":
+        access = os.access
+
+        def writable(path, mode, *args, **kwargs):
+            return path != preferred and access(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(os, "access", writable)
+    env = {"PATH": os.pathsep.join(map(str, (preferred, fallback)))}
+    targets, plan = global_bins.plan_user_bin_targets(csk_home, set(), env=env, home=tmp_path)
+    refreshed = global_bins.refresh_user_bin_shims(csk_home, set(), env=env, home=tmp_path)
+    chosen = preferred if obstacle == "ready" else fallback
+    assert targets and all(target.live_path.parent == chosen for target in targets)
+    assert (chosen / global_bins.MANAGED_FILE).is_file()
+    for messages in (plan, refreshed):
+        if obstacle == "ready":
+            assert messages == []
+        else:
+            assert len(messages) == 1
+            assert str(preferred) in messages[0] and "CSK_GLOBAL_USER_BIN" in messages[0]
+            reason = {"inspect": "could not be inspected", "not-writable": "not writable"}.get(obstacle, "not a directory")
+            assert reason in messages[0]
+    if obstacle.endswith("-file"):
+        assert (preferred.parent if obstacle == "parent-file" else preferred).read_bytes() == b"keep"

@@ -102,7 +102,7 @@ sys.exit(cli.main(['mcp', 'migrate', '--project', sys.argv[1]]))
     assert not list((home / "state/transactions/v1").glob("*.json"))
 
 
-# Ordinary writers reject each forbidden selector before writes; the same writer accepts its canonical neighbour.
+# Writers validate MCP selectors before changing state. A valid source declaration supports removal.
 @pytest.mark.parametrize(
     "selector", [["gemini"], ["windsurf"], [], ["pi", "pi"], ["claude_code"]]
 )
@@ -135,15 +135,21 @@ def test_skillfile_writers_validate_selectors(project_cli, capsys, selector, wri
     else:
         args = [writer, str(root)]
     setup(selector)
-    if selector == ["claude_code"]:
+    if selector != ["claude_code"]:
+        before = _snapshot(root, home)
+        assert cli.main(args) == 2
+        assert "mcp_declaration_invalid" in capsys.readouterr().err
+        assert _snapshot(root, home) == before
+        setup(["claude_code"])
+
+    if writer == "add":
+        before = _snapshot(root, home)
+        assert cli.main(args) == 2
+        assert "edit the source selectors" in capsys.readouterr().err
+        assert _snapshot(root, home) == before
+        assert cli.main(["remove", "seed", "--project", str(root)]) == 0
+    else:
         assert cli.main(args) == 0
-        return
-    before = _snapshot(root, home)
-    assert cli.main(args) == 2
-    assert "mcp_declaration_invalid" in capsys.readouterr().err
-    assert _snapshot(root, home) == before
-    setup(["claude_code"])
-    assert cli.main(args) == 0
     after = json.loads((root / "Skillfile.json").read_bytes())
     assert after["mcp_servers"]["docs"]["server"]["environments"] == ["claude_code"]
 

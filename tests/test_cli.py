@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import io
 import json
 import os
@@ -292,39 +293,21 @@ def test_cli_project_install_refuses_future_go_family_under_operator_policy(
     capsys,
     policy_source: str,
 ):
+    # Explicit Go 1.28 must reach the operator family gate even when PATH does not select it.
+    from test_builds_toolchain import RecordingRunner, _make_goroot
+
     host = toolchain._native_host()
-    go_root = tmp_path / "go1.28"
-    go_bin = go_root / "bin"
-    go_bin.mkdir(parents=True)
-    go_name = "go.exe" if host.windows else "go"
-    if host.windows:
-        header = b"MZ\x90\x00\x03\x00\x00\x00"
-    elif host.goos == "darwin":
-        header = b"\xcf\xfa\xed\xfe\x07\x00\x00\x01"
-    else:
-        header = b"\x7fELF\x02\x01\x01\x00"
-    (go_bin / go_name).write_bytes(header + b"fake-go-1.28")
-    (go_bin / go_name).chmod(0o755)
+    go_root = _make_goroot(tmp_path / "go1.28")
+    executable = go_root / "bin" / ("go.exe" if host.windows else "go")
     (go_root / "VERSION").write_text("go1.28.0\n", encoding="utf-8")
-    (go_root / "src" / "runtime").mkdir(parents=True)
-    (go_root / "pkg" / "tool").mkdir(parents=True)
-
-    probe_calls: list[tuple[str, ...]] = []
-    version = f"go version go1.28.0 {host.goos}/{host.goarch}\n".encode()
-
-    class FakeGoProbe:
-        def run(self, argv, **_kwargs):
-            arguments = argv[1:]
-            probe_calls.append(arguments)
-            if arguments == ("version",):
-                return toolchain.ProbeResult(stdout=version)
-            return toolchain.ProbeResult()
-
-    monkeypatch.setattr(toolchain, "SubprocessProbeRunner", FakeGoProbe)
-    monkeypatch.setenv(
-        "PATH",
-        os.pathsep.join((str(go_bin), os.environ.get("PATH", ""))),
-    )
+    runner = RecordingRunner(go_root, version=f"go version go1.28.0 {host.goos}/{host.goarch}\n")
+    monkeypatch.setattr(toolchain, "SubprocessProbeRunner", lambda: runner)
+    monkeypatch.delenv("CSK_GO", raising=False)
+    monkeypatch.delenv("GOROOT", raising=False)
+    if policy_source == "config":
+        monkeypatch.setenv("CSK_GO", str(executable))
+    else:
+        monkeypatch.setenv("GOROOT", str(go_root))
 
     make_skill_repo(
         skills_root,
@@ -384,10 +367,22 @@ def test_cli_project_install_refuses_future_go_family_under_operator_policy(
     assert code == cli.EXIT_PARTIAL_FAIL
     assert "unsupported_go_family" in output
     assert "go1.28.0" in output
-    assert str((go_bin / go_name).resolve()) in output
+    assert str(executable.resolve()) in output
     assert "untested_go_family" not in output
+    probe_calls = [argv[1:] for argv, _, _ in runner.calls]
     assert ("version",) in probe_calls
     assert not any(call and call[0] == "env" for call in probe_calls)
+    assert all(Path(argv[0]) == executable.resolve() for argv, _, _ in runner.calls)
+    assert not (project / ".agents").exists()
+
+    # The same launcher and checkout can be planned under the warn policy, still without installing anything.
+    runner.calls.clear()
+    monkeypatch.setenv("CSK_GO_FUTURE_FAMILIES", "warn")
+    assert cli.main(["install", ".", "--dry-run"]) == cli.EXIT_OK
+    accepted = capsys.readouterr()
+    assert "untested_go_family" in accepted.err and "unsupported_go_family" not in accepted.err
+    assert any(argv[1:3] == ("env", "-json") for argv, _, _ in runner.calls)
+    assert all(Path(argv[0]) == executable.resolve() for argv, _, _ in runner.calls)
     assert not (project / ".agents").exists()
 
 
@@ -516,7 +511,12 @@ def test_cli_bare_status_uses_current_project(monkeypatch, tmp_path, csk_home, s
     captured = capsys.readouterr()
 
     assert code == 0
-    assert captured.err == ""
+    assert captured.err == (
+        "warning: security_posture_permissive: set security_posture: hardened in the machine "
+        "configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+        "schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+        "to strict and list allowed_sources.\n"
+    )
     assert "Project app" in captured.out
 
 
@@ -812,9 +812,58 @@ def test_cli_list_paths_marks_missing_project_paths(monkeypatch, tmp_path, csk_h
     assert f"path={missing} (missing)" in out
 
 
-def test_cli_missing_config_returns_config_exit(monkeypatch, tmp_path):
-    monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "missing.json"))
-    assert cli.main(["list"]) == cli.EXIT_CONFIG
+@pytest.mark.parametrize("argv", [
+    ["status"], ["status", "--json"], ["status", "--check"], ["list"], ["config", "show"],
+    ["config", "build-ssh", "list"], ["config", "build-ssh", "doctor"],
+    ["config", "build-https", "list"], ["hybrid", "list"], ["--help"],
+])
+def test_read_only_first_run_leaves_machine_config_absent(monkeypatch, tmp_path, argv):
+    # Each read resolves defaults without creating the machine configuration.
+    path = tmp_path / "manager" / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(path))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "absent-system.json"))
+    project = make_project(tmp_path)
+    write_skillfile(project, {"schema_version": 1, "skills": []})
+    monkeypatch.chdir(project)
+    assert cli.main(argv) == cli.EXIT_OK
+    assert not path.exists()
+
+
+def test_project_lifecycle_without_bootstrap(monkeypatch, tmp_path):
+    # A checkout installs its declared skill without ever writing machine configuration.
+    home = tmp_path / "home"
+    machine = home / ".cocoaskills" / "config.json"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("CSK_CONFIG", str(machine))
+    project = make_project(tmp_path)
+    monkeypatch.chdir(project)
+    assert cli.main(["init"]) == cli.EXIT_OK
+    make_skill_repo(machine.parent / "skills", "first", tag="v1")
+    assert cli.main(["add", "first", "--tag", "v1"]) == cli.EXIT_OK
+    assert cli.main(["install"]) == cli.EXIT_OK
+    assert cli.main(["status", "--check"]) == cli.EXIT_OK
+    assert (project / ".agents" / "skills" / "first" / "SKILL.md").is_file()
+    assert not machine.exists()
+
+
+@pytest.mark.parametrize("argv", [
+    ["global", "init"], ["global", "add", "demo", "--tag", "v1"],
+    ["hybrid", "add", "demo", "--tag", "v1", "--target", "app"],
+    ["config", "build-ssh", "add", "example.org/team", "--agent", "auto"],
+    ["project", "add", "app", "PROJECT"],
+])
+def test_first_registration_creates_a_schema_one_config(monkeypatch, tmp_path, argv):
+    # The first registration publishes a complete configuration from the same defaults as reads.
+    machine = tmp_path / "manager" / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(machine))
+    project = make_project(tmp_path)
+    argv = [str(project) if arg == "PROJECT" else arg for arg in argv]
+    assert cli.main(argv) == cli.EXIT_OK
+    assert json.loads(machine.read_bytes())["schema_version"] == 1
+    assert config.load_config(machine).skills_root == machine.parent / "skills"
+    assert sorted(machine.parent.glob("*.json")) == [machine]
+
 
 
 def test_cli_unknown_install_alias_returns_clean_config_error(monkeypatch, tmp_path, csk_home, skills_root):
@@ -1070,59 +1119,20 @@ def test_cli_bootstrap_non_interactive(monkeypatch, tmp_path, capsys):
 
     # Empty skills_root is rejected.
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "cfg2" / "config.json"))
-    assert cli.main(["bootstrap", "--non-interactive"]) == 2
+    assert cli.main(["bootstrap", "--non-interactive", "--skills-root", " "]) == 2
     assert "skills_root" in capsys.readouterr().err
 
 
-def test_cli_bootstrap_without_tty_requires_non_interactive(tmp_path):
-    repo_root = Path(__file__).resolve().parents[1]
-    config_path = tmp_path / "config.json"
-    env = os.environ.copy()
-    env["CSK_CONFIG"] = str(config_path)
-    source_path = str(repo_root / "src")
-    env["PYTHONPATH"] = os.pathsep.join(
-        part for part in (source_path, env.get("PYTHONPATH")) if part
-    )
-
-    result = subprocess.run(
-        [sys.executable, "-m", "csk", "bootstrap"],
-        cwd=repo_root,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == cli.EXIT_CONFIG, result.stderr
-    assert result.stderr.startswith("error:")
-    assert "--non-interactive" in result.stderr
-    assert "Traceback" not in result.stderr
-    assert not config_path.exists()
-
-
-def test_cli_bootstrap_eof_on_tty_like_stdin_is_structured(monkeypatch, tmp_path, capsys):
-    """A stdin that claims to be a TTY but is at end of input refuses cleanly.
-
-    On Windows ``subprocess.DEVNULL`` is the ``NUL`` character device, so
-    ``sys.stdin.isatty()`` is true and the TTY gate passes; the first prompt
-    then reads end of input. Reproduce that shape on every platform.
-    """
-
-    class _TtyAtEof(io.StringIO):
-        def isatty(self) -> bool:
-            return True
-
-    config_path = tmp_path / "config.json"
-    monkeypatch.setenv("CSK_CONFIG", str(config_path))
-    monkeypatch.setattr(sys, "stdin", _TtyAtEof(""))
-
-    assert cli.main(["bootstrap"]) == cli.EXIT_CONFIG
-    err = capsys.readouterr().err
-    assert err.startswith("error:")
-    assert "--non-interactive" in err
-    assert "Traceback" not in err
-    assert not config_path.exists()
+@pytest.mark.parametrize("tty", [False, True])
+def test_bootstrap_without_flags_never_prompts(monkeypatch, tmp_path, tty):
+    # Both redirected input and an interactive shell use the same defaults without reading stdin.
+    path = tmp_path / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(path))
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty)
+    monkeypatch.setattr("builtins.input", lambda *args: pytest.fail("bootstrap prompted"))
+    assert cli.main(["bootstrap"]) == cli.EXIT_OK
+    assert config.load_config(path).skills_root == tmp_path / "skills"
 
 
 def test_cli_bootstrap_if_missing_existing_config_without_tty(tmp_path):
@@ -1152,7 +1162,7 @@ def test_cli_bootstrap_if_missing_existing_config_without_tty(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="closing fd 0 before exec is POSIX-only")
-def test_cli_bootstrap_with_closed_stdin_requires_non_interactive(tmp_path):
+def test_cli_bootstrap_with_closed_stdin_uses_defaults(tmp_path):
     repo_root = Path(__file__).resolve().parents[1]
     config_path = tmp_path / "config.json"
     env = os.environ.copy()
@@ -1172,43 +1182,9 @@ def test_cli_bootstrap_with_closed_stdin_requires_non_interactive(tmp_path):
         check=False,
     )
 
-    assert result.returncode == cli.EXIT_CONFIG, result.stderr
-    assert result.stderr.startswith("error:")
-    assert "--non-interactive" in result.stderr
-    assert "Traceback" not in result.stderr
-    assert not config_path.exists()
-
-
-def test_cli_bootstrap_still_prompts_when_stdin_is_tty(monkeypatch, tmp_path):
-    config_path = tmp_path / "config.json"
-    skills_root = tmp_path / "skills"
-    monkeypatch.setenv("CSK_CONFIG", str(config_path))
-
-    class TTYInput:
-        def isatty(self):
-            return True
-
-    monkeypatch.setattr(cli.sys, "stdin", TTYInput())
-    answers = iter([str(skills_root), "ru", "codex_cli", "n"])
-    prompts = []
-
-    def answer(prompt=""):
-        prompts.append(prompt)
-        return next(answers)
-
-    monkeypatch.setattr("builtins.input", answer)
-
-    assert cli.main(["bootstrap"]) == cli.EXIT_OK
-    assert prompts == [
-        "skills_root: ",
-        "preferred_locale [none]: ",
-        "default_agents comma-separated [codex_cli]: ",
-        "Configure SSH credentials for private build repositories now? [y/N] ",
-    ]
-    loaded = config.load_config(config_path)
-    assert loaded.skills_root == skills_root
-    assert loaded.preferred_locale == "ru"
-    assert loaded.default_agents == ["codex_cli"]
+    # Even a closed input descriptor permits non-interactive first use.
+    assert result.returncode == cli.EXIT_OK, result.stderr
+    assert config.load_config(config_path).skills_root == tmp_path / "skills"
 
 
 def test_cli_bootstrap_if_missing_keeps_existing_config(monkeypatch, tmp_path, capsys):
@@ -1690,41 +1666,30 @@ def test_cli_commands_parse_before_reporting_unloadable_config(
     monkeypatch.delenv("CSK_SYSTEM_CONFIG", raising=False)
     _break_registered_config(monkeypatch, tmp_path, project, kind, cfg_path)
 
-    trunk_lane = {
-        "is-directory": IsADirectoryError,
-        "unreadable": PermissionError,
-        "enotdir-parent": NotADirectoryError,
-    }
-    # Windows lane (named platform bound): CPython's _wopen reports a
-    # directory as EACCES (PermissionError, not IsADirectoryError) and a
-    # file-as-parent as ENOENT (FileNotFoundError, which load_config
-    # turns into ConfigError and exit 2, not NotADirectoryError).
-    if os.name == "nt" and kind == "is-directory":
-        assert cli.main(["status", "app"]) == 1
-        err = capsys.readouterr().err
-        assert "PermissionError" in err and "config.json" in err, kind
-    elif os.name == "nt" and kind == "enotdir-parent":
-        assert cli.main(["status", "app"]) == 2, kind
-        err = capsys.readouterr().err
-        assert "config" in err.lower(), (kind, err)
-        assert "invalid choice" not in err, (kind, err)
-    elif kind in trunk_lane:
-        # Unexpected I/O failures are reported inside the guard, with the same
-        # process failure status and useful traceback, rather than escaping main.
-        assert cli.main(["status", "app"]) == 1
-        err = capsys.readouterr().err
-        assert "Traceback (most recent call last):" in err
-        assert trunk_lane[kind].__name__ in err and "config.json" in err, kind
-    else:
-        assert cli.main(["status", "app"]) == 2, kind
-        err = capsys.readouterr().err
-        assert "config" in err.lower(), (kind, err)
-        assert "invalid choice" not in err, (kind, err)
+    # Even native permission and component errors use the configuration exit and retain their cause.
+    assert cli.main(["status", "app"]) == cli.EXIT_CONFIG, kind
+    err = capsys.readouterr().err
+    assert "config" in err.lower() and "invalid choice" not in err, (kind, err)
+    assert "Traceback" not in err, (kind, err)
+    if kind in {"unreadable", "is-directory", "enotdir-parent"}:
+        if os.name == "nt" and kind == "enotdir-parent":
+            # Windows reports ENOENT when a non-directory blocks an ancestor.
+            assert "Config parent must be a directory" in err or "Cannot read global config" in err
+        else:
+            assert "Cannot read global config" in err and "config.json" in err
+            native_errno = {
+                "unreadable": errno.EACCES,
+                "is-directory": errno.EACCES if os.name == "nt" else errno.EISDIR,
+                "enotdir-parent": errno.ENOTDIR,
+            }
+            assert f"[Errno {native_errno[kind]}]" in err
 
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "missing-check-config.json"))
     assert cli.main(["check", "app"]) == 2, kind
     check_error = capsys.readouterr().err
-    assert "config" in check_error.lower(), (kind, check_error)
+    # Removing only the user file preserves system-policy refusals; otherwise no project is registered.
+    expected = "Malformed JSON in system config" if kind == "system-config-malformed" else "Unknown project alias: app"
+    assert expected in check_error, (kind, check_error)
     assert "invalid choice" not in check_error, (kind, check_error)
 
 
@@ -1736,7 +1701,7 @@ def test_cli_check_exists_without_config_and_root_help_stays_stable(monkeypatch,
 
     assert cli.main(["check", "app"]) == 2
     check_error = capsys.readouterr().err
-    assert "config" in check_error.lower()
+    assert "Unknown project alias: app" in check_error
     assert "invalid choice" not in check_error
     assert cli.main(["--help"]) == 0
     assert "csk check" not in capsys.readouterr().out
@@ -1927,7 +1892,15 @@ def test_cli_locked_conflict_warning_exactly_once_on_runnable(
         code = cli.main(argv)
         captured = capsys.readouterr()
         assert code == 0, (key, argv)
-        assert captured.err == "", (key, argv, captured.err)
+        if argv == ["config", "show"]:
+            assert captured.err == (
+                "warning: security_posture_permissive: set security_posture: hardened in the machine "
+                "configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+                "schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+                "to strict and list allowed_sources.\n"
+            )
+        else:
+            assert captured.err == "", (key, argv, captured.err)
 
 
 def test_cli_help_skips_config_and_dispatch_warns_once(
@@ -3747,3 +3720,28 @@ def test_cli_launch_installed_state_needs_no_live_inputs(
         if path.is_file() and not path.is_symlink()
     }
     assert after == before
+
+
+@pytest.mark.parametrize("flags, code", [([], cli.EXIT_CONFIG), (["--if-missing"], cli.EXIT_OK)])
+def test_bootstrap_racing_a_first_writer_preserves_its_bytes(tmp_path, monkeypatch, capsys, flags, code):
+    # A competing writer is kept intact; the race diagnostic recommends inspecting the winner.
+    path = tmp_path / "config.json"
+    monkeypatch.setenv("CSK_CONFIG", str(path))
+    original = config.default_config
+
+    def winner_before_publish(*args, **kwargs):
+        defaults = original(*args, **kwargs)
+        path.write_bytes(b"concurrent writer")
+        return defaults
+
+    with monkeypatch.context() as racing:
+        racing.setattr(config, "default_config", winner_before_publish)
+        assert cli.main(["bootstrap", *flags]) == code
+        err = capsys.readouterr().err
+        if flags:
+            assert err == ""
+        else:
+            assert "inspect it with csk config show" in err and "--force" not in err
+    assert path.read_bytes() == b"concurrent writer" and list(tmp_path.iterdir()) == [path]
+    assert cli.main(["bootstrap", "--force"]) == cli.EXIT_OK
+    assert config.load_config(path).skills_root == tmp_path / "skills"

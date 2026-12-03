@@ -146,13 +146,13 @@ AArch64 (glibc 2.43): `bootstrap`, `init`, `install`, повторный `instal
 
    Результат: команда `csk --version` выводит версию CocoaSkills.
 
-2. Создайте глобальную конфигурацию и настройте учётные данные до установки скиллов:
+2. При необходимости задайте каталог скиллов и учётные данные для приватных репозиториев:
 
    ```bash
-   csk bootstrap --if-missing --non-interactive --skills-root ~/skills --default-agents codex_cli
+   csk bootstrap --if-missing --skills-root ~/skills
    ```
 
-   Укажите каталог репозиториев скиллов в `--skills-root`; в PowerShell используйте `"$HOME\skills"`. Без глобального config команды `config build-ssh` и `config build-https` (`add`, `list`) завершаются с `Global config not found`. Флаг `--if-missing` сохраняет существующий config.
+   Шаг с `bootstrap` необязателен. При первом запуске csk ищет скиллы в `~/.cocoaskills/skills`. Если задан `CSK_CONFIG`, каталог `skills` находится рядом с указанным файлом. Команды чтения используют настройки в памяти. Первая запись настроек создаёт `config.json` схемы 1. Системные настройки и заблокированные ключи действуют с первого запуска. Флаг `--if-missing` сохраняет существующий файл. При первой записи csk сохраняет действующий `skills_root`, в том числе предоставленный системой. Чтобы сменить каталог на уже настроенной машине, измените это поле в пользовательском файле.
 
    SSH остаётся транспортом по умолчанию. Если соответствующий ключ уже загружен в ваш ssh-agent, выполните:
 
@@ -207,9 +207,11 @@ AArch64 (glibc 2.43): `bootstrap`, `init`, `install`, повторный `instal
 
    Результат: агент считывает инструкции из адаптера `.claude/skills/` и применяет правила скилла `skill-tracker` в текущей сессии.
 
+При публикации глобальных команд csk предупреждает о пропущенной ссылке `~/.local/bin`, даже если нашёл другой подходящий каталог в `PATH`.
+
 ### Учётные данные приватных репозиториев сборки
 
-После `csk bootstrap` настройте учётные данные до первой установки по
+Настройте учётные данные до первой установки по
 [руководству по SSH](docs/ssh-key-setup.md). Оно описывает ssh-agent,
 ssh-agent с закреплённым публичным ключом и файловый режим. Содержимым
 ssh-agent и сроком ключей управляет оператор. csk не запускает, не наполняет
@@ -225,6 +227,8 @@ SSH-запросы остаются отключёнными, ключ загр�
 HTTPS выбирается явно. См. [учётные данные HTTPS](docs/external-build-repositories.md#private-https-build-repositories).
 
 ## Режимы установки скиллов
+
+При повторной установке csk сначала проверяет читаемость маркера контекста и реестра потребителей. Повреждение останавливает публикацию. Для скилла в общем гибридном хранилище флаг `--strict-tags` сверяет тег с маркером именно этого хранилища.
 
 Установщик поддерживает три режима установки скиллов в зависимости от зоны ответственности и способа распространения файлов.
 
@@ -260,6 +264,8 @@ HTTPS выбирается явно. См. [учётные данные HTTPS](d
 
 Коммитьте `Skillfile.lock.json` вместе со `Skillfile.json`. На новой машине `csk install` восстанавливает отсутствующий снимок. Для `path` команда читает текущие байты. Для `git` и `repository` она получает точный commit из лока. Установка продолжится при совпадении идентичности и `content_sha256`. Расхождение вызывает `source_snapshot_changed`. Недоступный источник вызывает `source_snapshot_unavailable` и указывается в сообщении. Восстановление не меняет лок и не разрешает теги или ветки. `csk upgrade` явно обновляет лок по текущим источникам.
 
+Для схемы 1 параллельные установки одного коммита используют общий готовый снимок. Если `~/.cocoaskills/cache` указывает на каталог через симлинк, повторная установка находит снимок, а `csk gc` оставляет содержимое этого каталога на месте.
+
 Схема 1 остаётся поддерживаемым legacy-форматом. Она напрямую объявляет список скиллов в секции `skills`:
 
 ```json
@@ -294,6 +300,8 @@ Schema 3 добавляет к schema 2 поле `mcp_servers`. MCP-сервер
 2. Запустите `csk check`: он проверяет объявления без записи и без сети.
 3. Запустите `csk install` в терминале. Если сервер запускает программу на вашей машине или передаёт токен, csk покажет точную команду и спросит согласие `[y/N]`. Без терминала согласие дать нельзя.
 4. `csk status` покажет `current` для каждой записи.
+
+В схеме конфигурации 1 команда `csk status` также показывает режим `permissive`, ревизию доверия к shell-хукам и действующие настройки аудита, реестров и источников. Чтобы одобрить проверенное содержимое проектного фрагмента, используйте `csk hook approve .agents/env.sh` или `csk hook approve .agents/env.ps1`. Для работы с одобрениями через `CSK_CONFIG` укажите проверенный физический путь к конфигурации машины.
 5. Войдите в сервис в самом агенте. csk не запускает серверы, не выполняет вход и не хранит токены: в Skillfile указывается только имя переменной окружения.
 
 Stdio host admission observes bounded current-platform native headers without
@@ -306,6 +314,8 @@ validity; implicit Windows search directories remain outside the model. See the
 `server.environments` accepts the canonical ids `claude_code`, `codex_cli`, `opencode`, `pi`, `muse`. Without this selector, csk writes Claude Code, Codex CLI and csk-local Cursor independently of skill `agents`. Use `"environments": ["claude_code"]` to narrow it; add a separately approved Cursor destination with `csk mcp local-target add cursor --server docs`. Legacy Cursor selectors require `csk mcp migrate` before normal Skillfile edits. See the [local-target and migration commands](docs/cli.md#mcp-local-targets-and-migration).
 
 Ignore placement is project-local. In 0.21.x, a legacy top-level `ignore_mode` field continues to determine the effective mode until explicit migration removes it. Without that field, a managed CocoaSkill block in `.gitignore` selects `gitignore`; otherwise csk uses `$GIT_COMMON_DIR/info/exclude`. `show` names the source as a deprecated field, a managed block, or the default. Run `csk ignore-mode show` to inspect it, or `csk ignore-mode set exclude` / `csk ignore-mode set gitignore` to move the managed rules. User rules are preserved. The legacy top-level `ignore_mode` is input-only in schema 2/3: every load warns that other managers reject it, and ordinary Skillfile writers refuse with `skillfile_deprecated_form`. An explicit mode switch removes only that member without reformatting the Skillfile. Invalid legacy values still report `ignore_mode_invalid`; schema 1 cannot contain the field. A Skillfile is portable only after its deprecated forms have been migrated; 0.22 stops reading them. Outside a Git worktree, a switch refuses.
+
+Команды `csk init`, `csk add` и `csk remove` согласуют изменения через одну блокировку проекта. При первом `init` csk может создать файл блокировки в каталоге менеджера. Машинный `config.json` для этого не требуется.
 
 CocoaSkill хранит отдельный блок для каждого проекта/worktree между `# CocoaSkill project <key>` и `# End CocoaSkill project <key>`. Непрозрачный ключ определяется метаданными worktree и путём к корню проекта относительно репозитория. При обновлении меняется только собственный блок; остальные блоки и пользовательские байты остаются без изменений. Все операции записи выполняются по очереди под OS lock в постоянном файле `$GIT_COMMON_DIR/csk-exclude.lock`. При завершении процесса ОС освобождает lock; replay и rollback транзакции объединяют с текущим файлом только записанный блок проекта. Не удаляйте lock-файл, пока csk работает. Старые exclude-блоки без ключа сохраняются как существующие правила; удаляйте устаревшие записи вручную.
 
@@ -403,6 +413,12 @@ csk global add skill-metrics --git git@gitlab.example.com:skills/skill-metrics.g
 
 Команда `csk global install` скачивает репозиторий и записывает адаптеры в пользовательские директории агентов в домашнем каталоге.
 
+При выборочной установке `csk global install --only NAME` проверяет маркеры остальных установленных скиллов. Если маркер повреждён или недоступен, команда останавливается, сохраняя команды и runtime других скиллов. Исправьте права или восстановите маркер и повторите установку.
+
+Если csk не может проверить список потребителей в `consumers.json`, глобальная установка сохраняет все установленные runtime и сообщает об этом.
+
+Для редактирования `Skillfile.json` и `.gitignore` нужны обычные файлы. csk проверяет исходное содержимое перед атомарной заменой и сообщает об ошибке, если по этому пути находится символическая ссылка.
+
 ### Гибридный режим
 
 Гибридный режим объявляет скиллы один раз на машине в файле `~/.cocoaskills/hybrid/Skillfile.json` и активирует их для целевых проектов по алиасу, пути или глоб-шаблону. Установщик создаёт адаптеры в директориях агентов проекта (`.claude/skills/`, `.codex/skills/`) и шимы команд в `.agents/bin/`, но не требует коммитов в git-репозиторий. Платформенные команды используют гибридный режим для раскатки процессных правил и рабочих процессов на выбранные репозитории.
@@ -433,7 +449,7 @@ csk remove <name>                   # Удаляет объявление ски
 csk status [target]                 # Показывает статус установленных скиллов и манифеста
 csk check [target]                  # Проверяет Skillfile без установки
 csk list                            # Выводит список зарегистрированных проектов и скиллов
-csk project add <alias> <path>      # Регистрирует путь проекта в глобальной конфигурации
+csk project add <alias> <path>      # Сохраняет абсолютный путь проекта в глобальной конфигурации
 csk project resolve [target]        # Показывает резолюцию манифеста и целевых путей
 ```
 
@@ -476,8 +492,11 @@ csk hybrid status                   # Показывает статус гибр
 
 ```bash
 csk audit [target]                  # Запускает статический аудит безопасности скиллов
-csk gc                              # Очищает неиспользуемые runtime-записи и кэш сборок
+csk cache prune --keep-last 3 --older-than 14d --dry-run --json
+csk gc                              # Очищает кэш и runtime; код 1, если чтение или удаление записи не удалось
 ```
+
+В строгом режиме аудит блокирует установку, если лимит размера файла, числа находок или размера запроса оставил проверку неполной. Это действует и при `audit.fail_on=off`. В рекомендательном режиме выводится предупреждение.
 
 Installed runtime trees are read-only on POSIX; Windows permissions are unchanged.
 `runtime_tree_modified` identifies foreign entries and prints an explicit removal
@@ -493,7 +512,7 @@ the [runtime authoring contract](docs/skill-authoring.md#installed-runtime-is-im
 <summary>Сервисные</summary>
 
 ```bash
-csk bootstrap                       # Создаёт глобальную конфигурацию ~/.cocoaskills/config.json
+csk bootstrap                       # При необходимости создаёт глобальную конфигурацию ~/.cocoaskills/config.json
 csk config show                     # Выводит путь и содержимое текущей конфигурации
 csk shell-init                      # Генерирует или устанавливает код хука shell для PATH
 ```
@@ -513,7 +532,8 @@ csk shell-init                      # Генерирует или устанав
 ## Development tools
 
 `csk config build-ssh doctor [scope]` prints read-only local SSH diagnostics and
-operator setup steps to stdout; `--all-os` includes every supported OS. See
+operator setup steps to stdout. It identifies optional first-run defaults and reports
+a configuration it cannot load. `--all-os` includes every supported OS. See
 [the CLI reference](docs/cli.md#csk-config-build-ssh-doctor) for verification limits.
 
 Перед каждым запуском git csk выбирает и проверяет CA bundle, затем закрепляет
@@ -532,18 +552,20 @@ operator setup steps to stdout; `--all-os` includes every supported OS. See
 - `pytest` and `pytest-xdist` run the test suite. Run `uv run pytest -q` for the
   full suite or focused test paths; temporary output belongs under `.temp/` or
   an external short-lived temp directory.
-- `Go` собирает команды `go-v1` выбранным оператором `go` из `PATH`;
-  проверьте его командой `go version`. Квалифицированы семейства 1.26 (от
-  1.26.10) и 1.27 (от 1.27.3). Более ранние и prerelease-версии этих семейств
+- На macOS и Linux (amd64, arm64) csk проверяет и устанавливает Go 1.27.4
+  для сборки навыков, если нет явно выбранного Go, сохранённого тулчейна или совместимой установки в стандартных системных каталогах. Параметр `CSK_NO_AUTO_TOOLCHAIN=1` отключает загрузку.
+  Для собственной установки задайте абсолютный `CSK_GO` или `GOROOT`.
+  На Windows явный выбор обязателен. Квалифицированы семейства 1.26 (от
+  1.26.11) и 1.27 (от 1.27.4). Более ранние и prerelease-версии этих семейств
   отклоняются с `insecure_go_release`, семейства 1.25 и старше — с
-  `unsupported_go_family`. Строка `remediation:` предлагает поставить Go
-  1.27.3 или новее первым в `PATH`: например, `go = "1.27.3"` в проектном
-  `.mise.toml` либо `brew upgrade go`. Порог нужен для исправленной проверки
-  TLS-сертификатов: собранные CLI включают стандартную библиотеку выбранного Go.
+  `unsupported_go_family`. Пороги — первые релизы с исправлениями безопасности
+  тулчейна от 2026-11-10 (cgo, команда go, компилятор, линкер, net/http); они
+  включают и исправление проверки TLS-сертификатов от 2026-10-19. Собранные CLI
+  включают стандартную библиотеку выбранного Go.
   Новая версия тулчейна меняет cache key; следующая установка или обновление
   пересобирает CLI. Семейства новее 1.27 принимаются с предупреждением;
   строгий отказ задаётся через `builds.go_future_families = "refuse"` или
-  `CSK_GO_FUTURE_FAMILIES=refuse`. CI закрепляет Go 1.26.10 и 1.27.3 через
+  `CSK_GO_FUTURE_FAMILIES=refuse`. CI закрепляет Go 1.26.11 и 1.27.4 через
   `actions/setup-go@v7` в `.github/workflows/ci.yml`; кэш сборок находится в
   `<csk-home>/builds/go-v1/`.
 - `mypy` performs strict source type checking. Run `uv run mypy`; it writes no
@@ -582,6 +604,8 @@ operator setup steps to stdout; `--all-os` includes every supported OS. See
   платформе; храните logs в `.temp/` и явно отмечайте недоступные платформы.
 - `csk recover --rollback TRANSACTION_ID` восстанавливает записанные preimages
   незавершённой transaction под manager lock; committed transactions отклоняются.
+  Исключение — journal, чьи записанный проект и общий каталог Git отсутствуют:
+  после подтверждения удаления команда завершает его cleanup.
   Пустые каталоги установки могут остаться, прежние directory modes не
   восстанавливаются и не расширяются. Запускайте `uv run pytest -q tests/test_mcp_legacy_recovery.py
   tests/test_transaction_commit_guard.py` в обычном Git checkout для crash fixtures

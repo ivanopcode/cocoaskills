@@ -102,6 +102,34 @@ def _run_command_copy(
     return run_cli(source_root, render_argv(command, run_root), cwd=cwd, env=env), run_root
 
 
+# Independent expected schema-1 feature delta; every other released byte is still compared.
+_POSTURE_WARNING = (
+    b"warning: security_posture_permissive: set security_posture: hardened in the machine "
+    b"configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+    b"schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+    b"to strict and list allowed_sources.\n"
+)
+_POSTURE_TEXT = (
+    b"security_posture: permissive (profile)\nhook-trust: A-warning (shipped)\n"
+    b"registry-policy: advisory (profile)\naudit-mode: advisory (profile)\nsource-allowlist: 0 (profile)\n"
+)
+
+
+def _posture_expected_json(released: bytes) -> bytes:
+    assert released.count(b'    "skillfile_present":') == 1
+    rows = [
+        {"gate": "security_posture", "source": "profile", "value": "permissive"},
+        {"gate": "hook-trust", "source": "shipped", "value": "A-warning"},
+        {"gate": "registry-policy", "source": "profile", "value": "advisory"},
+        {"gate": "audit-mode", "source": "profile", "value": "advisory"},
+        {"gate": "source-allowlist", "source": "profile", "value": 0},
+    ]
+    lines = json.dumps(rows, indent=2, sort_keys=True).splitlines()
+    field = '    "security_posture_rows": ' + lines[0] + '\n'
+    field += '\n'.join('    ' + line for line in lines[1:]) + ',\n'
+    return released.replace(b'    "skillfile_present":', field.encode() + b'    "skillfile_present":')
+
+
 @pytest.mark.parametrize("slug", _command_ids())
 def test_cli_v1_golden_byte_identical(
     slug: str,
@@ -135,6 +163,50 @@ def test_cli_v1_golden_byte_identical(
             b"                        flag or 'auto' selects the standard Windows agent pipe\n"
             b"                        (env: CSK_BUILD_SSH_AGENT)\n"
         )
+        assert released.stdout.count(old) == 1
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=released.stdout.replace(old, new),
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+
+    if slug in {"shell-init-zsh", "shell-init-powershell"}:
+        # Bind only the new activation block to its reviewed bytes. The rest of
+        # each emitted hook, including its prompt and global behavior, stays frozen.
+        from dataclasses import replace
+        from csk.terminal import shell_word
+
+        shell = "posix" if slug == "shell-init-zsh" else "powershell"
+        helper = (PROJECT_ROOT / "src/csk/shell_hook_reader.py").resolve()
+        python = Path(sys.executable).absolute()
+        if shell == "powershell":
+            reader = "'" + str(python).replace("'", "''") + "' -I '" + str(helper).replace("'", "''") + "'"
+            old_start, old_end = b"    $env:CSK_OLD_PATH = $env:PATH", b"    $env:CSK_ACTIVE_ENV = $envFile\n"
+            old_test = b"    if (Test-Path $candidate) { $envFile = $candidate; break }"
+            assert released.stdout.count(old_test) == 1
+            released = replace(released, stdout=released.stdout.replace(old_test, old_test.replace(
+                b"Test-Path $candidate", b"Test-Path -LiteralPath $candidate -PathType Leaf")))
+        else:
+            shell_test = b'case "$SHELL" in\n  *zsh*)\n'
+            assert released.stdout.count(shell_test) == 1
+            released = replace(released, stdout=released.stdout.replace(shell_test, b'case "${ZSH_VERSION:+zsh}" in\n  zsh)\n'))
+            registration = b"    add-zsh-hook chpwd _csk_auto_env 2>/dev/null || true\n"
+            assert released.stdout.count(registration) == 1
+            released = replace(released, stdout=released.stdout.replace(registration, registration +
+                b"    add-zsh-hook -d precmd _csk_auto_env 2>/dev/null || true\n"
+                b"    add-zsh-hook precmd _csk_auto_env 2>/dev/null || true\n"))
+            reader = f"{shell_word(python.as_posix())} -I {shell_word(helper.as_posix())}"
+            old_start, old_end = b'    CSK_OLD_PATH="$PATH"', b'    . "$env_file"\n'
+        start = released.stdout.index(old_start)
+        end = released.stdout.index(old_end, start) + len(old_end)
+        addition = (PROJECT_ROOT / "tests/fixtures/shell-hook-activation" / f"{shell}.txt").read_bytes()
+        addition = addition.replace(b"@READER@", os.fsencode(reader)).replace(b"@REVISION@", b"A-warning")
+        released = replace(released, stdout=released.stdout[:start] + addition + released.stdout[end:])
+
+    if slug == "status-help":
+        # Only the attestation flag's compatibility note changes; the complete surrounding help stays exact.
+        old = b"  --attest    re-check installed skills against trusted audit registries\n"
+        new = old + b"              (incompatible with --json and --check)\n"
         assert released.stdout.count(old) == 1
         released = CLIOutput(
             exit_code=released.exit_code, stdout=released.stdout.replace(old, new),
@@ -200,6 +272,29 @@ def test_cli_v1_golden_byte_identical(
             terminal_width=released.terminal_width,
         )
 
+    if slug in {"bare", "help", "bootstrap-help"}:
+        # Optional bootstrap changes exactly these released help lines.
+        replacements = (
+            [(b"Create global config (interactive, or scripted with\n                        flags).",
+              b"Create the optional machine config."),
+             (b"csk bootstrap          create ~/.cocoaskills/config.json",
+              b"csk bootstrap          optionally create ~/.cocoaskills/config.json")]
+            if slug != "bootstrap-help" else
+            [(b"Asks for machine-level settings: skills_root, preferred_locale, and default_agents. "
+              b"Shell profile changes are not required. Flags override the prompts; "
+              b"--non-interactive disables prompting entirely.",
+              b"csk runs with in-memory defaults until a command writes machine settings. "
+              b"Use bootstrap to save them explicitly. The default skills root is the "
+              b"skills directory beside config.json."),
+             (b"never prompt; fail instead", b"accepted for compatibility; bootstrap never prompts")]
+        )
+        expected_stdout = released.stdout
+        for old_line, new_line in replacements:
+            assert expected_stdout.count(old_line) == 1
+            expected_stdout = expected_stdout.replace(old_line, new_line)
+        released = CLIOutput(exit_code=released.exit_code, stdout=expected_stdout, stderr=released.stderr,
+                             version=released.version, terminal_width=released.terminal_width)
+
     if slug in {"bare", "help", "init-help"}:
         # Only the declared init policy changes; all other help bytes remain
         # compared to the immutable release under the same interpreter.
@@ -233,10 +328,28 @@ def test_cli_v1_golden_byte_identical(
                 skill_help,
                 b"    ignore-mode         Show or migrate project-local ignore placement.\n" + skill_help,
             )
+            # The cache command adds exactly one choice and help line.
+            assert expected_stdout.count(b"status,gc,add") == 2
+            expected_stdout = expected_stdout.replace(b"status,gc,add", b"status,gc,cache,add")
+            add_line = b"    add                 "
+            assert expected_stdout.count(add_line) == 1
+            expected_stdout = expected_stdout.replace(
+                add_line, b"    cache               Manage cached snapshots.\n" + add_line,
+            )
         released = CLIOutput(
             exit_code=released.exit_code, stdout=expected_stdout,
             stderr=released.stderr, version=released.version,
             terminal_width=released.terminal_width,
+        )
+    if slug in {"status-alias", "status-bare", "status-all", "status-check", "status-json", "config-show", "audit-alias"}:
+        stdout = released.stdout
+        if slug == "status-json":
+            stdout = _posture_expected_json(stdout)
+        elif slug.startswith("status-"):
+            stdout = _POSTURE_TEXT + stdout
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=stdout, stderr=_POSTURE_WARNING + released.stderr,
+            version=released.version, terminal_width=released.terminal_width,
         )
     if slug == "init-empty":
         # Outside-Git init now refuses without writing either policy or manifest;
@@ -611,6 +724,7 @@ def test_status_json_golden_rejects_one_byte_product_drift_at_alternate_width(
             released.stdout, root=str(released_root), version=released.version
         )
     )
+    released_bytes = _posture_expected_json(released_bytes)
     assert len(candidate_bytes) == len(released_bytes) + 1
     assert candidate_bytes == released_bytes.replace(
         b'"alias": "demo"', b'"alias": "demox"', 1
