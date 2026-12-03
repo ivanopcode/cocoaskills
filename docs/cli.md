@@ -1498,3 +1498,13 @@ the command; it publishes a fresh verified copy. A store directory above the ent
 lost its owner-only `0700` mode is named the same way with the `chmod 700` repair.
 A private `.csk-go-*` staging directory from an interrupted process can also be
 removed after confirming that no install is running.
+
+The stored toolchain takes about 230 MB on disk per platform (the archive is about
+70 MB). csk never deletes it: neither `csk gc` nor `csk cache prune` touches
+`<csk-home>/tools/`, and a csk release that pins a newer Go leaves the older
+`<csk-home>/tools/store/go/<version>/` directory behind. To reclaim the space, stop
+every csk process that uses the home, then delete the version directories you no
+longer need, for example `rm -rf ~/.cocoaskills/tools/store/go/1.27.4`. The directories
+are owner-writable, so no mode change is needed. Removing the version the running csk
+pins makes the next Go build download and verify it again, unless an explicit or fixed
+Go root serves it.

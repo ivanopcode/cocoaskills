@@ -41,7 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other than amd64 and arm64 need `CSK_GO` or `GOROOT`. Elsewhere csk reuses a
   qualified system Go at the fixed roots or downloads Go 1.27.4 (about 70 MB)
   from go.dev on the first build. Go 1.26.10 is now refused: the 1.26 floor is
-  1.26.11, and the 1.27 floor stays at 1.27.3.
+  1.26.11, and the 1.27 floor stays at 1.27.3. The downloaded Go takes about
+  230 MB in `<csk-home>/tools/store/go/<version>/` and is never removed
+  automatically; to reclaim it, stop csk and delete that directory (see
+  `docs/cli.md`).
 
 ### Fixed
 
