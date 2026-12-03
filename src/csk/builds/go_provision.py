@@ -418,8 +418,70 @@ def _trusted_host_go() -> Path | None:
     return None
 
 
+NO_AUTO_TOOLCHAIN = "CSK_NO_AUTO_TOOLCHAIN"
+_DOWNLOADS_OFF = ("1", "true", "yes", "on")
+_DOWNLOADS_ON = ("", "0", "false", "no", "off")
+
+
+def downloads_disabled() -> bool:
+    """Read the download opt-out; an unrecognized value refuses instead of guessing."""
+    raw = os.environ.get(NO_AUTO_TOOLCHAIN)
+    if raw is None:
+        return False
+    value = raw.strip().lower()
+    if value in _DOWNLOADS_OFF:
+        return True
+    if value in _DOWNLOADS_ON:
+        return False
+    shown = raw if len(raw) <= 40 else raw[:40] + "..."
+    raise toolchain.ToolchainError(
+        "invalid_toolchain_opt_out",
+        f"{NO_AUTO_TOOLCHAIN}={terminal_text(repr(shown))} is not recognized; set "
+        f"{', '.join(_DOWNLOADS_OFF)} to disable Go downloads, or leave it unset or empty or "
+        f"set {', '.join(_DOWNLOADS_ON[1:])} to allow them (case-insensitive)",
+    )
+
+
+def _inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _explicit_store_copy(home: Path, go: Path) -> bool:
+    """Return whether an explicit selection is csk's own verified store launcher.
+
+    CIP-0040 step 1 uses an explicit selector directly. The closed driver forbids
+    the manager home for operator selections, so the verified sealed launcher is
+    admitted as the store copy, and any other path inside the home is refused
+    with the remedy instead of the driver's generic boundary refusal.
+    """
+    try:
+        target = go.resolve(strict=True)
+        boundary = home.resolve(strict=True)
+    except (OSError, RuntimeError):
+        # The closed driver still enforces the lexical and physical home boundary.
+        return False
+    lexical = Path(os.path.abspath(go))
+    if not (_inside(target, boundary) or _inside(lexical, Path(os.path.abspath(home)))):
+        return False
+    pin = _native_pin()
+    try:
+        sealed = None if pin is None else _existing(_physical_home(home), pin)
+        if sealed is not None and sealed.resolve(strict=True) == target:
+            return True
+        reason = "it is not the verified Go store launcher"
+    except (OSError, RuntimeError, ValueError) as exc:
+        reason = f"the Go store does not verify: {exc}"
+    raise toolchain.ToolchainError(
+        "untrusted_go_executable",
+        f"CSK_GO or GOROOT selects {go} inside the csk manager home {home}, but {reason}. "
+        "Unset CSK_GO and GOROOT so csk selects its verified store copy itself, or select "
+        "a Go installation outside the manager home",
+    )
+
+
 def select(home: Path, *, allow_download: bool) -> tuple[Path, bool]:
     """Return a selected launcher and whether it came from the verified manager store."""
+    opted_out = downloads_disabled()
     explicit, goroot = os.environ.get("CSK_GO"), os.environ.get("GOROOT")
     if explicit or goroot:
         name = "go.exe" if os.name == "nt" else "go"
@@ -444,7 +506,7 @@ def select(home: Path, *, allow_download: bool) -> tuple[Path, bool]:
             raise toolchain.ToolchainError(
                 "untrusted_go_executable", "cannot inspect the explicit Go selection"
             ) from exc
-        return go, False
+        return go, _explicit_store_copy(home, go)
     pin = _native_pin()
     if pin is None:
         raise toolchain.ToolchainError(
@@ -474,7 +536,7 @@ def select(home: Path, *, allow_download: bool) -> tuple[Path, bool]:
             return host_go, False
         if unusable is not None:
             raise unusable
-        if not allow_download or os.environ.get("CSK_NO_AUTO_TOOLCHAIN") == "1":
+        if not allow_download or opted_out:
             raise toolchain.ToolchainError(
                 "go_toolchain_missing", "no sealed or compatible trusted host Go toolchain is available"
             )

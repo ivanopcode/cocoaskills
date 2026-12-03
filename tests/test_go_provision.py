@@ -415,17 +415,28 @@ def test_configure_preserves_protected_build_inputs(offline, monkeypatch, tmp_pa
     expected = entry_at(home, pin) / "go" / "bin" / "go"
     assert cfg.go_executable == expected and cfg.goroot == expected.parent.parent
     assert package in cfg.forbidden_roots
-    operator = home / "operator" / "go"
+    operator = tmp_path / "operator" / "go"
     operator.parent.mkdir()
     operator.write_bytes(b"operator fixture")
     operator.chmod(0o700)
     monkeypatch.setenv("CSK_GO", str(operator))
     external = provision.configure(base, home, allow_download=False)
-    assert external.go_executable == home / "operator" / "go" and external.goroot is None
+    assert external.go_executable == operator and external.goroot is None
     assert home in external.forbidden_roots and package in external.forbidden_roots
     with pytest.raises(toolchain.ToolchainError) as exc:
         provision.configure(base, home, allow_download=False, expected=expected)
     assert exc.value.code == "toolchain_executable_mismatch"
+    # Any other explicit launcher inside the manager home refuses up front and names the remedy.
+    planted = home / "operator" / "go"
+    planted.parent.mkdir()
+    planted.write_bytes(b"operator fixture")
+    planted.chmod(0o700)
+    monkeypatch.setenv("CSK_GO", str(planted))
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.configure(base, home, allow_download=False)
+    assert exc.value.code == "untrusted_go_executable"
+    assert f"selects {planted} inside the csk manager home {home}" in exc.value.detail
+    assert "Unset CSK_GO and GOROOT so csk selects its verified store copy itself" in exc.value.detail
 
 
 # Concurrent first users share one download and see a complete canonical tree, which stays absent during transfer.
@@ -670,6 +681,97 @@ def test_unprivate_store_directory_names_its_repair(offline, monkeypatch, tmp_pa
     store.chmod(0o700)
     assert provision.select(home, allow_download=False) == (launcher, True)
     assert downloads == [pin]
+
+
+# Downloads stay allowed when CSK_NO_AUTO_TOOLCHAIN is unset, empty, 0, false, no or off; 1, true,
+# yes and on, in any case and with surrounding blanks, disable them before any home or network activity.
+@pytest.mark.parametrize(("value", "disabled"), [
+    (None, False), ("", False), ("0", False), (" False ", False), ("NO", False), ("off", False),
+    ("1", True), ("true", True), ("TRUE", True), (" yes ", True), ("On", True),
+])
+def test_download_opt_out_spellings(offline, monkeypatch, value, disabled):
+    home, pin, _, downloads = offline
+    if value is not None:
+        monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", value)
+    if disabled:
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=True)
+        assert exc.value.code == "go_toolchain_missing"
+        assert downloads == [] and not home.exists()
+    else:
+        launcher, managed = provision.select(home, allow_download=True)
+        assert managed and downloads == [pin]
+
+
+# Any other value is refused, never guessed: the typed error names the variable, the value and every
+# accepted spelling, and it precedes the store, the fixed roots, an explicit selection and the network.
+@pytest.mark.parametrize("value", ["2", "maybe", "y", "disable", "tru e"])
+def test_unrecognized_download_opt_out_refuses(offline, monkeypatch, tmp_path, value):
+    home, pin, _, downloads = offline
+    sealed, _ = provision.select(home, allow_download=True)
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", value)
+    operator = tmp_path / "operator" / "go"
+    operator.parent.mkdir()
+    operator.write_bytes(b"operator fixture")
+    operator.chmod(0o700)
+    for explicit in (None, operator):
+        if explicit is not None:
+            monkeypatch.setenv("CSK_GO", str(explicit))
+        with pytest.raises(toolchain.ToolchainError) as exc:
+            provision.select(home, allow_download=True)
+        assert exc.value.code == "invalid_toolchain_opt_out"
+        assert f"CSK_NO_AUTO_TOOLCHAIN={value!r} is not recognized" in exc.value.detail
+        assert "set 1, true, yes, on to disable Go downloads" in exc.value.detail
+        assert "leave it unset or empty or set 0, false, no, off to allow them" in exc.value.detail
+    assert downloads == [pin]
+    monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "off")
+    assert provision.select(home, allow_download=True) == (operator, False)
+    monkeypatch.delenv("CSK_GO")
+    assert provision.select(home, allow_download=True) == (sealed, True)
+
+
+# CIP-0040 step 1 uses an explicit selector directly: GOROOT or CSK_GO naming csk's own verified store
+# copy, also through a home alias, is accepted as that copy and passes the closed driver's home
+# boundary. A damaged copy still refuses without fallback and says to unset the selectors.
+def test_explicit_selection_of_the_store_copy_is_accepted(offline, monkeypatch, tmp_path):
+    from test_builds_toolchain import RecordingRunner, _make_goroot
+
+    home, initial, _, _ = offline
+    goroot_fixture = _make_goroot(tmp_path / "local-fixture")
+    (goroot_fixture / "VERSION").write_text(f"go{provision.VERSION}\n", encoding="ascii")
+    memory = io.BytesIO()
+    with tarfile.open(fileobj=memory, mode="w:gz") as fixture:
+        fixture.add(goroot_fixture, arcname="go")
+    data = memory.getvalue()
+    pin = provision.Pin(initial.platform, hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(provision, "_native_pin", lambda: pin)
+    monkeypatch.setattr(provision, "_download", lambda selected, target: target.write(data))
+    launcher, _ = provision.select(home, allow_download=True)
+    store_root = launcher.parent.parent
+    alias = tmp_path / "alias"
+    alias.symlink_to(home, target_is_directory=True)
+    host = toolchain._native_host()
+    package, scratch = tmp_path / "package", tmp_path / "private"
+    package.mkdir()
+    scratch.mkdir()
+    for variable, value in (("GOROOT", store_root), ("CSK_GO", launcher),
+                            ("GOROOT", alias / store_root.relative_to(home))):
+        monkeypatch.delenv("GOROOT", raising=False)
+        monkeypatch.delenv("CSK_GO", raising=False)
+        monkeypatch.setenv(variable, str(value))
+        selected, managed = provision.select(home, allow_download=False)
+        assert managed and selected.resolve() == launcher
+        runner = RecordingRunner(store_root, version=f"go version go{provision.VERSION} {host.goos}/{host.goarch}\n")
+        config = toolchain.ToolchainConfig(private_base=scratch, operator_search_path=toolchain.OperatorSearchPath(()),
+                                           forbidden_roots=(package,), provisioning_home=home, runner=runner)
+        toolchain.preflight_toolchain(config)
+        assert runner.calls
+    launcher.chmod(0o700)
+    with pytest.raises(toolchain.ToolchainError) as exc:
+        provision.select(home, allow_download=True)
+    assert exc.value.code == "untrusted_go_executable"
+    assert "but the Go store does not verify" in exc.value.detail
+    assert "Unset CSK_GO and GOROOT" in exc.value.detail
 
 
 # Read-only entry and private workspace checks persist when the actual builder selects a sealed launcher.

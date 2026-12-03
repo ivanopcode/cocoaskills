@@ -19,7 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   current user can write to it or any of its parent directories; otherwise csk
   reports `go_root_skipped` and continues with the next source. A damaged stored
   toolchain is kept, a qualified system installation still serves the build, and
-  the refusal names the exact store entry to move away.
+  the refusal names the exact store entry to move away. `CSK_NO_AUTO_TOOLCHAIN`
+  accepts `1`, `true`, `yes` or `on` to disable downloads and `0`, `false`, `no`,
+  `off` or an empty value to allow them; other values are refused. A `GOROOT` or
+  `CSK_GO` that names csk's own stored Go selects that copy.
 
 - csk can initialize, install and inspect projects before creating a machine configuration.
   Configuration writes create a validated schema-1 file on first use. The optional
