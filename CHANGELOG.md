@@ -95,6 +95,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `security_posture_permissive` warning no longer reads as an instruction
+  to add `security_posture` to a schema-1 machine configuration, which made
+  every command fail; it names the schema-1 settings instead. A
+  `security_posture` field in a schema-1 machine or system file is refused with
+  an error naming the field and the schema it requires. Approval writes report
+  their own failures as shell-hook approvals.
+
 - `csk status` reports a linked, special or unreadable project shell fragment as
   one row with a `reason` and continues; it no longer prints a traceback or
   aborts `--all` and `--check` for every project.

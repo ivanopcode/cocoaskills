@@ -379,6 +379,8 @@ def _apply_system_config(
     schema = system_data.get("schema_version")
     if not isinstance(schema, int) or isinstance(schema, bool) or schema != SCHEMA_VERSION:
         raise ConfigError(f"System config {system_path} requires schema_version 1")
+    if "security_posture" in system_data:
+        raise ConfigError(_posture_field_error(f"System config {system_path}"))
     unknown = sorted(set(system_data) - MANAGER_KEYS - {"locked"})
     if unknown:
         joined = ", ".join(repr(item) for item in unknown)
@@ -418,6 +420,8 @@ def parse_config(
 ) -> GlobalConfig:
     if not isinstance(data, dict):
         raise ConfigError("Global config must be a JSON object")
+    if "security_posture" in data:
+        raise ConfigError(_posture_field_error(f"Global config {path}"))
     _reject_unknown_fields(data, set(MANAGER_KEYS), "top level")
     schema = data.get("schema_version")
     if schema is None:
@@ -765,7 +769,7 @@ def _go_future_families_value(value: Any, label: str) -> str:
 
 
 def _write_json_atomic(
-    path: Path, data: dict[str, Any], *, only_if_missing: bool = False
+    path: Path, data: dict[str, Any], *, only_if_missing: bool = False, label: str = "Config"
 ) -> None:
     # Writing the global config is the other way a manager home comes into
     # existence, and Windows only gives a home its private state when the
@@ -801,7 +805,7 @@ def _write_json_atomic(
     try:
         _sync_directory(path.parent)
     except OSError as exc:
-        raise ConfigError(f"Config published at {path}, but directory sync failed: {exc}") from exc
+        raise ConfigError(f"{label} published at {path}, but directory sync failed: {exc}") from exc
 
 
 def add_project(
@@ -1150,6 +1154,16 @@ def _validate_audit_revocation(value: str, field: str) -> None:
     if value.startswith("source:") and value.removeprefix("source:").strip():
         return
     raise ConfigError(f"Global config field '{field}' must be a SHA256 hash or source:<pattern>")
+
+
+def _posture_field_error(source: str) -> str:
+    # Manager profile section 1: the knob exists from configuration schema 2;
+    # a schema-1 reader runs the permissive posture unconditionally.
+    return (
+        f"{source} field 'security_posture' requires configuration schema 2, which this csk "
+        "does not support yet; remove the field. Schema 1 always uses the permissive posture; "
+        "set audit.mode, audit.registry_policy and allowed_sources instead."
+    )
 
 
 def _reject_unknown_fields(data: dict[str, Any], allowed: set[str], label: str) -> None:

@@ -105,7 +105,9 @@ def _run_command_copy(
 # Independent expected schema-1 feature delta; every other released byte is still compared.
 _POSTURE_WARNING = (
     b"warning: security_posture_permissive: set security_posture: hardened in the machine "
-    b"configuration to adopt the hardened defaults (requires a newer configuration schema).\n"
+    b"configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+    b"schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+    b"to strict and list allowed_sources.\n"
 )
 _POSTURE_TEXT = (
     b"security_posture: permissive (profile)\nhook-trust: A-warning (shipped)\n"

@@ -52,7 +52,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 _EXPECTED_POSTURE_WARNING = (
     "warning: security_posture_permissive: set security_posture: hardened in the machine "
-    "configuration to adopt the hardened defaults (requires a newer configuration schema).\n"
+    "configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+    "schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+    "to strict and list allowed_sources.\n"
 )
 
 

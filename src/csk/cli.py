@@ -1061,9 +1061,14 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
 
 def _warn_permissive_posture() -> None:
+    # Manager profile 7.1 fixes the code and the migration hint. This csk reads
+    # configuration schema 1 only, where the knob is rejected (profile section 1),
+    # so the hint is qualified and names the per-knob settings schema 1 offers.
     print(
         "warning: security_posture_permissive: set security_posture: hardened in the machine "
-        "configuration to adopt the hardened defaults (requires a newer configuration schema).",
+        "configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+        "schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+        "to strict and list allowed_sources.",
         file=sys.stderr,
     )
 

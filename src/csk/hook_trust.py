@@ -354,7 +354,7 @@ def mutate(home: Path, path: Path, *, revoke: bool) -> Record | None:
             if _candidate_bytes(path) != captured:
                 raise ValueError(f"project shell fragment changed during approval: {path}")
             previous = set_record(items, path, captured, "operator")
-        config._write_json_atomic(state, payload(items))
+        config._write_json_atomic(state, payload(items), label="Shell-hook approvals")
         return previous
 
 

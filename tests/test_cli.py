@@ -513,7 +513,9 @@ def test_cli_bare_status_uses_current_project(monkeypatch, tmp_path, csk_home, s
     assert code == 0
     assert captured.err == (
         "warning: security_posture_permissive: set security_posture: hardened in the machine "
-        "configuration to adopt the hardened defaults (requires a newer configuration schema).\n"
+        "configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+        "schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+        "to strict and list allowed_sources.\n"
     )
     assert "Project app" in captured.out
 
@@ -1893,7 +1895,9 @@ def test_cli_locked_conflict_warning_exactly_once_on_runnable(
         if argv == ["config", "show"]:
             assert captured.err == (
                 "warning: security_posture_permissive: set security_posture: hardened in the machine "
-                "configuration to adopt the hardened defaults (requires a newer configuration schema).\n"
+                "configuration to adopt the hardened defaults once csk supports configuration schema 2; "
+                "schema 1 rejects that field, so meanwhile set audit.mode and audit.registry_policy "
+                "to strict and list allowed_sources.\n"
             )
         else:
             assert captured.err == "", (key, argv, captured.err)

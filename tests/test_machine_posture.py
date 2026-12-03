@@ -750,3 +750,49 @@ def test_hook_approve_rereads_under_lock(tmp_path, monkeypatch, capsys, change):
     else:
         record = hook_trust.mutate(home, path, revoke=False)
         assert record.sha256 == hashlib.sha256(b"original").hexdigest()
+
+
+# Manager profile section 1: schema 1 has no security_posture knob. Following
+# the permissive warning must not leave an opaque config failure: the field in
+# the machine or system file is refused with an error naming the field, the
+# file and the schema requirement. Control: the same files without the field load.
+@pytest.mark.parametrize("where", ["machine", "system"])
+def test_security_posture_field_in_schema1_is_explained(tmp_path, monkeypatch, capsys, where):
+    home, _ = machine(tmp_path, monkeypatch, {}, {} if where == "system" else None)
+    assert cli.main(["list"]) == 0
+    capsys.readouterr()
+    target = home / "config.json" if where == "machine" else tmp_path / "organization.json"
+    raw = json.loads(target.read_text())
+    target.write_text(json.dumps({**raw, "security_posture": "hardened"}))
+    assert cli.main(["list"]) == 2
+    err = capsys.readouterr().err
+    assert f"{target} field 'security_posture' requires configuration schema 2" in err
+    assert "unsupported field" not in err and "Schema 1 always uses the permissive posture" in err
+
+
+# The permissive warning keeps the spec's knob and migration hint but states
+# that this schema-1 csk cannot accept the knob yet and names schema-1 settings.
+def test_permissive_warning_does_not_advise_a_breaking_edit(tmp_path, monkeypatch, capsys):
+    machine(tmp_path, monkeypatch, {})
+    assert cli.main(["status", "demo"]) == 0
+    err = capsys.readouterr().err
+    assert "set security_posture: hardened in the machine configuration to adopt the hardened defaults" in err
+    assert "once csk supports configuration schema 2; schema 1 rejects that field" in err
+    assert "audit.mode and audit.registry_policy" in err and "allowed_sources" in err
+
+
+# An approvals write whose directory sync fails names the approvals, not the
+# machine configuration. Control: a config write keeps its own wording.
+def test_approval_write_failure_names_approvals(tmp_path, monkeypatch):
+    from csk import transactions
+    home, project = machine(tmp_path, monkeypatch, {})
+    path = fragments(project)
+
+    def failing_sync(directory):
+        raise OSError("sync refused")
+
+    monkeypatch.setattr(transactions, "_sync_directory", failing_sync)
+    with pytest.raises(config.ConfigError, match="^Shell-hook approvals published at .*directory sync failed"):
+        hook_trust.mutate(home, path, revoke=False)
+    with pytest.raises(config.ConfigError, match="^Config published at "):
+        config._write_json_atomic(home / "other.json", {})
