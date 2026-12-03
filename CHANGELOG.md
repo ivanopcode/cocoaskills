@@ -34,6 +34,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Expanded regression coverage for interrupted transactions, external build activation and retention of uncertain runtime and snapshot state.
 
+- **Breaking:** Go builds no longer take `go` from `PATH` or from goenv, asdf or
+  mise shims. `CSK_GO` or an exported `GOROOT` now selects Go strictly and is
+  never overridden: an old `export GOROOT` that names an unsupported Go now
+  refuses instead of falling back to a newer Go on `PATH`. Windows and Linux
+  other than amd64 and arm64 need `CSK_GO` or `GOROOT`. Elsewhere csk reuses a
+  qualified system Go at the fixed roots or downloads Go 1.27.4 (about 70 MB)
+  from go.dev on the first build. Go 1.26.10 is now refused: the 1.26 floor is
+  1.26.11, and the 1.27 floor stays at 1.27.3.
+
 ### Fixed
 
 - Serialize project initialization. Preserve POSIX ownership and synchronize the directory when publishing project manifests and ignore files.
