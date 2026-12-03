@@ -16,3 +16,5 @@ tests/fixtures/mcp/native/* text eol=lf
 # Released project env templates are digest-pinned byte fixtures; tests derive
 # the CRLF variants themselves.
 tests/fixtures/released-env-templates/* -text
+# The emitted hook activation blocks are byte-exact golden fixtures.
+tests/fixtures/shell-hook-activation/*.txt text eol=lf
