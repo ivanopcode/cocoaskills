@@ -1475,11 +1475,14 @@ Status and dry runs only inspect existing selections. Windows uses an explicit i
 
 A fixed root is used only when its launcher, its `bin` directory, the resolved root and
 every ancestor directory up to `/`, on both the fixed path and the resolved target, are
-owned by root or the current user and are not writable by group or other users.
-Otherwise csk prints `go-v1 go_root_skipped` with the root, the offending path and the
-reason, and continues with the next root. Homebrew prefixes are often group-writable
-(`/opt/homebrew/opt`, `/opt/homebrew/Cellar`); to use such a Go anyway, select it
-explicitly, for example `CSK_GO=/opt/homebrew/opt/go/libexec/bin/go`.
+owned by root or the current user and are not writable by other users. Group write is
+accepted only for a root-equivalent group: gid 0 (root or wheel) on every POSIX host and,
+on macOS, gid 80 (admin), whose members are administrators. Otherwise csk prints
+`go-v1 go_root_skipped` with the root, the offending path and the reason, and continues
+with the next root. A standard Homebrew prefix, owned by the installing user with group
+admin, is therefore usable. A prefix shared through another group is skipped, and csk
+downloads Go unless `CSK_GO` or `GOROOT` selects one, for example
+`CSK_GO=/opt/homebrew/opt/go/libexec/bin/go`.
 
 An explicit selection inside the csk home is accepted only when it is the verified stored
 launcher itself, for example `GOROOT=~/.cocoaskills/tools/store/go/1.27.4/darwin-arm64/go`;

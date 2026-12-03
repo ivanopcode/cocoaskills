@@ -16,9 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GOROOT` to select an installation, including on Windows. Go 1.26 requires
   at least 1.26.11 and Go 1.27 at least 1.27.4. Set `CSK_NO_AUTO_TOOLCHAIN=1`
   to disable downloads.
-  A system installation is reused only when no account other than root and the
-  current user can write to it or any of its parent directories; otherwise csk
-  reports `go_root_skipped` and continues with the next source. A damaged stored
+  A system installation is reused only when it and its parent directories belong
+  to root or the current user, are not writable by other users, and are writable
+  by their group only for root (gid 0) or, on macOS, admin (gid 80). A standard
+  Homebrew prefix is usable; a prefix shared through another group is skipped
+  with `go_root_skipped`, and csk downloads Go unless `CSK_GO` is set. A damaged stored
   toolchain is kept, a qualified system installation still serves the build, and
   the refusal names the exact store entry to move away. `CSK_NO_AUTO_TOOLCHAIN`
   accepts `1`, `true`, `yes` or `on` to disable downloads and `0`, `false`, `no`,

@@ -1059,6 +1059,9 @@ def test_unusable_host_metadata_yields_to_next_trusted_root(offline, monkeypatch
 ], ids=["launcher-group", "bin-other", "root-group", "physical-ancestor-other", "link-directory-group"])
 def test_fixed_root_writable_by_other_accounts_is_skipped(offline, monkeypatch, tmp_path, capsys, weak, bit):
     home, _, _, downloads = offline
+    # Fixture directories inherit their group from the scratch parent (wheel below /private/tmp on
+    # macOS, root for a root runner); the seam makes that group stand for a shared custom group.
+    monkeypatch.setattr(provision, "_root_equivalent_groups", lambda: frozenset())
     cellar = tmp_path / "vendor" / "Cellar"
     physical = cellar / "go"
     first = host_tree(physical)
@@ -1081,6 +1084,47 @@ def test_fixed_root_writable_by_other_accounts_is_skipped(offline, monkeypatch, 
     toolchain.reset_go_future_warning_state()
     assert provision.select(home, allow_download=False) == (first, False)
     assert capsys.readouterr().err == ""
+    assert downloads == [] and not home.exists()
+
+
+# Group write is accepted only for a root-equivalent group: gid 0 on every POSIX host and gid 80
+# (admin, as in a standard Homebrew prefix) on macOS. Admin on Linux or a custom shared group keeps
+# the skip, and write access for other users is refused whatever the group. The physical root's
+# stat result is injected; every other path is the real owner-only fixture.
+@pytest.mark.parametrize(("system", "gid", "bits", "usable"), [
+    ("darwin", 0, stat.S_IWGRP, True), ("linux", 0, stat.S_IWGRP, True),
+    ("darwin", 80, stat.S_IWGRP, True), ("linux", 80, stat.S_IWGRP, False),
+    ("darwin", 5010, stat.S_IWGRP, False), ("linux", 5010, stat.S_IWGRP, False),
+    ("darwin", 0, stat.S_IWOTH, False), ("darwin", 80, stat.S_IWGRP | stat.S_IWOTH, False),
+], ids=["darwin-wheel", "linux-root", "darwin-admin", "linux-gid-80", "darwin-custom", "linux-custom",
+        "other-writable", "admin-and-other-writable"])
+def test_fixed_root_group_write_needs_a_root_equivalent_group(
+        offline, monkeypatch, tmp_path, capsys, system, gid, bits, usable):
+    home, _, _, downloads = offline
+    root = tmp_path / "system-go"
+    launcher = host_tree(root)
+    fallback = host_tree(tmp_path / "fallback")
+    monkeypatch.setattr(provision, "HOST_ROOTS", (root, tmp_path / "fallback"))
+    monkeypatch.setattr(provision.sys, "platform", system)
+    real_lstat = Path.lstat
+
+    def injected(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if path != root:
+            return info
+        fields = list(info)
+        fields[stat.ST_MODE] = info.st_mode | bits
+        fields[stat.ST_GID] = gid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", injected)
+    assert provision.select(home, allow_download=False) == ((launcher if usable else fallback), False)
+    reported = capsys.readouterr().err
+    if usable:
+        assert reported == ""
+    else:
+        reason = "writable by other users" if bits & stat.S_IWOTH else f"writable by its group (gid {gid})"
+        assert f"skipping the fixed Go root {root} because {root} is {reason}" in reported
     assert downloads == [] and not home.exists()
 
 

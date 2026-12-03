@@ -344,18 +344,27 @@ def _walk_to_top(path: Path) -> list[Path]:
     return walk
 
 
+def _root_equivalent_groups() -> frozenset[int]:
+    """Groups whose write access only administrators hold.
+
+    gid 0 (root or wheel) on every POSIX host; on macOS also gid 80 (admin),
+    whose members are administrators, as in a standard Homebrew prefix.
+    """
+    return frozenset({0, 80}) if sys.platform == "darwin" else frozenset({0})
+
+
 def _shared_write(path: Path) -> str | None:
-    """Return why an account other than root or the current user could change ``path``."""
+    """Return why an account other than root, an administrator or the current user could change ``path``."""
     info = path.lstat()
     if info.st_uid not in _trusted_owners():
         return f"{path} is owned by uid {info.st_uid}, not by root or the current user"
     if stat.S_ISLNK(info.st_mode):
         # Only the containing directory, checked separately, can replace a link.
         return None
-    if info.st_mode & stat.S_IWGRP:
-        return f"{path} is writable by its group"
     if info.st_mode & stat.S_IWOTH:
         return f"{path} is writable by other users"
+    if info.st_mode & stat.S_IWGRP and info.st_gid not in _root_equivalent_groups():
+        return f"{path} is writable by its group (gid {info.st_gid})"
     return None
 
 
