@@ -32,6 +32,17 @@ def test_fixture_digest():
     )
 
 
+# Proves: .gitattributes keeps the digest-pinned vectors LF in every checkout, so the
+# digest above measures committed bytes on Windows too (a CRLF checkout hashes to
+# faaaae66..., which hosted Windows runners reported), and this tree carries no CR.
+def test_fixture_bytes_survive_checkout_on_every_platform():
+    attributes = Path(__file__).parents[1] / ".gitattributes"
+    rules = [line.split("#", 1)[0].strip()
+             for line in attributes.read_text(encoding="utf-8").splitlines()]
+    assert "tests/fixtures/snapshot-retention.json text eol=lf" in rules
+    assert b"\r" not in VECTORS.read_bytes()
+
+
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
 def test_retention_vector(case):
     window = case["policy"]["older_than_seconds"]
