@@ -80,6 +80,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`chmod go-w <home>`), and status reports each fragment as unapproved with a
   `reason`.
 
+- The shell hook starts its trust check through Homebrew's stable `opt` path
+  instead of the versioned `Cellar` keg, and site installations run it by module
+  name, so `brew upgrade` followed by cleanup no longer breaks activation.
+  Run `csk shell-init --install` once after upgrading to 0.25.0 to regenerate a
+  cached hook, and again after moving or removing the csk installation.
+
 ### Fixed
 
 - `csk status` reports a linked, special or unreadable project shell fragment as

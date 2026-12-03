@@ -634,3 +634,108 @@ def test_fallback_notice_escapes_controls(tmp_path, monkeypatch, shell):
     assert result.stdout.splitlines().count("selected-project") == 2
     assert result.stderr.count("shell_hook_env_unapproved") == 1
     assert "\x1b" not in result.stderr and "\x07" not in result.stderr
+
+
+def _fake_keg(prefix: Path, version: str) -> Path:
+    """A Homebrew-style keg whose interpreter runs the interpreter running this test."""
+    keg = prefix / "Cellar" / "cocoaskills" / version
+    keg.mkdir(parents=True)
+    if sys.prefix != sys.base_prefix:
+        # A venv interpreter finds its pyvenv.cfg next to the path it was run by.
+        (keg / "libexec").symlink_to(sys.prefix, target_is_directory=True)
+        return keg / "libexec" / "bin" / Path(sys.executable).name
+    (keg / "libexec" / "bin").mkdir(parents=True)
+    python = keg / "libexec" / "bin" / "python"
+    python.symlink_to(sys.executable)
+    return python
+
+
+def _link_opt(prefix: Path, version: str) -> None:
+    opt = prefix / "opt" / "cocoaskills"
+    opt.parent.mkdir(exist_ok=True)
+    if opt.is_symlink():
+        opt.unlink()
+    opt.symlink_to(Path("..") / "Cellar" / "cocoaskills" / version, target_is_directory=True)
+
+
+# The opt alias replaces the versioned keg only while it points at the running
+# keg and reaches an executable interpreter; other paths are kept unchanged.
+@pytest.mark.skipif(os.name == "nt", reason="Homebrew layout")
+def test_stable_interpreter_prefers_homebrew_opt_alias(tmp_path):
+    prefix = tmp_path / "brew"
+    current = _fake_keg(prefix, "0.25.0")
+    _fake_keg(prefix, "0.24.1")
+    assert shell_init._stable_interpreter(current) == current  # no opt link yet
+    _link_opt(prefix, "0.25.0")
+    stable = shell_init._stable_interpreter(current)
+    assert stable == prefix / "opt" / "cocoaskills" / current.relative_to(prefix / "Cellar" / "cocoaskills" / "0.25.0")
+    assert "Cellar" not in stable.parts
+    _link_opt(prefix, "0.24.1")  # opt follows a different keg: keep the running one
+    assert shell_init._stable_interpreter(current) == current
+    elsewhere = tmp_path / "venv" / "bin" / "python"
+    assert shell_init._stable_interpreter(elsewhere) == elsewhere
+
+
+# A site installation runs the reader by module name under -I, so the hook
+# embeds no versioned site-packages path; other installations embed the file.
+def test_reader_command_for_site_and_source_installs(monkeypatch):
+    package_root = Path(shell_init.__file__).resolve().parent.parent
+    import site
+    monkeypatch.setattr(site, "getsitepackages", lambda: [str(package_root)])
+    assert shell_init._reader_argv()[1:] == ["-I", "-m", "csk.shell_hook_reader"]
+    monkeypatch.setattr(site, "getsitepackages", lambda: [str(package_root.parent / "elsewhere")])
+    assert shell_init._reader_argv()[1:] == ["-I", package_root / "csk" / "shell_hook_reader.py"]
+
+
+# -I keeps a project's working directory out of sys.path: a planted csk package
+# in the current directory is never imported by the module-form reader.
+def test_module_reader_ignores_planted_package(tmp_path):
+    probe = subprocess.run([sys.executable, "-I", "-c", "import csk"], capture_output=True, cwd=tmp_path)
+    if probe.returncode != 0:
+        pytest.skip("csk is not importable in isolated mode from this interpreter")
+    planted = tmp_path / "csk"
+    planted.mkdir()
+    marker = tmp_path / "hijacked"
+    (planted / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    (planted / "shell_hook_reader.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    project = tmp_path / "project"
+    (project / ".agents").mkdir(parents=True)
+    (project / ".agents" / "env.sh").write_text("echo hi\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-I", "-m", "csk.shell_hook_reader", "posix", "A-warning", str(project / ".agents" / "env.sh")],
+        capture_output=True, cwd=tmp_path, env=dict(os.environ, CSK_CONFIG=str(tmp_path / "home" / "config.json")))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split(b"\n")[1] == b"legacy" and not marker.exists()
+
+
+# A cached hook keeps working after a Homebrew-style upgrade removes the keg it
+# was generated from: it runs the opt alias, so the reader still decides (one
+# unapproved notice, no rerun hint) and revision A sources the file. Control: a
+# hook that embeds the versioned keg falls back after the cleanup.
+@pytest.mark.skipif(os.name == "nt", reason="Homebrew layout")
+@pytest.mark.parametrize("stabilized", [True, False])
+@pytest.mark.parametrize("shell", ["bash", "zsh", "powershell"])
+def test_cached_hook_survives_keg_cleanup(tmp_path, monkeypatch, shell, stabilized):
+    prefix = tmp_path / "brew"
+    project = tmp_path / "project"
+    (project / ".agents").mkdir(parents=True)
+    envfile = project / ".agents" / ("env.ps1" if shell == "powershell" else "env.sh")
+    envfile.write_bytes(b"Write-Output 'selected-project'\n" if shell == "powershell"
+                        else b"printf '%s\\n' selected-project\n")
+    old = _fake_keg(prefix, "0.25.0")
+    _link_opt(prefix, "0.25.0")
+    if not stabilized:
+        monkeypatch.setattr(shell_init, "_stable_interpreter", lambda executable: executable)
+    monkeypatch.setattr(sys, "executable", str(old))
+    cached = shell_init._reader("powershell" if shell == "powershell" else "posix")
+    monkeypatch.undo()
+    assert ("Cellar" in cached) is not stabilized
+    _fake_keg(prefix, "0.25.1")
+    _link_opt(prefix, "0.25.1")
+    shutil.rmtree(prefix / "Cellar" / "cocoaskills" / "0.25.0")
+    monkeypatch.setattr(shell_init, "_reader", lambda _: cached)
+    result = _hook_process(shell, tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines().count("selected-project") == 2, (result.stdout, result.stderr)
+    assert result.stderr.count("shell_hook_env_unapproved") == 1, result.stderr
+    assert ("rerun csk shell-init --install" in result.stderr) is not stabilized

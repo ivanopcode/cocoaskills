@@ -92,13 +92,59 @@ def powershell_word(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _stable_interpreter(executable: Path) -> Path:
+    """Prefer a Homebrew ``opt`` alias over the versioned keg in ``Cellar``.
+
+    The keg path disappears after ``brew upgrade`` and ``brew cleanup``; the
+    ``opt`` link follows the linked keg. The alias is used only while it points
+    at the keg that runs now and reaches an executable interpreter.
+    """
+    parts = executable.parts
+    for index in range(len(parts) - 3):
+        if parts[index] != "Cellar":
+            continue
+        keg = Path(*parts[: index + 3])
+        alias = Path(*parts[:index], "opt", parts[index + 1])
+        candidate = alias.joinpath(*parts[index + 3:])
+        try:
+            if alias.resolve(strict=True) == keg.resolve(strict=True) and os.access(candidate, os.X_OK):
+                return candidate
+        except (OSError, RuntimeError):
+            pass
+        break
+    return executable
+
+
+def _site_installed(package_root: Path) -> bool:
+    """Whether an isolated (-I) interpreter imports this package by name."""
+    import site
+
+    try:
+        roots = {Path(entry).resolve() for entry in site.getsitepackages()}
+    except AttributeError:
+        return False
+    return package_root.resolve() in roots
+
+
+def _reader_argv() -> list[str | Path]:
+    interpreter = _stable_interpreter(Path(sys.executable).absolute())
+    package_root = Path(__file__).resolve().parent.parent
+    if _site_installed(package_root):
+        # -I implies -P (Python 3.11+): neither the working directory nor
+        # PYTHONPATH can supply the module. The versioned site-packages path is
+        # never embedded, so a package upgrade keeps the cached hook working.
+        return [interpreter, "-I", "-m", "csk.shell_hook_reader"]
+    # Editable and user-site installs live outside the isolated search path.
+    return [interpreter, "-I", package_root / "csk" / "shell_hook_reader.py"]
+
+
 def _reader(shell: str) -> str:
-    interpreter = Path(sys.executable).absolute()
-    reader = Path(__file__).resolve().with_name("shell_hook_reader.py")
+    # Paths are quoted for the target shell; the fixed option words need none.
+    argv = _reader_argv()
     if shell == "powershell":
-        return f"{powershell_word(str(interpreter))} -I {powershell_word(str(reader))}"
+        return " ".join(powershell_word(str(item)) if isinstance(item, Path) else item for item in argv)
     from .terminal import shell_word
-    return f"{shell_word(interpreter.as_posix())} -I {shell_word(reader.as_posix())}"
+    return " ".join(shell_word(item.as_posix()) if isinstance(item, Path) else item for item in argv)
 
 
 def _posix_hook(*, include_global: bool, revision: str) -> str:

@@ -8,8 +8,9 @@ import os
 import sys
 from pathlib import Path
 
-# An installed hook invokes this exact file with the generating interpreter's
-# -I flag. Editable installs and user-site installs keep the same package root.
+# A hook generated for an editable or user-site installation invokes this exact
+# file with -I; those installations keep the same package root. A site
+# installation runs it as ``-I -m csk.shell_hook_reader`` instead.
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
