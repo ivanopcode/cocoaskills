@@ -385,7 +385,8 @@ def test_hook_revision_activations(tmp_path, shell, revision, state):
     else:
         code = "shell_hook_env_changed" if state == "changed" else "shell_hook_env_unapproved"
         assert result.stderr.count(code) == 1 and result.stderr.count("csk hook approve ") == 1, result.stderr
-        assert str(envfile.resolve()) in result.stderr
+        # Windows names the file by its case-folded physical identity.
+        assert os.path.normcase(str(envfile.resolve())) in os.path.normcase(result.stderr)
 
 
 # Revision B: a source changed after inspection and an empty project PATH cannot
@@ -594,6 +595,8 @@ def test_uninspectable_fragment_warns_once_and_keeps_revision_a_sourcing(tmp_pat
 @pytest.mark.parametrize("revision", ["A-warning", "B-enforcing"])
 @pytest.mark.parametrize("reader", ["missing-interpreter", "malformed-output"])
 def test_unavailable_reader_falls_back_once(tmp_path, monkeypatch, shell, revision, reader):
+    if os.name == "nt" and shell != "powershell":
+        pytest.skip("the POSIX notice names the Git Bash spelling of the path")
     project = tmp_path / "workspace's [demo];literal"
     agents = project / ".agents"
     agents.mkdir(parents=True)
@@ -622,6 +625,7 @@ def test_unavailable_reader_falls_back_once(tmp_path, monkeypatch, shell, revisi
 
 # A fallback notice never writes control bytes from a hostile directory name to
 # the terminal, and its approval command is one valid shell word.
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot hold control characters")
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 def test_fallback_notice_escapes_controls(tmp_path, monkeypatch, shell):
     project = tmp_path / "evil\x1b]0;title\x07 dir"

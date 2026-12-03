@@ -159,6 +159,7 @@ _KINDS = {
 # the root and PATH its release intended and never activates an unapproved one.
 # Limit: the CRLF env.sh references fail in bash and zsh on this host exactly as
 # 0.24.1 did; Git Bash on Windows is not exercised here.
+@pytest.mark.skipif(os.name == "nt", reason="the expected roots and PATH use POSIX paths; Windows is not exercised here")
 @pytest.mark.parametrize("newline", ["LF", "CRLF"])
 @pytest.mark.parametrize(("shell", "fixture"), [
     *[(shell, fixture) for shell in ("bash", "zsh") for fixture in POSIX_TEMPLATES],
@@ -208,6 +209,7 @@ _POWERSHELL_CUSTOM = {
 # A user-modified fragment (a released template with an appended line, or a
 # fragment that finds itself through shell metadata) computes the same root,
 # PATH and derived variables as under 0.24.1 in revision A, approved or not.
+@pytest.mark.skipif(os.name == "nt", reason="the expected roots and PATH use POSIX paths; Windows is not exercised here")
 @pytest.mark.parametrize("variant", ["appended", "self-located"])
 @pytest.mark.parametrize("shell", ["bash", "zsh", "pwsh"])
 def test_user_modified_fragment_activates_like_0241(tmp_path, shell, variant):
@@ -231,8 +233,10 @@ def test_user_modified_fragment_activates_like_0241(tmp_path, shell, variant):
 # release, and the B table names every released LF and CRLF digest.
 def test_template_table_covers_released_fixtures(tmp_path):
     env_files.write_env_files(tmp_path)
-    assert (tmp_path / ".agents" / "env.sh").read_bytes() == (TEMPLATES / "env.sh.v0.19.0-v0.25.0").read_bytes()
-    assert (tmp_path / ".agents" / "env.ps1").read_bytes() == (TEMPLATES / "env.ps1.v0.25.0").read_bytes()
+    # Windows text mode writes the CRLF form, whose digest the table also holds.
+    emitted = {name: (tmp_path / ".agents" / name).read_bytes().replace(b"\r\n", b"\n") for name in ("env.sh", "env.ps1")}
+    assert emitted["env.sh"] == (TEMPLATES / "env.sh.v0.19.0-v0.25.0").read_bytes()
+    assert emitted["env.ps1"] == (TEMPLATES / "env.ps1.v0.25.0").read_bytes()
     for shell, fixtures in (("posix", POSIX_TEMPLATES), ("powershell", POWERSHELL_TEMPLATES)):
         table = shell_hook_reader._TEMPLATES[shell]
         digests = set()
