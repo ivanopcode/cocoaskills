@@ -322,7 +322,7 @@ def get_snapshot(csk_home: Path, source: str, repo: Path, commit: str) -> Path:
         tmp = Path(staging)
         git_ops.archive(repo, commit, tmp)
         # Retention uses publication time even when archive metadata is older.
-        os.utime(tmp, None, follow_symlinks=False)
+        _stamp_publication_time(tmp)
         check_snapshot_parent(csk_home, target)
         try:
             tmp.rename(target)
@@ -331,6 +331,23 @@ def get_snapshot(csk_home: Path, source: str, repo: Path, commit: str) -> Path:
             if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not _published_snapshot(target):
                 raise
     return target
+
+
+def _stamp_publication_time(staging: Path) -> None:
+    """Set a private staging tree's times to now, without following where possible.
+
+    ``staging`` is the directory ``tempfile.TemporaryDirectory`` (``mkdtemp``,
+    mode 0o700) just created inside the checked commit directory, and
+    ``git_ops.archive`` only extracts children into it and refuses link
+    members. csk itself made this name a real directory, so following it
+    reaches the same directory. POSIX hosts keep the no-follow stamp. Windows
+    CPython rejects ``follow_symlinks`` for ``os.utime`` with
+    ``NotImplementedError``, so there the plain call stamps it.
+    """
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(staging, None, follow_symlinks=False)
+    else:
+        os.utime(staging, None)
 
 
 def _published_snapshot(target: Path) -> bool:

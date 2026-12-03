@@ -413,7 +413,8 @@ def test_prune_preserves_live_private_staging(cfg, monkeypatch, writer):
 
     def pause(stage):
         stages.append(stage)
-        os.utime(stage, (1, 1), follow_symlinks=False)
+        # The stage is csk's own real file or directory; Windows rejects follow_symlinks here.
+        os.utime(stage, (1, 1))
         reached.set()
         assert release.wait(30)
 

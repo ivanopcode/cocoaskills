@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,63 @@ import pytest
 from conftest import make_config, make_project, make_skill_repo, write_skillfile
 
 from csk import gc, installer, snapshot
+
+_REAL_UTIME = os.utime
+
+
+def _archive_with_old_root(repo, revision, directory):
+    # Archive metadata older than publication: the staging root ends with an old stamp.
+    (directory / "file").write_bytes(b"complete")
+    _REAL_UTIME(directory, (1, 1))
+
+
+def _publish_recording_stamps(tmp_path, monkeypatch, utime, *, supported):
+    """Publish one snapshot with ``utime`` as ``os.utime`` and the given capability."""
+    others = {function for function in os.supports_follow_symlinks if function is not _REAL_UTIME}
+    monkeypatch.setattr(os, "supports_follow_symlinks", others | ({utime} if supported else set()))
+    monkeypatch.setattr(os, "utime", utime)
+    monkeypatch.setattr(snapshot.git_ops, "archive", _archive_with_old_root)
+    before = int(time.time()) - 2
+    target = snapshot.get_snapshot(tmp_path, "source", tmp_path, "1" * 40)
+    assert (target / "file").read_bytes() == b"complete"
+    assert target.stat().st_mtime >= before, "publication kept the archive's old stamp"
+    return target
+
+
+# Proves: on a host whose os.utime rejects follow_symlinks (Windows CPython raises
+# NotImplementedError), publication still succeeds and stamps the staging root with
+# publication time through exactly one plain call. The stub records every call, so a
+# path that never stamps, or that only tries the rejected form, fails here.
+def test_publication_stamp_on_host_without_no_follow_utime(tmp_path, monkeypatch):
+    calls = []
+
+    def windows_utime(path, times=None, *, ns=None, dir_fd=None, follow_symlinks=True):
+        calls.append((Path(path).name, follow_symlinks))
+        if follow_symlinks is False:
+            raise NotImplementedError("utime: follow_symlinks unavailable on this platform")
+        _REAL_UTIME(path, times)
+
+    target = _publish_recording_stamps(tmp_path, monkeypatch, windows_utime, supported=False)
+    assert len(calls) == 1
+    name, follow = calls[0]
+    assert name.startswith(snapshot.SNAPSHOT_TMP_PREFIX) and follow is True
+    assert list(target.parent.iterdir()) == [target]
+
+
+# Proves: where the host lists os.utime in os.supports_follow_symlinks (POSIX), the
+# stamp still asks not to follow links. Positive control for the test above: an
+# implementation that always follows fails here, one that never follows fails there.
+def test_publication_stamp_stays_no_follow_where_supported(tmp_path, monkeypatch):
+    calls = []
+
+    def posix_utime(path, times=None, *, ns=None, dir_fd=None, follow_symlinks=True):
+        calls.append((Path(path).name, follow_symlinks))
+        # The staging root is a real directory, so following stamps the same node;
+        # this keeps the control runnable on hosts that reject the no-follow form.
+        _REAL_UTIME(path, times)
+
+    _publish_recording_stamps(tmp_path, monkeypatch, posix_utime, supported=True)
+    assert [follow for _, follow in calls] == [False]
 
 
 def test_concurrent_publication_uses_private_complete_trees(tmp_path, monkeypatch):
