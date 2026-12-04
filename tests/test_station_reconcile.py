@@ -70,6 +70,44 @@ print(json.dumps(dict(protocol=req['protocol'],ok=True,result=['resume','deliver
             External(rec,{},path,lock.fileno()).op("capabilities")
 
 
+# A denied group signal preserves the overflow refusal only after the child is reaped and its group is gone.
+@pytest.mark.parametrize("group_gone", [True, False])
+def test_external_overflow_group_signal_denied(station, monkeypatch, group_gone):
+    import signal
+    from csk import station_plugin_rpc
+
+    path, rec = station
+    exe = path / "plugin"
+    fixture(exe, """import os, time
+try:
+    while True:
+        os.write(1, b'x' * 8192)
+except BrokenPipeError:
+    time.sleep(60)
+""")
+    rec["runtime"] = "external:" + str(exe)
+    calls = []
+
+    def group_signal(pid, sig):
+        calls.append((pid, sig))
+        if sig == signal.SIGKILL:
+            raise PermissionError()
+        assert sig == 0
+        if group_gone:
+            raise ProcessLookupError()
+        raise PermissionError()
+
+    monkeypatch.setattr(station_plugin_rpc.os, "killpg", group_signal)
+    error = "station_plugin_response_oversize" if group_gone else "station_termination_unconfirmed"
+    with (path / "host.lock").open() as lock:
+        with pytest.raises(StationError, match=f"^{error}$"):
+            External(rec, {}, path, lock.fileno()).op("capabilities")
+    pid, _ = calls[0]
+    assert calls == [(pid, signal.SIGKILL), (pid, 0)]
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+
+
 # The public interface settles an uncertain attempt, leaves it paused, then retries once with the caution.
 # A later restart with a stored conversation explicitly negotiates and calls resume before delivery.
 def test_external_resume_and_reconcile(launch):

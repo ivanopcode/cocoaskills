@@ -16,7 +16,7 @@ import time
 from typing import Iterator
 
 from . import protocol_json
-from .station_store import Record, require
+from .station_store import Record, StationError, require
 
 
 def _identity(fd: int) -> tuple[int,int,int,int]:
@@ -66,6 +66,30 @@ def pinned_image(fd: int, exe: Path, sha: str, state: Path) -> Iterator[str]:
         yield str(target)
 
 
+def stop_plugin(child: subprocess.Popen[bytes]) -> None:
+    if child.poll() is not None:
+        return
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # The pipe writer can finish between poll and killpg. Only retain the
+        # original operation error if the process has been reaped and its group is gone.
+        try:
+            with contextlib.suppress(ProcessLookupError):
+                child.kill()
+            child.wait(timeout=2)
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                return
+        except (PermissionError, subprocess.TimeoutExpired) as exc:
+            raise StationError("station_termination_unconfirmed") from exc
+        raise StationError("station_termination_unconfirmed")
+    child.wait()
+
+
 def exchange(exe: Path, identity: tuple[int,int,int,int], sha: str, request: Record, lease: int,
              state: Path, cwd: str) -> Record:
     fd = os.open(exe,os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -94,10 +118,7 @@ def exchange(exe: Path, identity: tuple[int,int,int,int], sha: str, request: Rec
                         require(len(raw)<=65536,"station_plugin_response_oversize")
                 require(child.wait(timeout=max(0,deadline-time.monotonic()))==0,"station_plugin_operation_failed")
             finally:
-                if child.poll() is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child.pid,signal.SIGKILL)
-                    child.wait()
+                stop_plugin(child)
         decoded=protocol_json.loads(bytes(raw))
         require(isinstance(decoded,dict),"station_plugin_response_invalid")
         return dict(decoded)

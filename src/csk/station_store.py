@@ -59,10 +59,13 @@ def check_project(value: str) -> Path:
         for instruction in ("AGENTS.md", "CLAUDE.md"):
             require(not os.path.lexists(parent / instruction), "station_project_ancestor_context")
     from .tool_paths import resolve_tool
-    git = subprocess.run([resolve_tool("git", search_path=os.defpath), "-C", str(project), "rev-parse", "--show-toplevel"],
-                         env={"PATH": os.defpath, "HOME": os.environ.get("HOME", ""), "GIT_CONFIG_NOSYSTEM": "1",
-                              "GIT_CONFIG_GLOBAL": os.devnull}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, timeout=5)
+    try:
+        git = subprocess.run([resolve_tool("git", search_path=os.defpath), "-C", str(project), "rev-parse", "--show-toplevel"],
+                             env={"PATH": os.defpath, "HOME": os.environ.get("HOME", ""), "GIT_CONFIG_NOSYSTEM": "1",
+                                  "GIT_CONFIG_GLOBAL": os.devnull}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5)
+    except subprocess.TimeoutExpired as exc:
+        raise StationError("station_project_check_timeout") from exc
     require(git.returncode == 0 and os.fsdecode(git.stdout.rstrip(b"\n")) == str(project),
             "station_project_not_clone")
     return project
