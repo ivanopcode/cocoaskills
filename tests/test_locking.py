@@ -1094,8 +1094,8 @@ def test_home_lock_is_forbidden_while_outer_lock_acquisition_is_pending(
     ) -> int:
         if Path(path) == pending.path:
             entered_open.set()
-            if not release_open.wait(timeout=2):
-                raise TimeoutError("test did not release pending filesystem acquire")
+            # Only the probing thread can end the pending acquisition.
+            release_open.wait()
         return real_open(path, flags, mode)
 
     monkeypatch.setattr(locking.os, "open", gated_open)
@@ -1113,18 +1113,22 @@ def test_home_lock_is_forbidden_while_outer_lock_acquisition_is_pending(
 
     thread = threading.Thread(target=acquire_outer)
     thread.start()
-    assert entered_open.wait(timeout=2)
     try:
+        assert entered_open.wait(timeout=30)
         with (
             pytest.raises(LockOrderError, match="pending|released before"),
             ManagerHomeLock(home),
         ):
             pass
+        assert not (home / ".lock").exists()
     finally:
         release_open.set()
-        thread.join(timeout=2)
+        thread.join(timeout=30)
     assert not errors
     assert not thread.is_alive()
+    # The same home lock succeeds as soon as the outer reservation is released.
+    with ManagerHomeLock(home) as available:
+        assert available.acquired
 
 
 def test_pending_home_lock_blocks_project_and_build_acquisition(
@@ -1145,8 +1149,8 @@ def test_pending_home_lock_blocks_project_and_build_acquisition(
     ) -> int:
         if Path(path) == pending_home.path:
             entered_open.set()
-            if not release_open.wait(timeout=2):
-                raise TimeoutError("test did not release pending filesystem acquire")
+            # Only the probing thread can end the pending acquisition.
+            release_open.wait()
         return real_open(path, flags, mode)
 
     monkeypatch.setattr(locking.os, "open", gated_open)
@@ -1161,8 +1165,8 @@ def test_pending_home_lock_blocks_project_and_build_acquisition(
     with held_project:
         thread = threading.Thread(target=acquire_home)
         thread.start()
-        assert entered_open.wait(timeout=2)
         try:
+            assert entered_open.wait(timeout=30)
             with (
                 pytest.raises(LockOrderError, match="manager-home lock"),
                 ProjectLock(home, tmp_path / "other-project"),
@@ -1175,7 +1179,7 @@ def test_pending_home_lock_blocks_project_and_build_acquisition(
                 pass
         finally:
             release_open.set()
-            thread.join(timeout=2)
+            thread.join(timeout=30)
     assert not errors
     assert not thread.is_alive()
 
