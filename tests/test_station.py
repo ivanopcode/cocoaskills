@@ -186,6 +186,22 @@ def test_project_refusal(station):
     assert create(home, rec).is_dir()
 
 
+# A timed-out Git root check creates no station; the same clone is admitted after Git answers.
+def test_project_git_timeout(station, monkeypatch):
+    path, record = station
+    rec = {**record, "id": "other", "mail": {**record["mail"], "address": "other"}}
+    home = path.parent.parent
+    with monkeypatch.context() as patch:
+        def timeout(argv, **kwargs):
+            assert argv[-2:] == ["rev-parse", "--show-toplevel"]
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        patch.setattr(subprocess, "run", timeout)
+        with pytest.raises(StationError, match="^station_project_check_timeout$"):
+            create(home, rec)
+        assert not (path.parent / "other").exists()
+    assert create(home, rec).is_dir()
+
+
 def eventually(predicate, timeout=12):
     until = time.monotonic() + timeout
     while time.monotonic() < until:

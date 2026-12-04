@@ -1,13 +1,11 @@
 """Versioned one-process-per-operation mailbox transport for a local station."""
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import selectors
-import signal
 import stat
 import subprocess
 import tempfile
@@ -17,6 +15,7 @@ from typing import Any, Callable
 
 from . import protocol_json
 from .station_mail import FileQueue
+from .station_plugin_rpc import stop_plugin
 from .station_store import Record, StationError, bounded, database, enqueue, fields, name, put, require
 
 
@@ -65,10 +64,7 @@ class ExternalMailbox(FileQueue):
                         require(len(response) <= 262144, "station_plugin_response_oversize")
                 require(child.wait(timeout=max(0, deadline-time.monotonic())) == 0, "station_mail_plugin_failure")
             except BaseException:
-                if child.poll() is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
+                stop_plugin(child)
                 raise
         try:
             result = protocol_json.loads(response.decode("utf-8"))
