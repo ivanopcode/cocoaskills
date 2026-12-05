@@ -696,6 +696,20 @@ temporary test artifacts belong in `.temp/`.
 
 ## Managed agent environments and stations
 
+### Профиль Colab G4 на macOS
+
+Для CocoaSkills 0.25.0 и профиля 0.1.2. Для запуска агента установите Codex CLI. Профиль требует доступные в `PATH` команды `curl`, `ssh` и `ssh-keygen`.
+
+```sh
+csk profile install https://github.com/relux-works/curator-profile-colab-g4.git --as colab-g4-keeper
+csk profile exec colab-g4-keeper -- colab --help
+# Первый вход в Google Colab выполните в своём терминале
+csk profile exec colab-g4-keeper -- colab usage
+csk run codex_cli --profile colab-g4-keeper --permissions native
+```
+
+По URL CocoaSkills выбирает последний подходящий тег. Для воспроизводимой установки добавьте к первой команде `--tag v0.1.2` или `--revision` с полным SHA коммита. При установке CocoaSkills проверяет системные команды, собирает `colab-glm53` из Go-исходников и устанавливает `colab` из каталога инструментов. Обе CLI попадают в `PATH` запущенного агента. Вызов `colab --help` позволяет проверить установку до входа в Google.
+
 Install a local role package with `csk profile install /absolute/path/to/role`. Use `csk env resolve claude_code --profile ROLE --repair --format json` to provision a managed home and inspect its launch fragment. Launch the agent with `csk run claude_code --profile ROLE --permissions native`. Supply vendor arguments after `--`. Settings, installed generations, home markers and station records live beside the manager config file.
 
 `csk agents --help` lists the managed-agent command groups. `csk station create --help` describes station identity, runtime, mailbox and wake policy. `csk station up ID`, `csk station deliver ID --request-id REQUEST TEXT` and `csk station down ID` launch, address and stop a station.

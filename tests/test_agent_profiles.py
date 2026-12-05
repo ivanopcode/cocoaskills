@@ -155,6 +155,57 @@ def test_inputs_remain_separate(manager, tmp_path):
     assert not (manager / "escape.json").exists()
 
 
+@pytest.mark.parametrize("available", [True, False], ids=["present", "missing"])
+def test_profile_install_system_commands(manager, tmp_path, monkeypatch, capsys, available):
+    from csk import cli, git_admission
+    from csk.sources import modes
+
+    src = package(tmp_path / "source")
+    manifest = src / "agent-context.json"
+    role = json.loads(manifest.read_bytes())
+    role["requires"] = {"skills": {
+        name: {"git": f"https://example.test/{name}", "revision": "a" * 40}
+        for name in ("client", "remote")
+    }}
+    manifest.write_text(json.dumps(role))
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    monkeypatch.setenv("PATH", str(bindir))
+    for name in ("curl", "ssh", "ssh-keygen") if available else ("curl",):
+        executable = bindir / name
+        executable.write_text("#!/bin/sh\nexit 1\n")
+        executable.chmod(0o700)
+
+    def fetch(*_, identity, commit, **kwargs):
+        commands = ("curl", "ssh") if identity.endswith("/client") else ("ssh-keygen",)
+        skill = {
+            "schema_version": 10,
+            "capabilities": {"exec": "none", "network": "none"},
+            "dependencies": {"commands": {
+                cmd: {"type": "system", "command": cmd, "hint": f"Install {cmd}."}
+                for cmd in commands
+            }},
+        }
+        files = (git_admission.SnapshotFile("SKILL.md", b"# Fixture\n"),
+                 git_admission.SnapshotFile("agent-skill.json", json.dumps(skill).encode()))
+        return git_admission.Snapshot("sha1", commit, files, b"", "")
+
+    monkeypatch.setattr(modes, "acquire_git_commit", fetch)
+    result = cli.main(["profile", "install", str(src)])
+    err = capsys.readouterr().err
+    registration = manager / "environments/profiles/sample.json"
+    if available:
+        assert result == 0, err
+        assert registration.is_file()
+        assert set(profiles.load_profile(manager, "sample")["skills"]) == {"client", "remote"}
+    else:
+        assert result != 0
+        assert "Missing system command 'ssh' for client. Hint: Install ssh." in err
+        assert "Missing system command 'ssh-keygen' for remote. Hint: Install ssh-keygen." in err
+        assert "'curl'" not in err
+        assert not registration.exists()
+
+
 @pytest.fixture
 def compiled_profile_source(tmp_path, monkeypatch):
     from csk import git_admission

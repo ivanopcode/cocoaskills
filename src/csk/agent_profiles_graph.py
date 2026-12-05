@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import config, protocol_json, skillspec
+from . import closure, config, protocol_json, skillspec
 from .agent_profiles_store import Package, ProfileError, VERSION, digest, fields, ident, parse_manifest, scan, weight, write_tree
 from .audit import canary, detectors
 from .audit.capabilities import CapabilityManifest
@@ -17,6 +17,7 @@ from .audit.model import Severity
 from .identifiers import is_valid_identifier, is_valid_portable_path
 from .source_identity import is_allowed
 from .sources import modes, skillfile_v2, transport
+from .sources.errors import CODE_MEMBER_MISSING
 from . import git_admission
 from .build_repository import RepositorySource
 from .agent_profiles_versions import comparator_sets, satisfies, version_key
@@ -170,7 +171,8 @@ def read_manifest(kind: str, files: dict[str, bytes], dirs: set[str], *, path: b
     return dict(data)
 
 
-def audit_package(p: Package, cfg: config.GlobalConfig) -> None:
+def audit_package(p: Package, cfg: config.GlobalConfig) -> skillspec.SkillSpec | None:
+    spec = None
     kind = p.member["kind"]
     if any(row in (p.member.get("commit"), digest(p.files), "sha256:" + digest(p.files)) for row in cfg.audit.revocations):
         raise ProfileError("profile_audit_blocked", "revoked")
@@ -209,7 +211,7 @@ def audit_package(p: Package, cfg: config.GlobalConfig) -> None:
             caps = spec.capabilities
             from .agent_contacts import strict_skill_contacts
             strict_skill_contacts(p.files, caps, p.member["name"])
-            if spec.build_repositories or spec.dependencies:
+            if spec.build_repositories or any(dep.type != "system" for dep in spec.dependencies.values()):
                 raise ProfileError("profile_skill_runtime_unavailable")
         findings = detectors.detect_snapshot(root, caps)
         for f in findings:
@@ -221,6 +223,8 @@ def audit_package(p: Package, cfg: config.GlobalConfig) -> None:
         for mod in p.manifest.get("context", {}).get("modules", []):
             if mod.get("class") == "system":
                 print("context-system-module-present", p.member["name"], file=sys.stderr)
+
+    return spec
 
 
 def require_profile_install_posture(cfg: config.GlobalConfig) -> None:
@@ -381,6 +385,7 @@ def graph(home: Path, root_decl: dict[str, Any], overlays: list[dict[str, Any]] 
     edge_weights: dict[str, dict[str, int]] = {}
     remaining = {n: set(edges[n]) for n in packages}
     ordered: dict[str, Package] = {}
+    skill_specs = []
     while remaining:
         ready = sorted(n for n, deps in remaining.items() if not deps)
         if not ready:
@@ -401,7 +406,12 @@ def graph(home: Path, root_decl: dict[str, Any], overlays: list[dict[str, Any]] 
         del remaining[name]
         for deps in remaining.values():
             deps.discard(name)
-        audit_package(p, cfg)
+        audited_spec = audit_package(p, cfg)
+        if audited_spec is not None:
+            skill_specs.append((name, audited_spec))
+    missing = closure.collect_missing_system_commands(skill_specs)
+    if missing:
+        raise ProfileError(CODE_MEMBER_MISSING, closure.format_missing_system_commands(missing))
     packages = ordered
     weights = root.manifest.get("weights", {})
     if weights.keys() - packages.keys():
