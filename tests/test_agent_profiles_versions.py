@@ -177,6 +177,13 @@ def test_selected_skill_directory_lock_and_audit(tmp_path,monkeypatch,capsys):
         assert capsys.readouterr().err.strip() == "environment_platform_unsupported"
         assert not list(home.iterdir())
         return
+    # The corpus formatter declares this executable as a host prerequisite.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    formatter = bindir / "format"
+    formatter.write_text("#!/bin/sh\nexit 1\n")
+    formatter.chmod(0o700)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
     assert cli.main(cmd)==0,capsys.readouterr().err
     data=agent_profiles.load_profile(home,ctx["name"])
     assert data["lock"]==expected

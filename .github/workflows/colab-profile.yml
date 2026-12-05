@@ -43,7 +43,14 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/colab-manager"
           export CSK_CONFIG="$RUNNER_TEMP/colab-manager/config.json"
           profile=https://github.com/relux-works/curator-profile-colab-g4.git
-          revision=(--revision 9719f52fd65b19c172ae1bc874cc7a20614939ab)
+          old=9719f52fd65b19c172ae1bc874cc7a20614939ab
+          if output=$(csk profile install "$profile" --as colab-g4-keeper --revision "$old" 2>&1); then
+            echo "Expected the earlier profile to fail the shell installer audit." >&2
+            exit 1
+          fi
+          echo "$output"
+          grep -F "profile_audit_blocked static.shell.curl-pipe" <<< "$output"
+          revision=(--revision d40f2610061ae9c27172af37416f89141acfaced)
           if [[ "$USE_LATEST_TAG" == true ]]; then revision=(); fi
           csk profile install "$profile" --as colab-g4-keeper "${revision[@]}"
           csk profile exec colab-g4-keeper -- colab --help
