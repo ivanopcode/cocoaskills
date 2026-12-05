@@ -57,6 +57,9 @@ if sys.argv[1]=="venv":
 elif sys.argv[1:3]==["pip","install"]:
     assert "--require-hashes" in sys.argv and "--no-index" in sys.argv
     exe=Path(sys.argv[sys.argv.index("--python")+1]).with_name("colab")
+    lock=exe.parent.parent/".lock"
+    lock.touch()
+    lock.chmod(0o666)
     exe.write_text("import sys; print(sys.argv[1]); sys.exit(19)\\n")
 else:
     print("sealed uv")
@@ -120,6 +123,7 @@ def test_curated_pypi_uses_sealed_uv(tools,capsys,monkeypatch):
         assert cli.main(["profile","exec","demo","--","colab","two words"])==19
     assert not hit.exists()
     venv_cfg=next((home/"tools/store/pypi").rglob("pyvenv.cfg"))
+    assert not (venv_cfg.parent / ".lock").exists()
     original=venv_cfg.read_bytes()
     venv_cfg.write_bytes(original.replace(b"false",b"true"))
     assert cli.main(["profile","exec","demo","--","colab","side-effect"])!=0

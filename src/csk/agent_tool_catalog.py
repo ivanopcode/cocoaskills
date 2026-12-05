@@ -205,9 +205,12 @@ def _install_colab(home: Path, stage: Path, platform: str) -> None:
     for args in (["venv","--relocatable","--python","3.12",str(venv)],["pip","install","--only-binary",":all:",
                   "--python",str(venv/"bin/python"),*requirement]):
         result=subprocess.run([str(uv),*args],cwd=stage,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL,timeout=180)
+                              stderr=subprocess.DEVNULL,timeout=180,umask=0o077)
         if result.returncode:
             raise ProfileError("tool_provisioning_pypi_failed")
+    # uv may leave a shared, writable process lock. Both uv processes have
+    # exited and this staging venv is private and has no other consumers.
+    (checked_dir(venv) / ".lock").unlink(missing_ok=True)
     _python_origin(home,venv)
 
 
