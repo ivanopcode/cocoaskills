@@ -143,6 +143,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `csk profile install` checks host commands declared by skills before publishing
+  the profile. It reports every missing executable with its skill and installation
+  hint. A satisfied system prerequisite can coexist with a built command and a
+  managed CLI in the same profile.
+
 - On Windows, a manager home and shell-hook approval file owned by
   `BUILTIN\Administrators`, SYSTEM or the token's default owner is accepted, not
   only one owned by the user. Windows gives the files an elevated csk creates the

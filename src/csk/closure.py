@@ -130,7 +130,7 @@ def collect_missing_system_commands(
     """Aggregate missing system commands across members with one shared check.
 
     The single system-command readiness predicate for every surface: project
-    and global install, dry-run, project and global status, schema 1 and 2.
+    and global install, dry-run, project and global status, and profile install.
     Each member contributes its legacy system commands plus explicit system
     dependencies (hints merged per executable); the caller formats the whole
     list with :func:`format_missing_system_commands` in one diagnostic.
