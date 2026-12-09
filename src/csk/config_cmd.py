@@ -283,9 +283,10 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
     with GlobalLock(path.parent):
         existing = _read_raw_doc(path)
         if existing is None:
+            effective_root = config.load_config(path, quiet=True).skills_root
             document: dict[str, Any] = {
                 "schema_version": 1,
-                "skills_root": str(path.parent / "skills"),
+                "skills_root": str(effective_root),
                 "projects": {},
             }
         else:

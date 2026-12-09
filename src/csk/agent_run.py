@@ -26,9 +26,53 @@ from .agent_env_adapters import (
     resolve_harness_id,
 )
 from .agent_profiles import load_profile
+from .terminal import terminal_text
 
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_", "PYTHON", "NODE_", "NPM_", "CSK_", "GIT_", "XDG_")
+_FORBIDDEN_ENV_PREFIXES = (
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "NODE_",
+    "NPM_",
+    "YARN_",
+    "PNPM_",
+    "PIP_",
+    "UV_",
+    "CARGO_",
+    "RUSTUP_",
+    "RUBY",
+    "PERL",
+    "JAVA_",
+    "_JAVA_",
+    "CSK_",
+    "GIT_",
+    "XDG_",
+    "SSL_",
+    "TLS_",
+    "CURL_",
+    "REQUESTS_",
+    "SSH_",
+    "GPG_",
+    "BASH_FUNC_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_",
+    "CLAUDE_",
+    "CODEX_",
+    "OPENCODE_",
+    "PI_",
+    "MUSE_",
+    "AGY_",
+    "TBH_",
+    "AWS_",
+    "AZURE_",
+    "GCP_",
+    "GH_",
+    "GITHUB_",
+    "GITLAB_",
+)
 _FORBIDDEN_ENV_NAMES = frozenset(
     {
         "HOME",
@@ -36,12 +80,57 @@ _FORBIDDEN_ENV_NAMES = frozenset(
         "SHELL",
         "ENV",
         "BASH_ENV",
+        "BASH_LOADABLES_PATH",
+        "ZDOTDIR",
+        "FPATH",
+        "CDPATH",
+        "IFS",
+        "PROMPT_COMMAND",
+        "EDITOR",
+        "VISUAL",
+        "FCEDIT",
+        "MAIL",
+        "MAILPATH",
         "COMSPEC",
         "PATHEXT",
         "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "COMMONPROGRAMFILES",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PSMODULEPATH",
         "TMP",
         "TEMP",
         "TMPDIR",
+        "GCONV_PATH",
+        "LOCPATH",
+        "HOSTALIASES",
+        "RES_OPTIONS",
+        "NLSPATH",
+        "TZDIR",
+        "CLASSPATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "FTP_PROXY",
+        "GOENV",
+        "GOPATH",
+        "GOROOT",
+        "GOCACHE",
+        "GOMODCACHE",
+        "GOPROXY",
+        "GONOPROXY",
+        "GOSUMDB",
+        "GOFLAGS",
+        "GOBIN",
+        "GOTOOLCHAIN",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "PI_CODING_AGENT_DIR",
@@ -50,6 +139,69 @@ _FORBIDDEN_ENV_NAMES = frozenset(
         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     }
 )
+_FORBIDDEN_SECRET_TOKENS = frozenset(
+    {
+        "TOKEN",
+        "TOKENS",
+        "SECRET",
+        "SECRETS",
+        "PASSWORD",
+        "PASSWD",
+        "PASS",
+        "PASSPHRASE",
+        "APIKEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "BEARER",
+        "COOKIE",
+        "COOKIES",
+        "JWT",
+        "OAUTH",
+        "PRIVATE",
+    }
+)
+
+
+def _is_forbidden_env_name(name: str, *, protected_upper: frozenset[str] = frozenset()) -> bool:
+    upper = name.upper()
+    if (
+        upper.startswith(_FORBIDDEN_ENV_PREFIXES)
+        or upper in _FORBIDDEN_ENV_NAMES
+        or upper in protected_upper
+    ):
+        return True
+    tokens = {tok for tok in upper.split("_") if tok}
+    if tokens & _FORBIDDEN_SECRET_TOKENS:
+        return True
+    if upper == "KEY" or upper.endswith(("_KEY", "_KEYS")):
+        return True
+    return False
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _validate_extra_env_mapping(
+    extra_env: Mapping[str, str],
+    *,
+    protected_keys: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    protected_upper = frozenset(k.upper() for k in protected_keys)
+    validated: dict[str, str] = {}
+    seen_upper: set[str] = set()
+    for name, value in extra_env.items():
+        if _ENV_NAME_RE.fullmatch(name) is None or _has_control_chars(value):
+            raise ValueError("environment_env_invalid")
+        upper = name.upper()
+        if upper in seen_upper:
+            raise ValueError("environment_env_duplicate")
+        if _is_forbidden_env_name(name, protected_upper=protected_upper):
+            raise ValueError("environment_env_forbidden")
+        seen_upper.add(upper)
+        validated[name] = value
+    return validated
 
 
 def parse_extra_env(
@@ -58,22 +210,21 @@ def parse_extra_env(
     protected_keys: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     """Parse repeatable ``--env NAME=VALUE`` assignments without echoing values."""
+    protected_upper = frozenset(k.upper() for k in protected_keys)
     parsed: dict[str, str] = {}
+    seen_upper: set[str] = set()
     for entry in entries:
         if "=" not in entry:
             raise ValueError("environment_env_invalid")
         name, _, value = entry.partition("=")
-        if _ENV_NAME_RE.fullmatch(name) is None:
+        if _ENV_NAME_RE.fullmatch(name) is None or _has_control_chars(value):
             raise ValueError("environment_env_invalid")
-        if name in parsed:
-            raise ValueError("environment_env_duplicate")
         upper = name.upper()
-        if (
-            upper.startswith(_FORBIDDEN_ENV_PREFIXES)
-            or upper in _FORBIDDEN_ENV_NAMES
-            or name in protected_keys
-        ):
+        if upper in seen_upper:
+            raise ValueError("environment_env_duplicate")
+        if _is_forbidden_env_name(name, protected_upper=protected_upper):
             raise ValueError("environment_env_forbidden")
+        seen_upper.add(upper)
         parsed[name] = value
     return parsed
 
@@ -233,10 +384,6 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
     argv = [str(Path(executable).absolute())]
     env = dict(os.environ)
     env.update(fragment["env"])
-    if extra_env:
-        if any(key in fragment["env"] for key in extra_env):
-            raise ValueError("environment_env_forbidden")
-        env.update(extra_env)
     env["PATH"] = final_path
     if ident == "antigravity":
         argv.extend(["--gemini_dir", str(home)])
@@ -273,6 +420,17 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
     for entry in groups.values():
         if not env.get(entry["env_name"]):
             raise ValueError("profile_provider_variable_missing")
+    if extra_env:
+        protected_runtime: set[str] = set(fragment["env"].keys())
+        protected_runtime.update(entry["env_name"] for entry in groups.values())
+        mcp_section = fragment.get("mcp")
+        if isinstance(mcp_section, dict):
+            protected_runtime.update(mcp_section.get("env_names", ()))
+            for channel in mcp_section.get("channels", ()):
+                if isinstance(channel, dict) and isinstance(channel.get("variable"), str):
+                    protected_runtime.add(channel["variable"])
+        validated_extra = _validate_extra_env_mapping(extra_env, protected_keys=protected_runtime)
+        env.update(validated_extra)
     selected = model or choice.get("model")
     native_model = any(v in ("--model", "-m") or v.startswith(("--model=", "-m=")) for v in native_options)
     if selected and not native_model:
@@ -340,6 +498,9 @@ def run(args: argparse.Namespace) -> int:
     else:
         raise ValueError("usage: --harness is required")
     args.env_id = env_id
+    want_json = bool(getattr(args, "json", False))
+    if want_json and not args.check:
+        raise ValueError("usage: --json is only supported with --check")
     extra_env = parse_extra_env(list(getattr(args, "extra_env", []) or []))
     launch_cwd = _resolve_launch_cwd(project_target, getattr(args, "cwd", None))
     from .agent_posture import admit_requested
@@ -368,13 +529,20 @@ def run(args: argparse.Namespace) -> int:
             use_defaults=use_defaults, extra_env=extra_env,
         )
         checked = agent_models.check_catalogue(env_id, argv, environment, fragment)
-        print(json.dumps({
+        payload = {
             "environment": env_id,
             "harness": HARNESS_SHORT_NAMES[env_id],
             "profile": profile,
             "model_checked": checked,
             "cwd": str(launch_cwd or Path.cwd()),
-        }, sort_keys=True))
+        }
+        if want_json:
+            print(json.dumps(payload, sort_keys=True))
+        else:
+            print(
+                f"ok: harness={payload['harness']} ({payload['environment']}) "
+                f"profile={terminal_text(profile)} cwd={terminal_text(payload['cwd'])}"
+            )
         return 0
     station = None
     if getattr(args, "station", None):

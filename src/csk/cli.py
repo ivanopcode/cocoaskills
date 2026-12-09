@@ -322,12 +322,16 @@ def _main(argv: list[str] | None = None) -> int:
     if is_dispatch:
         args.command = "dispatch"
         args.version = False
-    if isinstance(sys.stdout, TerminalWriter) and getattr(args, "command", None) not in agent_cli.ROOT_COMMANDS:
-        sys.stdout.machine_json = bool(
-            getattr(args, "json", False) or getattr(args, "json_output", False)
-            or (args.command == "audit" and getattr(args, "publish", False))
-            or (args.command == "schema" and getattr(args, "schema_command", None) == "show")
-        )
+    if isinstance(sys.stdout, TerminalWriter):
+        cmd_name = getattr(args, "command", None)
+        if cmd_name == "run":
+            sys.stdout.machine_json = bool(getattr(args, "check", False) and getattr(args, "json", False))
+        elif cmd_name not in agent_cli.ROOT_COMMANDS:
+            sys.stdout.machine_json = bool(
+                getattr(args, "json", False) or getattr(args, "json_output", False)
+                or (args.command == "audit" and getattr(args, "publish", False))
+                or (args.command == "schema" and getattr(args, "schema_command", None) == "show")
+            )
     if getattr(args, "version", False):
         print(f"csk {__version__}")
         return EXIT_OK
@@ -2154,8 +2158,9 @@ def _cmd_recover(args: argparse.Namespace) -> int:
             engine = transactions.TransactionEngine(home, pre_write_hook=source_publish.make_publication_hook())
             outcome = engine.rollback(lock, rollback_id)
     except transactions.TransactionError as exc:
-        print(format_error_line(exc, "transaction_recovery_required"), file=sys.stderr)
-        return EXIT_PARTIAL_FAIL
+        exit_code, default_code = classify_exception(exc)
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
     for project, common in outcome.missing_projects:
         print(terminal_text(
             f"warning: transaction {rollback_id}: discarded the journal part for missing project "

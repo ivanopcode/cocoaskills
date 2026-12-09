@@ -13,8 +13,8 @@ import pytest
 from csk.station_control import module_argv
 
 
-def command(env, *args, check=True):
-    p = subprocess.run(module_argv("csk.__main__", *args), env=env, text=True, capture_output=True, timeout=20)
+def command(env, *args, check=True, cwd=None):
+    p = subprocess.run(module_argv("csk.__main__", *args), env=env, cwd=cwd, text=True, capture_output=True, timeout=20)
     if check:
         assert p.returncode == 0, (p.stdout, p.stderr)
     return p
@@ -49,18 +49,18 @@ def test_run_native_receipt(tmp_path, role):
     (mgr / "launch-defaults.json").write_text(json.dumps({"schema_version": 1, "defaults": {
         "claude_code": {"model": "machine-model", "effort": "medium"}}}))
     executable(tmp_path, "claude", "import os,sys,json\nprint(json.dumps([sys.argv[1:],os.environ['CLAUDE_CONFIG_DIR']]))\nsys.exit(17)")
-    command(env, "profile", "install", str(src))
-    row = command(env, "run", "claude_code", "--profile", "dev", "--permissions", "native", "--", "two words", check=False)
+    command(env, "profile", "install", str(src), cwd=tmp_path)
+    row = command(env, "run", "claude_code", "--profile", "dev", "--permissions", "native", "--", "two words", check=False, cwd=tmp_path)
     assert row.returncode == 17, row.stderr
     argv, home = json.loads(row.stdout)
     assert argv == ["--model", "profile-model", "--effort", "medium", "two words"]
     assert Path(home).is_relative_to(mgr)
-    row = command(env, "run", "claude_code", "--profile", "dev", "--effort", "low", "--", "--model", "user", check=False)
+    row = command(env, "run", "claude_code", "--profile", "dev", "--effort", "low", "--", "--model", "user", check=False, cwd=tmp_path)
     assert row.returncode == 17
     assert json.loads(row.stdout)[0] == ["--effort", "low", "--model", "user"]
     Path(env["CSK_SYSTEM_CONFIG"]).write_text(json.dumps({"schema_version": 2, "locked": ["environments.permissions"],
                                                           "environments": {"permissions": {"dev": "native"}}}))
-    row = command(env, "run", "claude_code", "--profile", "dev", "--permissions", "yolo", check=False)
+    row = command(env, "run", "claude_code", "--profile", "dev", "--permissions", "yolo", check=False, cwd=tmp_path)
     assert row.returncode == 3 and "environment_permissions_locked" in row.stderr and not row.stdout
 
 

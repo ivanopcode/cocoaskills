@@ -447,7 +447,7 @@ def test_explicit_rollback_preserves_publication_boundaries(tmp_path):
         return subprocess.run([sys.executable, '-m', 'csk', 'recover', '--rollback', transaction_id],
                               cwd=case.home, env=case.env, text=True, capture_output=True, timeout=60)
     refused = rollback()
-    assert refused.returncode == 1 and 'source_output_overlap' in refused.stdout + refused.stderr
+    assert refused.returncode == 3 and 'source_output_overlap' in refused.stdout + refused.stderr
     assert _journals(case) and _snapshot(moved) == before
     moved.rename(case.project)
     recovered = rollback()

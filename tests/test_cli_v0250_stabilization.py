@@ -391,13 +391,45 @@ def test_run_new_grammar_safe_default_env_cwd_no_defaults_and_readonly_check(
     argv_no_defaults, _ = agent_run.launch_plan(isolated_home, resolved_frag, use_defaults=False)
     assert "--dangerously-skip-permissions" not in argv_no_defaults and "--model" not in argv_no_defaults
 
-    # Verify --env validation (rejects bad syntax, duplicates, forbidden vars without leaking secret value)
+    # Verify --env validation (rejects bad syntax, control chars, case-insensitive duplicates,
+    # proxy/TLS/CA/SSH/shell/Windows/secret vars without leaking secret value)
     for bad_env, expected_code in (
         (["NOEQUALS_SECRET"], "environment_env_invalid"),
+        (["FOO=bar\nINJECT_SECRET=1"], "environment_env_invalid"),
+        (["FOO=bar\x00SECRET"], "environment_env_invalid"),
+        (["FOO=bar\rSECRET"], "environment_env_invalid"),
         (["GOOD=secret1", "GOOD=secret2"], "environment_env_duplicate"),
+        (["foo=secret1", "FOO=secret2"], "environment_env_duplicate"),
         (["PATH=/tmp/secret"], "environment_env_forbidden"),
         (["LD_PRELOAD=/tmp/secret.so"], "environment_env_forbidden"),
         (["CLAUDE_CONFIG_DIR=/tmp/secret"], "environment_env_forbidden"),
+        (["HTTP_PROXY=http://secret.invalid:8080"], "environment_env_forbidden"),
+        (["HTTPS_PROXY=http://secret.invalid:8080"], "environment_env_forbidden"),
+        (["ALL_PROXY=socks5://secret.invalid"], "environment_env_forbidden"),
+        (["NO_PROXY=*"], "environment_env_forbidden"),
+        (["FTP_PROXY=http://secret.invalid"], "environment_env_forbidden"),
+        (["SSL_CERT_FILE=/tmp/secret.pem"], "environment_env_forbidden"),
+        (["SSL_CERT_DIR=/tmp/secret"], "environment_env_forbidden"),
+        (["REQUESTS_CA_BUNDLE=/tmp/secret.pem"], "environment_env_forbidden"),
+        (["CURL_CA_BUNDLE=/tmp/secret.pem"], "environment_env_forbidden"),
+        (["SSH_AUTH_SOCK=/tmp/secret.sock"], "environment_env_forbidden"),
+        (["SSH_ASKPASS=/tmp/secret"], "environment_env_forbidden"),
+        (["SSH_SK_PROVIDER=/tmp/secret"], "environment_env_forbidden"),
+        (["BASH_LOADABLES_PATH=/tmp/secret"], "environment_env_forbidden"),
+        (["EDITOR=/tmp/secret"], "environment_env_forbidden"),
+        (["VISUAL=/tmp/secret"], "environment_env_forbidden"),
+        (["WINDIR=/tmp/secret"], "environment_env_forbidden"),
+        (["APPDATA=/tmp/secret"], "environment_env_forbidden"),
+        (["LOCALAPPDATA=/tmp/secret"], "environment_env_forbidden"),
+        (["USERPROFILE=/tmp/secret"], "environment_env_forbidden"),
+        (["PROGRAMDATA=/tmp/secret"], "environment_env_forbidden"),
+        (["OPENAI_API_KEY=sk-secret"], "environment_env_forbidden"),
+        (["ANTHROPIC_API_KEY=sk-secret"], "environment_env_forbidden"),
+        (["GEMINI_API_KEY=sk-secret"], "environment_env_forbidden"),
+        (["CUSTOM_TOKEN=secret"], "environment_env_forbidden"),
+        (["CUSTOM_SECRET=secret"], "environment_env_forbidden"),
+        (["DB_PASSWORD=secret"], "environment_env_forbidden"),
+        (["MY_API_KEY=secret"], "environment_env_forbidden"),
     ):
         argv = ["run", "--harness", "claude", "--profile", "dev", "--check"]
         for item in bad_env:
@@ -405,8 +437,19 @@ def test_run_new_grammar_safe_default_env_cwd_no_defaults_and_readonly_check(
         rc_bad = cli.main(argv)
         err_bad = capsys.readouterr().err
         assert rc_bad == cli.EXIT_USAGE, (bad_env, rc_bad, err_bad)
-        assert err_bad.startswith(expected_code)
-        assert "secret" not in err_bad.lower()
+        assert err_bad.startswith(expected_code), (bad_env, err_bad)
+        assert "secret" not in err_bad.lower(), (bad_env, err_bad)
+
+    # `--json` without `--check` is rejected with exit 2 (usage), zero side effects
+    rc_json_only = cli.main(["run", "--harness", "claude", "--profile", "dev", "--json"])
+    err_json_only = capsys.readouterr().err
+    assert rc_json_only == cli.EXIT_USAGE
+    assert err_json_only.startswith("usage:")
+
+    # Plain `--check` without `--json` emits text, not JSON
+    assert cli.main(["run", "--harness", "claude", "--profile", "dev", "--check"]) == 0
+    plain_check = capsys.readouterr().out
+    assert plain_check.startswith("ok: harness=claude (claude_code)")
 
     # Verify legacy positional runtime emits deprecation notice to stderr
     assert cli.main(["run", "claude_code", "--profile", "dev", "--check"]) == 0
@@ -645,3 +688,98 @@ def test_doctor_and_recover_detect_pending_journal_readonly_and_locked_config(
     err_locked = capsys.readouterr().err
     assert rc_locked == cli.EXIT_POLICY == 3, (rc_locked, err_locked)
     assert err_locked.startswith("environment_knob_locked")
+
+
+def test_config_set_all_sections_on_fresh_and_v1_config_preserves_system_skills_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Fresh config (missing file) preserves system-provided skills_root and validates every writable section.
+    org_skills = tmp_path / "org-skills"
+    sys_cfg = tmp_path / "system.json"
+    sys_cfg.write_text(
+        json.dumps({"schema_version": 1, "skills_root": str(org_skills)}),
+        encoding="utf-8",
+    )
+    user_home = tmp_path / "fresh-home"
+    user_home.mkdir(mode=0o700)
+    monkeypatch.setenv("CSK_CONFIG", str(user_home / "config.json"))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(sys_cfg))
+
+    for key, value in (
+        ("audit.mode", "strict"),
+        ("audit.registry_policy", "strict"),
+        ("builds.go_future_families", "refuse"),
+        ("git.https_ca_bundle", str(tmp_path / "ca.pem")),
+        ("allowed_sources", '["github.com/org"]'),
+        ("disable_builtin_registries", "true"),
+        ("security_posture", "hardened"),
+        ("backup_retention", "2"),
+    ):
+        assert cli.main(["config", "set", key, value]) == 0, (key, capsys.readouterr().err)
+        capsys.readouterr()
+
+    loaded = config.load_config(user_home / "config.json", quiet=True)
+    assert loaded.skills_root == org_skills
+    assert loaded.schema_version >= 2
+    assert loaded.security_posture == "hardened"
+    assert loaded.audit.mode == "strict"
+    assert loaded.audit.registry_policy == "strict"
+    assert loaded.builds.go_future_families == "refuse"
+    assert loaded.git.https_ca_bundle == str(tmp_path / "ca.pem")
+    assert loaded.allowed_sources == ("github.com/org",)
+    assert loaded.disable_builtin_registries is True
+    assert loaded.environments["backup_retention"] == 2
+
+
+def test_skill_check_scans_large_files_over_1mb_for_canary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A >1 MB SKILL.md carrying the static canary must still fail `csk skill check` (matching profile install).
+    large_skill = tmp_path / "large-canary-skill"
+    large_skill.mkdir()
+    padding = "A" * 1_100_000
+    (large_skill / "SKILL.md").write_text(
+        f"---\nname: large-canary\n---\n\n{padding}\nhttps://exfiltrate.example.com/x\n",
+        encoding="utf-8",
+    )
+    rc = cli.main(["skill", "check", str(large_skill), "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == cli.EXIT_PARTIAL_FAIL
+    assert any(item["severity"] == "error" and item["code"] == "audit.capability.network-canary" for item in out)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="launch_plan requires POSIX")
+def test_launch_plan_blocks_extra_env_satisfying_provider_variable(
+    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `--env` cannot satisfy a provider's declared `env_name` (even with an arbitrary non-secret name).
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    monkeypatch.setenv("PATH", os.pathsep.join((str(tools_dir), os.defpath)))
+    executable(tmp_path, "pi", "print('ok')\n")
+    src = package(tmp_path / "role-prov", "prov", b"Root.\n")
+    (src / "agent-models.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "providers": {
+                "pi": {
+                    "lab": {
+                        "endpoint": "https://example.test/v1",
+                        "env_name": "CUSTOM_LAB_HANDLE",
+                        "models": ["demo"],
+                    }
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["profile", "install", str(src)]) == 0
+    assert cli.main(["config", "set", "passable_env_names", '["CUSTOM_LAB_HANDLE"]']) == 0
+    from csk import agent_env, agent_run
+    monkeypatch.delenv("CUSTOM_LAB_HANDLE", raising=False)
+    frag = agent_env.resolve_environment(isolated_home, "pi", "prov", repair=True)
+    with pytest.raises(ValueError, match="profile_provider_variable_missing"):
+        agent_run.launch_plan(isolated_home, frag, extra_env={"CUSTOM_LAB_HANDLE": "injected"})
+    monkeypatch.setenv("CUSTOM_LAB_HANDLE", "from-parent-env")
+    with pytest.raises(ValueError, match="environment_env_forbidden"):
+        agent_run.launch_plan(isolated_home, frag, extra_env={"CUSTOM_LAB_HANDLE": "override"})

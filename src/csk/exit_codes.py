@@ -1,4 +1,15 @@
-"""Unified CLI exit codes, error classification, and non-interactive detection."""
+"""Unified CLI exit codes, error classification, and non-interactive detection.
+
+Exit code contract across CLI exceptions and refusals:
+  0: success
+  1: I/O, network, external tool failure, or v1 inspection findings
+     (``csk skill check``, ``csk audit`` BLOCK/REQUIRE_PIN, ``csk status --check``
+     preserve exit code 1 for backwards compatibility with v1 scripts)
+  2: CLI argument / usage / syntax error (zero side effects)
+  3: policy, audit, signature, schema, manifest, or security refusal
+  4: lock or active lease contention
+  5: state drift requiring explicit ``update``, ``recover``, or ``repair``
+"""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -204,6 +215,10 @@ def classify_exception(exc: BaseException) -> tuple[int, str]:
 
     if isinstance(exc, TransactionError):
         text = str(exc)
+        if "cannot read journal" in text:
+            return EXIT_IO, code or "io_error"
+        if code == "source_output_overlap" or "source_output_overlap" in text:
+            return EXIT_POLICY, code or "source_output_overlap"
         if code in _DRIFT_CODES or "transaction_recovery_required" in text:
             return EXIT_DRIFT, code or "transaction_recovery_required"
         if "transaction_project_missing" in text:

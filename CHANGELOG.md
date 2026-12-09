@@ -118,14 +118,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `yolo`; `yolo` requires explicit `--permissions yolo` or explicit
     `launch-defaults.json` configuration.
   - `csk run --check` is strictly read-only (`repair=False`, no silent file
-    mutations or lock creation, while still detecting active leases and drift).
+    mutations or lock creation, while still detecting active leases and drift),
+    printing text by default and JSON with `--json`; `--json` without `--check`
+    refuses with exit code `2`.
 
 - Unified CLI exit codes (`0` success, `1` I/O, network or external tool error,
   `2` CLI argument/syntax error with zero side effects, `3` policy, audit,
   signature, schema, manifest or security refusal, `4` lock or active lease
   contention, `5` state drift requiring explicit `update`, `recover`, or
   `repair`) across both root and managed-agent commands, with stable machine
-  error codes printed as the first token on stderr.
+  error codes printed as the first token on stderr. For backwards compatibility
+  with v1 scripts and golden fixtures, v1 inspection commands that report
+  findings cleanly (`csk skill check`, `csk audit` with `BLOCK`/`REQUIRE_PIN`,
+  and `csk status --check`) continue to exit `1`, while policy/manifest/config
+  exceptions and refusals (`profile_audit_blocked`, `ManifestError`,
+  `ConfigError`, `AuditError`) exit `3`.
 
 - Automatic recovery keeps a transaction journal whose recorded project and Git common directory are missing, because a moved, renamed or unmounted project looks the same as a deleted one. It changes nothing and reports `transaction_project_missing` with the journal ID and project path. Restore the project at that path and rerun `csk install`, or, after confirming the deletion, run `csk recover --rollback ID`. That command now also finishes cleanup of a committed journal whose project is missing, and warns which project part it discarded. If it stops after giving the project up, rerun it: csk never touches files at a given-up path again, even when the project returns.
 

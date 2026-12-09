@@ -351,12 +351,13 @@ _MANIFEST_FILENAMES = frozenset({
     skillspec.LEGACY_MANIFEST,
     skillspec.RUNTIME_FALLBACK,
 })
-_MAX_CONTACT_SCAN_BYTES = 1_000_000
+_MAX_CONTACT_SCAN_BYTES = 16 * 1024 * 1024
 
 
 def _network_contact_issues(skill_dir: Path, spec: skillspec.SkillSpec) -> list[ValidationIssue]:
     files: dict[str, bytes] = {}
     executables: list[str] = []
+    oversized: list[str] = []
     for root_str, dirnames, filenames in os.walk(skill_dir, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d != ".git")
         current = Path(root_str)
@@ -376,6 +377,7 @@ def _network_contact_issues(skill_dir: Path, spec: skillspec.SkillSpec) -> list[
             if os.name == "posix" and (info.st_mode & 0o111):
                 executables.append(rel)
             if info.st_size > _MAX_CONTACT_SCAN_BYTES:
+                oversized.append(rel)
                 continue
             try:
                 files[rel] = candidate.read_bytes()
@@ -398,6 +400,15 @@ def _network_contact_issues(skill_dir: Path, spec: skillspec.SkillSpec) -> list[
             )
         ]
     issues: list[ValidationIssue] = []
+    for rel in oversized:
+        issues.append(
+            ValidationIssue(
+                "error",
+                "audit.capability.network-file-too-large",
+                rel,
+                f"Skill file exceeds maximum contact scan size ({_MAX_CONTACT_SCAN_BYTES} bytes).",
+            )
+        )
     if canary:
         issues.append(
             ValidationIssue(

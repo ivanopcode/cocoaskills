@@ -624,7 +624,7 @@ def test_operator_rollback_reports_missing_project(tmp_path, monkeypatch, capsys
     code = cli.main(["recover", "--rollback", "transaction"])
     out, err = capsys.readouterr()
     if not removed:
-        assert code == 1 and "already committed; rerun csk install to finish cleanup" in err
+        assert code == 5 and "already committed; rerun csk install to finish cleanup" in err
         assert "warning:" not in err and len(list(engine.journal_root.iterdir())) == 1
         return
     assert code == 0, err
