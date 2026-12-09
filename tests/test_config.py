@@ -608,7 +608,7 @@ def test_cli_build_ssh_remove_repairs_broken_entry_without_weakening_load(
     cfg_path.write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     # Load-time validation stays strict.
-    assert cli.main(["config", "build-ssh", "list"]) == cli.EXIT_CONFIG
+    assert cli.main(["config", "build-ssh", "list"]) == cli.EXIT_POLICY
     assert "must be a non-empty string" in capsys.readouterr().err
 
     # Repair removes the broken scope and restores a valid config.
@@ -641,7 +641,7 @@ def test_cli_build_ssh_remove_repairs_broken_entry_without_weakening_load(
     raw3["projects"] = {"my app": {"path": str(tmp_path)}}
     cfg_path.write_text(json.dumps(raw3, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     before_bad = cfg_path.read_bytes()
-    assert cli.main(["config", "build-ssh", "remove", "gitlab.example.com"]) == cli.EXIT_CONFIG
+    assert cli.main(["config", "build-ssh", "remove", "gitlab.example.com"]) == cli.EXIT_POLICY
     capsys.readouterr()
     assert cfg_path.read_bytes() == before_bad
 
@@ -817,7 +817,7 @@ def test_cli_build_https_remove_repair_deletes_stored_token_and_preserves_strict
     raw_bad["projects"] = {"my app": {"path": str(tmp_path)}}
     cfg_path.write_text(json.dumps(raw_bad, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     before_bad = cfg_path.read_bytes()
-    assert cli.main(["config", "build-https", "remove", "gitlab.example.com"]) == cli.EXIT_CONFIG
+    assert cli.main(["config", "build-https", "remove", "gitlab.example.com"]) == cli.EXIT_POLICY
     capsys.readouterr()
     assert calls == []
     assert cfg_path.read_bytes() == before_bad

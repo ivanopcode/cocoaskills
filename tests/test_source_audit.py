@@ -2957,7 +2957,7 @@ def test_legacy_trust_seam_is_structured_on_every_caller(
         if caller == "cli-audit":
             code = cli.main(["audit", "app", "--json"])
             captured = capsys.readouterr()
-            assert code == cli.EXIT_CONFIG
+            assert code == cli.EXIT_POLICY
             assert audit_trust.CODE_TRUST_UNREADABLE in captured.err
             assert captured.out == ""
         else:

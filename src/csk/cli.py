@@ -26,9 +26,12 @@ from . import (
     build_ssh,
     config,
     closure,
+    completion,
+    config_cmd,
     deprecation,
     dev_substitutions,
     dispatch,
+    doctor,
     gc,
     git_admission,
     git_ops,
@@ -42,6 +45,7 @@ from . import (
     mcp_command_resolution,
     manifest,
     project_resolver,
+    schema_cmd,
     shell_init,
     skillcheck,
     skillspec,
@@ -51,11 +55,25 @@ from . import (
     status,
     usage_errors,
 )
+from .agent_env_adapters import HARNESS_ALIASES
 from .audit import pipeline as audit_pipeline
 from .audit import runner as audit_runner
 from .audit import trust as audit_trust
 from .audit.backends import AuditBackendError
 from .audit.model import Decision
+from .exit_codes import (
+    EXIT_CONFIG,
+    EXIT_DRIFT,
+    EXIT_IO,
+    EXIT_LOCK,
+    EXIT_OK,
+    EXIT_PARTIAL_FAIL,
+    EXIT_POLICY,
+    EXIT_USAGE,
+    classify_exception,
+    format_error_line,
+    is_non_interactive,
+)
 from .locking import GlobalLock, LockError, ProjectLock
 from .registry_token import registry_token
 from .tool_paths import resolve_tool
@@ -66,10 +84,48 @@ from .sources import publish as source_publish
 from .sources import repository_policy, skillfile_v2
 from .sources import transport as source_transport
 
-EXIT_OK = 0
-EXIT_PARTIAL_FAIL = 1
-EXIT_CONFIG = 2
-EXIT_LOCK = 3
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_RESERVED_PROJECT_ALIASES = frozenset(
+    {
+        "add",
+        "agents",
+        "audit",
+        "bootstrap",
+        "cache",
+        "check",
+        "completion",
+        "config",
+        "dispatch",
+        "doctor",
+        "env",
+        "gc",
+        "global",
+        "hook",
+        "hybrid",
+        "ignore-mode",
+        "init",
+        "install",
+        "list",
+        "mail-mcp",
+        "mcp",
+        "profile",
+        "project",
+        "recover",
+        "remove",
+        "run",
+        "schema",
+        "shell-init",
+        "skill",
+        "station",
+        "status",
+        "update",
+        "upgrade",
+        "cursor",
+        "gemini",
+        "windsurf",
+        *HARNESS_ALIASES.keys(),
+    }
+)
 
 
 _TOKEN_REFUSED_MESSAGE = (
@@ -150,10 +206,27 @@ def _build_hook_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_recover_parser() -> argparse.ArgumentParser:
-    parser = _CskArgumentParser(prog="csk recover", description="Roll back one unfinished installation using its recorded preimages.")
-    parser.add_argument("--rollback", required=True, metavar="TRANSACTION_ID")
+def _configure_recover_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    parser.add_argument(
+        "--rollback",
+        metavar="TRANSACTION_ID",
+        help="Explicitly roll back one unfinished installation by transaction ID",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect pending recovery journals without writing to disk",
+    )
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
     return parser
+
+
+def _build_recover_parser() -> argparse.ArgumentParser:
+    parser = _CskArgumentParser(
+        prog="csk recover",
+        description="Inspect or roll back unfinished installations using recorded journals.",
+    )
+    return _configure_recover_parser(parser)
 
 
 def entry_parser_factories() -> dict[str, Callable[[], argparse.ArgumentParser]]:
@@ -162,9 +235,9 @@ def entry_parser_factories() -> dict[str, Callable[[], argparse.ArgumentParser]]
     from . import agent_cli, mcp_settings
 
     return {"": build_parser, "check": _build_check_parser,
-            "dispatch": _build_dispatch_parser, "recover": _build_recover_parser,
+            "dispatch": _build_dispatch_parser,
             "mcp": mcp_settings.parser, "hook": _build_hook_parser,
-            **{name: partial(agent_cli.command_parser, name) for name in agent_cli.COMMANDS}}
+            **{name: partial(agent_cli.command_parser, name) for name in agent_cli.STANDALONE_COMMANDS}}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -199,12 +272,21 @@ def _main(argv: list[str] | None = None) -> int:
 
     build_toolchain.reset_go_future_warning_state()
     arguments = list(sys.argv[1:] if argv is None else argv)
+    leading_non_interactive = False
+    while arguments and arguments[0] == "--non-interactive":
+        leading_non_interactive = True
+        arguments = arguments[1:]
     from . import agent_cli
-    if arguments and arguments[0] in agent_cli.COMMANDS:
-        return agent_cli.main(arguments)
+    if arguments and arguments[0] in agent_cli.STANDALONE_COMMANDS:
+        return agent_cli.main(arguments, non_interactive=leading_non_interactive)
+    run_suffix: list[str] = []
+    if arguments and arguments[0] == "run" and "--" in arguments:
+        index = arguments.index("--")
+        arguments, run_suffix = arguments[:index], arguments[index + 1:]
+    if arguments and arguments[0] == "profile" and len(arguments) >= 4 and arguments[1] == "compose":
+        arguments = agent_cli._normalize_argv("profile", arguments)
     is_check = bool(arguments and arguments[0] == "check")
     is_dispatch = bool(arguments and arguments[0] == "dispatch")
-    is_recover = bool(arguments and arguments[0] == "recover")
     if arguments and arguments[0] == "mcp":
         from . import mcp_settings
         return mcp_settings.main(arguments[1:])
@@ -216,27 +298,37 @@ def _main(argv: list[str] | None = None) -> int:
             and not any(isinstance(action, argparse._SubParsersAction) and arguments[0] in action.choices
                         for action in parser._actions)):
         return _dispatch(argparse.Namespace(command="external", external_argv=arguments))
-    if is_check or is_dispatch or is_recover or arguments[:1] == ["hook"]:
+    if is_check or is_dispatch or arguments[:1] == ["hook"]:
         arguments = arguments[1:]
     try:
         args = parser.parse_args(arguments)
     except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else EXIT_CONFIG
+        if (
+            exc.code == 2
+            and arguments[:2] == ["env", "lease"]
+            and arguments[2:3]
+            and arguments[2] in {"acquire", "bind", "release", "break", "list"}
+        ):
+            from .agent_leases import usage
+            usage(arguments)
+        return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
+    if leading_non_interactive:
+        args.non_interactive = True
+    if getattr(args, "command", None) == "run":
+        args.native_args = run_suffix
     if is_check:
         args.command = "check"
         args.version = False
     if is_dispatch:
         args.command = "dispatch"
         args.version = False
-    if is_recover:
-        args.command = "recover"
-        args.version = False
-    if isinstance(sys.stdout, TerminalWriter):
+    if isinstance(sys.stdout, TerminalWriter) and getattr(args, "command", None) not in agent_cli.ROOT_COMMANDS:
         sys.stdout.machine_json = bool(
             getattr(args, "json", False) or getattr(args, "json_output", False)
             or (args.command == "audit" and getattr(args, "publish", False))
+            or (args.command == "schema" and getattr(args, "schema_command", None) == "show")
         )
-    if args.version:
+    if getattr(args, "version", False):
         print(f"csk {__version__}")
         return EXIT_OK
     if not args.command:
@@ -247,12 +339,13 @@ def _main(argv: list[str] | None = None) -> int:
         with command_warnings():
             return _dispatch(args)
     except gitignore_gate.GitignoreError as exc:
-        print(f"error: {terminal_text(exc.code)}: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_CONFIG
+        print(f"{terminal_text(exc.code)}: {terminal_text(exc)}", file=sys.stderr)
+        return EXIT_POLICY
     except (global_install.GlobalInstallError, installer.InstallError) as exc:
         install_failure = installer.failure_text(exc) if isinstance(exc, installer.InstallError) else str(exc)
-        print(f"error: {install_failure}", file=sys.stderr)
-        return EXIT_CONFIG
+        exit_code, default_code = classify_exception(exc)
+        print(format_error_line(exc, default_code, message=install_failure, preserve_newlines=True), file=sys.stderr)
+        return exit_code
     except (
         config.ConfigError,
         manifest.ManifestError,
@@ -261,24 +354,28 @@ def _main(argv: list[str] | None = None) -> int:
         audit_runner.AuditError,
         AuditBackendError,
         git_ops.GitError,
+        transactions.TransactionError,
         FileNotFoundError,
+        OSError,
         ValueError,
     ) as exc:
+        exit_code, default_code = classify_exception(exc)
         rendered = source_diagnostics.format_exception(exc)
         if rendered is not None:
             print(rendered, file=sys.stderr)
-            return EXIT_CONFIG
-        print(f"error: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_CONFIG
+            return exit_code
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
     except source_transport.TransportError as exc:
+        exit_code, default_code = classify_exception(exc)
         rendered = source_diagnostics.format_transport_exception(exc)
         if rendered is not None:
             print(rendered, file=sys.stderr)
         else:
-            print(f"error: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_CONFIG
+            print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
     except LockError as exc:
-        print(f"error: {terminal_text(exc)}", file=sys.stderr)
+        print(format_error_line(exc, "lock_conflict"), file=sys.stderr)
         return EXIT_LOCK
 
 
@@ -292,30 +389,35 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
 
     del draft
     epilog = (
-        "Local documentation index:\n"
-        "  csk bootstrap          optionally create ~/.cocoaskills/config.json\n"
-        "  csk init [path]        create project Skillfile.json and local exclude block\n"
-        "  csk install [target]   apply Skillfile.json; clone missing URL sources\n"
-        "  csk update             fetch local skill repositories\n"
-        "  csk upgrade [target]   fetch the target dependency closure, then install\n"
-        "  csk status [target]    show manifest vs installed state\n"
-        "  csk global <command>   manage user-wide global skills\n"
-        "  csk audit [target]     run deterministic security audit\n"
+        "Primary commands:\n"
+        "  csk project <cmd>      init, add, install, update, status, remove, trust, resolve\n"
+        "  csk profile <cmd>      install, update, rollback, list, status, remove, exec, compose\n"
+        "  csk config <cmd>       get, set, unset, effective, show, build-ssh, build-https\n"
+        "  csk env <cmd>          status, materialize, repair\n"
+        "  csk run [target]       launch a managed harness (--harness claude|codex|...)\n"
         "  csk skill check <dir>  validate one skill directory\n"
-        "  csk list               list configured projects and skills\n"
-        "  csk project add        add a configured project\n"
-        "  csk project resolve    show current checkout resolution\n"
-        "  csk config show        show config path and content\n"
-        "  csk shell-init         print or install shell hook code\n\n"
+        "  csk audit [target]     run deterministic security audit\n"
+        "  csk doctor             read-only machine health summary\n"
+        "  csk gc                 collect unreferenced store entries (--dry-run, --json)\n"
+        "  csk recover            inspect or roll back unfinished transactions\n"
+        "  csk completion <sh>    generate shell completion script (bash|zsh|fish|powershell)\n"
+        "  csk schema [list|show] inspect registered CLI commands and supported schemas\n\n"
+        "Compatibility aliases: csk init, install, update, upgrade, status, list, global, hybrid,\n"
+        "  cache, bootstrap, shell-init, ignore-mode, agents.\n\n"
         "Run 'csk <command> --help' for command-specific documentation."
     )
     parser: argparse.ArgumentParser = _CskArgumentParser(
         prog="csk",
-        description="CocoaSkill local skill manager",
+        description="CocoaSkill local skill and managed environment manager",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
     )
     parser.add_argument("--version", action="store_true", help="print csk version and exit")
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="refuse interactive prompts immediately",
+    )
     sub = parser.add_subparsers(dest="command")
 
     _add_bootstrap(sub)
@@ -329,18 +431,12 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     _add_install(
         sub,
         "install",
-        "Apply Skillfile.json using local refs. Missing git URL sources are cloned.",
+        "Apply Skillfile.json using local refs (alias for 'csk project install').",
     )
-    sub.add_parser(
+    _add_update(
+        sub,
         "update",
-        help="Fetch all local skill repositories under skills_root.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "Purpose:\n  Runs git fetch --all --tags --prune for every git repo under skills_root.\n\n"
-            "Side effects:\n  Mutates local skill repositories only. Projects are not modified.\n\n"
-            "Exit codes:\n  0 all repos fetched, 1 one or more fetches failed, 2 config error, 3 lock contention.\n\n"
-            "Example:\n  csk update"
-        ),
+        "Fetch all local skill repositories under skills_root (alias for 'csk project update').",
     )
     _add_install(
         sub,
@@ -349,41 +445,62 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     )
     _add_global(sub)
     _add_audit(sub)
-    status_epilog = (
-        "Labels:\n  up-to-date, missing, update-available, content-drift, error\n\n"
-        "Files read:\n  ~/.cocoaskills/config.json, Skillfile.json, .agents/skills/*/.csk-install.json\n\n"
-        "Examples:\n  csk status\n  csk status --all\n  csk status demo-app-ios\n  csk status ."
-    )
-    status_parser = sub.add_parser(
+    _add_status(
+        sub,
         "status",
-        help="Show manifest vs installed state.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=status_epilog,
+        "Show manifest vs installed state (alias for 'csk project status').",
     )
-    status_parser.add_argument("target", nargs="?", help="project alias, '.', or project path")
-    status_parser.add_argument("--all", action="store_true", help="show all registered projects")
-    status_parser.add_argument(
-        "--check",
-        action="store_true",
-        help="exit non-zero unless every skill is up-to-date",
-    )
-    status_parser.add_argument(
-        "--attest",
-        action="store_true",
-        help="re-check installed skills against trusted audit registries (incompatible with --json and --check)",
-    )
-    status_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="print machine-readable JSON instead of the table",
-    )
-    sub.add_parser(
+    gc_parser = sub.add_parser(
         "gc",
         help=(
             "Remove unreferenced runtime, snapshot, and protected build-cache "
             "entries plus dead consumer registry entries."
         ),
     )
+    gc_parser.add_argument("--dry-run", action="store_true", help="show what would be collected without writing")
+    gc_parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    recover_parser = sub.add_parser(
+        "recover",
+        help="Inspect or roll back unfinished installations using recorded journals.",
+    )
+    _configure_recover_parser(recover_parser)
+    doctor_parser = sub.add_parser(
+        "doctor",
+        help="Run read-only health checks for config, store, harnesses, shims, and recovery.",
+    )
+    doctor_parser.add_argument("--all", action="store_true", help="include all registered projects and SSH checks")
+    doctor_parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    completion_parser = sub.add_parser(
+        "completion",
+        help="Generate shell completion script for bash, zsh, fish, or powershell.",
+    )
+    completion_parser.add_argument(
+        "shell",
+        choices=list(completion.COMPLETION_SHELLS),
+        help="target shell syntax",
+    )
+    schema_parser = sub.add_parser(
+        "schema",
+        help="Inspect registered CLI commands and supported manifest/wire schemas.",
+    )
+    schema_parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    schema_sub = schema_parser.add_subparsers(dest="schema_command")
+    schema_list = schema_sub.add_parser("list", help="list registered commands and schemas")
+    schema_list.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    schema_show = schema_sub.add_parser("show", help="print one JSON schema or command descriptor")
+    schema_show.add_argument("name", help="schema name or command:<name>")
+    schema_show.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    from .agent_env import register_env
+    from .agent_profiles import register_profile
+    from .agent_run import register_run
+    register_profile(sub)
+    register_env(sub)
+    register_run(sub)
+    sub.add_parser(
+        "agents",
+        help="Show overview of managed agent commands (compatibility alias).",
+        add_help=False,
+    ).add_argument("-h", "--help", action="store_true", help="Show the managed agent commands.")
     cache = sub.add_parser("cache", help="Manage cached snapshots.")
     prune = cache.add_subparsers(dest="cache_action", required=True).add_parser(
         "prune", help="Remove unreachable snapshots outside retention windows.",
@@ -443,6 +560,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
 
     project = sub.add_parser("project", help="Manage configured projects.")
     project_sub = project.add_subparsers(dest="project_command", required=True)
+    _add_init(project_sub, name="init")
     add = project_sub.add_parser(
         "add",
         help="Add project to global config and create Skillfile.json if missing.",
@@ -455,6 +573,40 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     )
     add.add_argument("alias")
     add.add_argument("path")
+    _add_install(
+        project_sub,
+        "install",
+        "Apply Skillfile.json using local refs. Missing git URL sources are cloned.",
+    )
+    _add_update(
+        project_sub,
+        "update",
+        "Fetch all local skill repositories under skills_root.",
+    )
+    _add_status(
+        project_sub,
+        "status",
+        "Show manifest vs installed state.",
+    )
+    project_remove = project_sub.add_parser(
+        "remove",
+        help="Remove a registered project from global config without deleting checkout files.",
+    )
+    project_remove.add_argument("alias", help="registered project alias")
+    project_trust = project_sub.add_parser(
+        "trust",
+        help="Manage workspace trust grants for project paths.",
+    )
+    trust_ops = project_trust.add_subparsers(dest="trust_operation", required=True)
+    trust_unbind = trust_ops.add_parser("unbind", help="Revoke a workspace binding by ID.")
+    trust_unbind.add_argument("binding_id")
+    for op in ("add", "list", "remove"):
+        t_sub = trust_ops.add_parser(op, help=f"{op.capitalize()} project workspace trust grants.")
+        t_sub.add_argument("env_id", metavar="HARNESS")
+        if op != "list":
+            t_sub.add_argument("path")
+        if op == "add":
+            t_sub.add_argument("--reason", required=True)
     resolve = project_sub.add_parser(
         "resolve",
         help="Resolve a project alias/path without installing.",
@@ -466,8 +618,18 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     )
     resolve.add_argument("target", nargs="?", default=".", help="project alias, '.', or project path")
 
-    config_parser = sub.add_parser("config", help="Inspect csk config.")
+    config_parser = sub.add_parser("config", help="Inspect and update csk configuration.")
     config_sub = config_parser.add_subparsers(dest="config_command", required=True)
+    cfg_get = config_sub.add_parser("get", help="Read one effective configuration value (read-only).")
+    cfg_get.add_argument("key", help="dotted config key (e.g. skills_root, security_posture, current_profile)")
+    cfg_get.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    cfg_set = config_sub.add_parser("set", help="Set one configuration value.")
+    cfg_set.add_argument("key", help="dotted config key")
+    cfg_set.add_argument("value", help="value (JSON or scalar string)")
+    cfg_unset = config_sub.add_parser("unset", help="Remove one user configuration value.")
+    cfg_unset.add_argument("key", help="dotted config key")
+    cfg_eff = config_sub.add_parser("effective", help="Show effective configuration values and their provenance (read-only).")
+    cfg_eff.add_argument("--json", action="store_true", help="print machine-readable JSON")
     config_sub.add_parser(
         "show",
         help="Print resolved config path and content.",
@@ -650,16 +812,24 @@ def _add_bootstrap(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     )
 
 
-def _add_init(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def _add_init(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    name: str = "init",
+) -> None:
+    help_text = (
+        "Create project Skillfile.json and local Git exclude block."
+        if name == "init"
+        else "Create project Skillfile.json and local Git exclude block."
+    )
     parser = sub.add_parser(
-        "init",
-        help="Create project Skillfile.json and local Git exclude block.",
+        name,
+        help=help_text,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Initializes CocoaSkill files in one project without installing skills.",
         epilog=(
             "Files written:\n  <project>/Skillfile.json and Git common info/exclude.\n\n"
             "Examples:\n"
-            "  csk init\n"
+            "  csk project init\n"
             "  csk init --alias demo-ios --agents codex_cli,cursor\n"
             "  csk init /path/to/project\n"
         ),
@@ -675,6 +845,60 @@ def _add_init(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
         ),
     )
     parser.add_argument("--no-interactive", action="store_true", help="accepted for scripting; prompts are not used")
+    parser.add_argument("--non-interactive", action="store_true", help=argparse.SUPPRESS)
+
+
+def _add_update(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    name: str,
+    help_text: str,
+) -> None:
+    sub.add_parser(
+        name,
+        help=help_text,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Purpose:\n  Runs git fetch --all --tags --prune for every git repo under skills_root.\n\n"
+            "Side effects:\n  Mutates local skill repositories only. Projects are not modified.\n\n"
+            "Exit codes:\n  0 all repos fetched, 1 one or more fetches failed, 2 usage error, 3 policy/config error, 4 lock contention.\n\n"
+            f"Example:\n  csk {name}"
+        ),
+    )
+
+
+def _add_status(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    name: str,
+    help_text: str,
+) -> None:
+    status_epilog = (
+        "Labels:\n  up-to-date, missing, update-available, content-drift, error\n\n"
+        "Files read:\n  ~/.cocoaskills/config.json, Skillfile.json, .agents/skills/*/.csk-install.json\n\n"
+        "Examples:\n  csk status\n  csk status --all\n  csk status demo-app-ios\n  csk status ."
+    )
+    status_parser = sub.add_parser(
+        name,
+        help=help_text,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=status_epilog,
+    )
+    status_parser.add_argument("target", nargs="?", help="project alias, '.', or project path")
+    status_parser.add_argument("--all", action="store_true", help="show all registered projects")
+    status_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="exit non-zero unless every skill is up-to-date",
+    )
+    status_parser.add_argument(
+        "--attest",
+        action="store_true",
+        help="re-check installed skills against trusted audit registries (incompatible with --json and --check)",
+    )
+    status_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print machine-readable JSON instead of the table",
+    )
 
 
 def _add_skill(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -1105,33 +1329,37 @@ def _dispatch(args: argparse.Namespace) -> int:
         try:
             return dispatch_provider(args.external_argv)
         except (OSError, ValueError, config.ConfigError) as exc:
-            print(terminal_text(exc), file=sys.stderr)
-            return EXIT_CONFIG
-    if args.command == "recover":
-        from .locking import ManagerHomeLock
-
-        home = config.config_path().parent
-        try:
-            with ManagerHomeLock(home) as lock:
-                engine = transactions.TransactionEngine(home, pre_write_hook=source_publish.make_publication_hook())
-                outcome = engine.rollback(lock, args.rollback)
-        except transactions.TransactionError as exc:
-            print(f"error: {terminal_text(exc)}", file=sys.stderr)
-            return EXIT_PARTIAL_FAIL
-        for project, common in outcome.missing_projects:
-            print(terminal_text(
-                f"warning: transaction {args.rollback}: discarded the journal part for missing project "
-                f"{project} (Git common directory {common}) without inspecting or changing it. "
-                "If the project still exists elsewhere, its files may hold published or partial bytes and "
-                f"{transactions.sidecar_pattern(args.rollback)} sidecars with its original bytes may remain there."
-            ), file=sys.stderr)
-        if outcome.committed:
-            print("Installation was already committed; cleanup finished.")
-            return EXIT_OK
-        print("Unfinished installation rolled back; rerun csk install to review a fresh plan.")
-        print("Empty directories may remain; previous directory modes are not restored "
-              "and may remain more restrictive. Rollback does not widen directory permissions.")
+            exit_code, default_code = classify_exception(exc)
+            print(format_error_line(exc, default_code), file=sys.stderr)
+            return exit_code
+    if args.command in {"agents", "profile", "env", "run"}:
+        from . import agent_cli
+        return agent_cli.dispatch_parsed(args)
+    if args.command == "doctor":
+        report, exit_code = doctor.collect_doctor_report(include_all=bool(getattr(args, "all", False)))
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(doctor.render_doctor_text(report))
+        return exit_code
+    if args.command == "completion":
+        print(completion.generate_completion(args.shell), end="")
         return EXIT_OK
+    if args.command == "schema":
+        root_parser = build_parser()
+        sub_action = getattr(args, "schema_command", None) or "list"
+        if sub_action == "show":
+            schema_doc = schema_cmd.show_schema(args.name, root_parser)
+            print(json.dumps(schema_doc, indent=2, sort_keys=True))
+            return EXIT_OK
+        schema_listing = schema_cmd.list_schemas(root_parser)
+        if getattr(args, "json", False):
+            print(json.dumps(schema_listing, indent=2, sort_keys=True))
+        else:
+            print(schema_cmd.render_schema_list_text(schema_listing))
+        return EXIT_OK
+    if args.command == "recover":
+        return _cmd_recover(args)
     if args.command == "ignore-mode":
         from . import ignore_policy
         root = Path(args.project).expanduser().resolve()
@@ -1161,18 +1389,52 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _cmd_bootstrap(args)
     if args.command == "init":
         return _cmd_init(args)
+    if args.command == "config" and args.config_command == "get":
+        key, val, src = config_cmd.get_value(args.key)
+        if getattr(args, "json", False):
+            print(json.dumps({"key": key, "value": val, "source": src}, sort_keys=True))
+        elif isinstance(val, (dict, list, bool)) or val is None:
+            print(json.dumps(val, sort_keys=True))
+        else:
+            print(terminal_text(val))
+        return EXIT_OK
+    if args.command == "config" and args.config_command == "set":
+        key, val = config_cmd.set_value(args.key, args.value)
+        print(f"Set {terminal_text(key)} = {terminal_text(json.dumps(val, sort_keys=True) if isinstance(val, (dict, list, bool)) or val is None else val)}")
+        return EXIT_OK
+    if args.command == "config" and args.config_command == "unset":
+        key = config_cmd.unset_value(args.key)
+        print(f"Unset {terminal_text(key)}")
+        return EXIT_OK
+    if args.command == "config" and args.config_command == "effective":
+        report = config_cmd.effective_report()
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(config_cmd.render_effective_text(report))
+        return EXIT_OK
     if args.command == "config" and args.config_command == "show":
         return _cmd_config_show()
     if args.command == "config" and args.config_command == "build-ssh":
         return _cmd_config_build_ssh(args)
     if args.command == "config" and args.config_command == "build-https":
         return _cmd_config_build_https(args)
+    if args.command == "project" and args.project_command == "init":
+        return _cmd_init(args)
     if args.command == "project" and args.project_command == "add":
         return _cmd_project_add(args.alias, Path(args.path))
+    if args.command == "project" and args.project_command == "remove":
+        return _cmd_project_remove(args.alias)
+    if args.command == "project" and args.project_command == "trust":
+        from . import agent_env
+        args.env_action = "trust"
+        return agent_env._action(args)
     if args.command == "project" and args.project_command == "resolve":
         cfg = config.load_config()
         print(_render_project_resolution(cfg, args))
         return EXIT_OK
+    if args.command == "project" and args.project_command in {"install", "update", "status"}:
+        args.command = args.project_command
     if args.command == "shell-init":
         selected_shell = shell_init.detect_shell() if args.shell == "auto" else args.shell
         if args.install:
@@ -1276,25 +1538,47 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _cmd_hybrid(cfg, args)
 
     if args.command == "gc":
+        if getattr(args, "dry_run", False):
+            stats = gc.collect_runtime_dry_run(cfg, cfg.path.parent)
+            if getattr(args, "json", False):
+                payload = asdict(stats)
+                payload["dry_run"] = True
+                print(json.dumps(payload, sort_keys=True))
+            else:
+                print(
+                    f"gc (dry-run): would remove {terminal_text(stats.runtime_removed)} runtime dir(s), "
+                    f"{terminal_text(stats.snapshots_removed)} snapshot(s), "
+                    f"{terminal_text(stats.builds_removed)} build(s), "
+                    f"would prune {terminal_text(stats.consumers_pruned)} consumer(s)"
+                )
+                for warning in stats.warnings:
+                    print(f"gc: warning: {terminal_text(warning)}", file=sys.stderr)
+            return EXIT_PARTIAL_FAIL if stats.cleanup_failed else EXIT_OK
         with GlobalLock(cfg.path.parent) as home_lock:
             try:
                 gc.recover_for_collection(cfg.path.parent, home_lock, dry_run=False)
             except (OSError, ValueError, transactions.TransactionError) as exc:
-                print(f"gc: {terminal_text(exc)}", file=sys.stderr)
-                return EXIT_PARTIAL_FAIL
+                exit_code, default_code = classify_exception(exc)
+                print(format_error_line(exc, default_code), file=sys.stderr)
+                return exit_code
             stats = gc.collect_runtime(
                 cfg,
                 cfg.path.parent,
                 guard=home_lock,
             )
-        print(
-            f"gc: removed {terminal_text(stats.runtime_removed)} runtime dir(s), "
-            f"{terminal_text(stats.snapshots_removed)} snapshot(s), "
-            f"{terminal_text(stats.builds_removed)} build(s), "
-            f"pruned {terminal_text(stats.consumers_pruned)} consumer(s)"
-        )
-        for warning in stats.warnings:
-            print(f"gc: warning: {terminal_text(warning)}", file=sys.stderr)
+        if getattr(args, "json", False):
+            payload = asdict(stats)
+            payload["dry_run"] = False
+            print(json.dumps(payload, sort_keys=True))
+        else:
+            print(
+                f"gc: removed {terminal_text(stats.runtime_removed)} runtime dir(s), "
+                f"{terminal_text(stats.snapshots_removed)} snapshot(s), "
+                f"{terminal_text(stats.builds_removed)} build(s), "
+                f"pruned {terminal_text(stats.consumers_pruned)} consumer(s)"
+            )
+            for warning in stats.warnings:
+                print(f"gc: warning: {terminal_text(warning)}", file=sys.stderr)
         return EXIT_PARTIAL_FAIL if stats.cleanup_failed else EXIT_OK
 
     if args.command in {"install", "update", "upgrade"}:
@@ -1758,6 +2042,12 @@ def _cmd_config_build_https(args: argparse.Namespace) -> int:
             print(terminal_text(str(exc)), file=sys.stderr)
             return EXIT_CONFIG
         if sys.stdin.isatty():
+            if is_non_interactive(args, stdin=sys.stdin, stdout=sys.stdout):
+                print(
+                    "non_interactive_required: supply token via stdin or use --token-env/--token-source",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
             token = getpass.getpass("Personal access token (hidden): ").strip()
         else:
             token = sys.stdin.readline().strip()
@@ -1803,9 +2093,128 @@ def _cmd_config_build_https(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_recover(args: argparse.Namespace) -> int:
+    from .locking import ManagerHomeLock
+
+    home = config.config_path().parent
+    rollback_id: str | None = getattr(args, "rollback", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+    json_out = bool(getattr(args, "json", False))
+
+    if dry_run:
+        engine = transactions.TransactionEngine(home)
+        pending = engine.pending_transaction_ids()
+        if rollback_id is not None and rollback_id not in pending:
+            print(f"transaction_unknown: no pending transaction {terminal_text(rollback_id)}", file=sys.stderr)
+            return EXIT_USAGE
+        payload = {
+            "dry_run": True,
+            "rollback": rollback_id,
+            "pending_transactions": pending,
+            "action": (
+                f"would-rollback:{rollback_id}"
+                if rollback_id is not None
+                else ("would-recover" if pending else "none")
+            ),
+        }
+        if json_out:
+            print(json.dumps(payload, sort_keys=True))
+        elif rollback_id is not None:
+            print(f"dry-run: would roll back transaction {terminal_text(rollback_id)}")
+        elif pending:
+            print(f"dry-run: pending transaction(s): {terminal_text(', '.join(pending))}")
+        else:
+            print("dry-run: no pending recovery journals.")
+        return EXIT_OK
+
+    if rollback_id is None:
+        engine = transactions.TransactionEngine(home, pre_write_hook=source_publish.make_publication_hook())
+        pending = engine.pending_transaction_ids()
+        if not pending:
+            if json_out:
+                print(json.dumps({"recovered": [], "pending_transactions": []}, sort_keys=True))
+            else:
+                print("No pending recovery journals.")
+            return EXIT_OK
+        try:
+            with ManagerHomeLock(home) as lock:
+                engine.recover(lock)
+        except transactions.TransactionError as exc:
+            exit_code, default_code = classify_exception(exc)
+            print(format_error_line(exc, default_code), file=sys.stderr)
+            return exit_code
+        if json_out:
+            print(json.dumps({"recovered": pending, "pending_transactions": []}, sort_keys=True))
+        else:
+            print(f"Recovered {len(pending)} transaction(s): {terminal_text(', '.join(pending))}")
+        return EXIT_OK
+
+    try:
+        with ManagerHomeLock(home) as lock:
+            engine = transactions.TransactionEngine(home, pre_write_hook=source_publish.make_publication_hook())
+            outcome = engine.rollback(lock, rollback_id)
+    except transactions.TransactionError as exc:
+        print(format_error_line(exc, "transaction_recovery_required"), file=sys.stderr)
+        return EXIT_PARTIAL_FAIL
+    for project, common in outcome.missing_projects:
+        print(terminal_text(
+            f"warning: transaction {rollback_id}: discarded the journal part for missing project "
+            f"{project} (Git common directory {common}) without inspecting or changing it. "
+            "If the project still exists elsewhere, its files may hold published or partial bytes and "
+            f"{transactions.sidecar_pattern(rollback_id)} sidecars with its original bytes may remain there."
+        ), file=sys.stderr)
+    if json_out:
+        print(json.dumps({
+            "rollback": rollback_id,
+            "committed": outcome.committed,
+            "missing_projects": [[str(p), str(c)] for p, c in outcome.missing_projects],
+        }, sort_keys=True))
+        return EXIT_OK
+    if outcome.committed:
+        print("Installation was already committed; cleanup finished.")
+        return EXIT_OK
+    print("Unfinished installation rolled back; rerun csk install to review a fresh plan.")
+    print("Empty directories may remain; previous directory modes are not restored "
+          "and may remain more restrictive. Rollback does not widen directory permissions.")
+    return EXIT_OK
+
+
+def _project_alias_error(alias: str) -> tuple[str, str] | None:
+    if not identifiers.is_valid_identifier(alias):
+        return (
+            "project_alias_invalid",
+            f"refusing to add project {terminal_text(alias)!r}: alias must be a portable identifier",
+        )
+    lower = alias.lower()
+    if (
+        lower in _RESERVED_PROJECT_ALIASES
+        or lower.startswith(("proj-", "ses-"))
+        or _UUID_RE.fullmatch(alias) is not None
+    ):
+        return (
+            "project_alias_reserved",
+            f"refusing to add project {terminal_text(alias)!r}: alias is reserved",
+        )
+    return None
+
+
+def _cmd_project_remove(alias: str) -> int:
+    cfg = config.load_config()
+    updated = config.remove_project(cfg, alias)
+    with GlobalLock(cfg.path.parent):
+        config.save_config(updated)
+    print(f"Removed project {terminal_text(alias)}")
+    return EXIT_OK
+
+
 def _cmd_project_add(alias: str, path: Path) -> int:
     from . import skillfile_deprecations
 
+    alias_problem = _project_alias_error(alias)
+    if alias_problem is not None:
+        err_code, err_msg = alias_problem
+        print(f"{err_code}: {err_msg}", file=sys.stderr)
+        return EXIT_USAGE
     cfg = config.load_config()
     home = cfg.path.parent
     try:
@@ -1816,19 +2225,12 @@ def _cmd_project_add(alias: str, path: Path) -> int:
         raise manifest.ManifestError(f"Cannot access project path {path}: {exc}") from exc
     if dispatch.manager_home_inside_root(home, project_root):
         print(
-            f"error: cannot register project {terminal_text(alias)}: the manager home "
+            f"project_path_unsafe: cannot register project {terminal_text(alias)}: the manager home "
             f"{terminal_text(home)} is inside {terminal_text(path)}; use a manager home outside every "
             f"checkout",
             file=sys.stderr,
         )
-        return EXIT_CONFIG
-    if not identifiers.is_valid_identifier(alias):
-        print(
-            f"error: refusing to add project {terminal_text(alias)!r}: "
-            "alias must be a portable identifier",
-            file=sys.stderr,
-        )
-        return EXIT_CONFIG
+        return EXIT_POLICY
     updated = config.add_project(cfg, alias, project_root)
     config.validate_config(updated)
     skillfile_deprecations.check_path(project_root / "Skillfile.json")
@@ -1850,11 +2252,11 @@ def _cmd_project_add(alias: str, path: Path) -> int:
                 )
             except (dispatch.DispatchPublishError, OSError) as exc:
                 print(
-                    f"error: project {terminal_text(alias)} was registered but its dispatch "
+                    f"dispatch_scope_failed: project {terminal_text(alias)} was registered but its dispatch "
                     f"scope failed: {terminal_text(exc)}",
                     file=sys.stderr,
                 )
-                return EXIT_CONFIG
+                return EXIT_IO
             for warning in scope_warnings:
                 print(f"warning: {terminal_text(warning)}", file=sys.stderr)
     print(f"Added project {terminal_text(alias)}: {terminal_text(path)}")
@@ -1870,6 +2272,7 @@ def _cmd_skill_check(args: argparse.Namespace) -> int:
         skill_dir,
         locale_value=args.locale,
         network=bool(getattr(args, "network", False)),
+        check_contacts=True,
     )
     if args.json_output:
         print(json.dumps([skillcheck.issue_to_dict(issue) for issue in issues], ensure_ascii=False, indent=2))
@@ -2211,7 +2614,7 @@ def _cmd_install(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
         ssh_identity=getattr(args, "build_ssh_identity", None),
         ssh_agent=getattr(args, "build_ssh_agent", None),
         ssh_known_hosts=getattr(args, "build_ssh_known_hosts", None),
-        interactive=sys.stdin.isatty() and sys.stdout.isatty(),
+        interactive=not is_non_interactive(args, stdin=sys.stdin, stdout=sys.stdout),
     )
     cfg = _cfg_with_audit_override(cfg, args)
     results = installer.install(cfg, alias=args.alias, options=options)
@@ -2262,7 +2665,7 @@ def _cmd_global_install(cfg: config.GlobalConfig, args: argparse.Namespace) -> i
         ssh_identity=getattr(args, "build_ssh_identity", None),
         ssh_agent=getattr(args, "build_ssh_agent", None),
         ssh_known_hosts=getattr(args, "build_ssh_known_hosts", None),
-        interactive=sys.stdin.isatty() and sys.stdout.isatty(),
+        interactive=not is_non_interactive(args, stdin=sys.stdin, stdout=sys.stdout),
     )
     cfg = _cfg_with_audit_override(cfg, args)
     result = global_install.install(cfg, options=options, only=_global_only(args))

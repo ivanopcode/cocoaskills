@@ -61,7 +61,7 @@ def test_run_native_receipt(tmp_path, role):
     Path(env["CSK_SYSTEM_CONFIG"]).write_text(json.dumps({"schema_version": 2, "locked": ["environments.permissions"],
                                                           "environments": {"permissions": {"dev": "native"}}}))
     row = command(env, "run", "claude_code", "--profile", "dev", "--permissions", "yolo", check=False)
-    assert row.returncode == 2 and "environment_permissions_locked" in row.stderr and not row.stdout
+    assert row.returncode == 3 and "environment_permissions_locked" in row.stderr and not row.stdout
 
 
 # An addressed native queue needs a live binding and a unique new session in the selected Muse registry.

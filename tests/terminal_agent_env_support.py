@@ -23,9 +23,9 @@ def _call(capsys, argv, *, code=0):
     return report
 
 
-def _error(capsys, argv, reason):
-    report = _call(capsys, argv, code=2)
-    assert not report.out and report.err == f"error: {reason}\n"
+def _error(capsys, argv, reason, *, code=2):
+    report = _call(capsys, argv, code=code)
+    assert not report.out and report.err == f"{reason}\n"
 
 
 def _json(capsys, argv, *, code=0):
@@ -67,7 +67,7 @@ def config_case(cmd, tmp, patch, cap, field, value):
         schema = cmd[-1]
         path = _file(tmp, {"schema_version": 2, value: True})
         _error(cap, [*cmd, str(path)], f"{schema}_invalid (additionalProperties)" if schema == "system-config-v2"
-               else f"{schema}_invalid (required)")
+               else f"{schema}_invalid (required)", code=3)
         positive = next((Path(__file__).parent / "fixtures" / "agent_config" / schema).glob("valid*.json"))
         assert not _call(cap, [*cmd, str(positive)]).out
     return True
@@ -78,7 +78,7 @@ def record_case(cmd, tmp, patch, cap, field, value):
     if cmd[:2] == ("project-context", "verify"):
         kind = cmd[-1]
         path = _file(tmp, {"unexpected": value})
-        _error(cap, [*cmd, str(path)], "project_context_invalid: schema")
+        _error(cap, [*cmd, str(path)], "project_context_invalid: schema", code=3)
         with zipfile.ZipFile(DIR / "corpus.zip") as archive:
             rows = json.loads(get(archive, "manifest.json"))["cases"]
             good = next(case for case in rows if case["record"] == kind and not case["expected"])
@@ -93,13 +93,13 @@ def record_case(cmd, tmp, patch, cap, field, value):
     elif cmd == ("verify-policy",):
         facts = {"local_evidence": ["pass"], "centre": "confirmed", "profile_minimums": []}
         path = _file(tmp, {**facts, "centre": value})
-        _error(cap, [*cmd, str(path)], "startup_verification_invalid")
+        _error(cap, [*cmd, str(path)], "startup_verification_invalid", code=3)
         _file(tmp, facts)
         assert _json(cap, [*cmd, str(path)])["launch_authorized"] is False
     elif cmd == ("validate",):
         path = _file(tmp, {"unknown": value})
-        _error(cap, [*cmd, "v1/manager-config-v2.schema.json", str(path)], "environment_document_invalid")
-        _error(cap, [*cmd, value, str(path)], "environment_schema_unknown")
+        _error(cap, [*cmd, "v1/manager-config-v2.schema.json", str(path)], "environment_document_invalid", code=3)
+        _error(cap, [*cmd, value, str(path)], "environment_schema_unknown", code=2)
     elif cmd[0] == "posture":
         evidence = dict(OBSERVED["default-yolo"]["context"])
         path = _file(tmp, evidence)
@@ -107,7 +107,7 @@ def record_case(cmd, tmp, patch, cap, field, value):
             body = tmp / "record"
             body.write_bytes(pinned("default-yolo.ccj"))
             argv = [*cmd, str(body), "--evidence", str(path)]
-            _error(cap, [*argv, "--sha256", value], "posture_digest_mismatch")
+            _error(cap, [*argv, "--sha256", value], "posture_digest_mismatch", code=3)
             assert _json(cap, argv)["relations_verified"] is True
         else:
             evidence["qualification"] = {**evidence["qualification"], "policy_free_suffixes": [[value]]}
@@ -117,7 +117,7 @@ def record_case(cmd, tmp, patch, cap, field, value):
                 patch.setattr(sys.stdout, "isatty", lambda: True)
             if any(ord(ch) < 32 or 0x7f <= ord(ch) <= 0x9f for ch in value):
                 # The closed record grammar refuses C0/C1 before either output path.
-                _error(cap, argv, "posture_invalid")
+                _error(cap, argv, "posture_invalid", code=3)
             elif field == "terminal":
                 assert _json(cap, argv)["native_suffix"]["argv"] == [value]
             else:
@@ -135,7 +135,7 @@ def claude_case(cmd, tmp, patch, cap, field, value):
         assert _json(cap, [*cmd, value]) == {"source": "machine", "environment": value, "state": "absent"}
     else:
         path = _file(tmp, {"BASH_MAX_OUTPUT_LENGTH": value})
-        _error(cap, [*cmd, str(path)], "claude_env_value_not_integer: extensions.claude_env")
+        _error(cap, [*cmd, str(path)], "claude_env_value_not_integer: extensions.claude_env", code=3)
         assert not (root / "config.json").exists()
         _file(tmp, {"BASH_MAX_OUTPUT_LENGTH": "256"})
         assert not _call(cap, [*cmd, str(path)]).out
@@ -201,7 +201,10 @@ def origin_case(cmd, tmp, patch, cap, field, value):
         assert (actual, profile, env) == (root, "fixture", cmd[-1])
         raise OSError(value)
     patch.setattr(agent_env, "_profile", unreadable)
-    _error(cap, [*cmd, *extra], terminal_text(value) if os.name == "posix" else "environment_provisioning_origin_invalid")
+    if os.name == "posix":
+        _error(cap, [*cmd, *extra], f"io_error: {terminal_text(value)}", code=1)
+    else:
+        _error(cap, [*cmd, *extra], "environment_provisioning_origin_invalid", code=3)
     assert not list(root.iterdir())
     return True
 
@@ -220,6 +223,8 @@ def environment_case(cmd, tmp, patch, cap, field, value):
             argv += ["--format", "json"]
     elif cmd[0] == "status":
         argv = [*cmd, value, "--json"]
+    elif cmd[0] == "repair":
+        argv = [*cmd, "--harness", "pi", "--profile", "fixture"]
     else:
         argv = [*cmd, "pi", "--profile", "fixture"]
     if os.name != "posix":
@@ -245,12 +250,18 @@ def environment_case(cmd, tmp, patch, cap, field, value):
     elif cmd[0] == "status":
         rows = _json(cap, argv)
         assert rows[0]["environment"] == value and rows[0]["current"] is False
+    elif cmd[0] == "repair":
+        def unreadable_repair(actual, env, profile, **kwargs):
+            assert (actual, env, profile) == (root, "pi", "fixture")
+            raise OSError(value)
+        patch.setattr(agent_env, "resolve_environment", unreadable_repair)
+        _error(cap, argv, f"io_error: {terminal_text(value)}", code=1)
     else:
         def unreadable(actual, profile, env):
             assert (actual, profile, env) == (root, "fixture", "pi")
             raise OSError(value)
         patch.setattr(agent_env, "_profile", unreadable)
-        _error(cap, argv, terminal_text(value))
+        _error(cap, argv, f"io_error: {terminal_text(value)}", code=1)
     if field == "json-tty":
         assert _json(cap, argv) == fragment
     elif field == "json-pipe":
@@ -323,7 +334,7 @@ ENV_COVERAGE = {
     **_cases(origin_case, [("origin", op, e) for op in ("inspect", "adopt") for e in _ORIGINS], ("store-error",)),
     **_cases(environment_case, [("resolve",)], ("shell", "env", "json-tty", "json-pipe")),
     **_cases(environment_case, [("materialize",)], ("data", "json-tty", "json-pipe")),
-    **_cases(environment_case, [("status",), ("unmanage",), ("backups", "scrub")], ("data",)),
+    **_cases(environment_case, [("status",), ("repair",), ("unmanage",), ("backups", "scrub")], ("data",)),
     **_cases(trust_case, [("trust", op) for op in ("add", "list", "remove", "unbind")] +
              [("trust", "policy", op) for op in ("verify", "enroll")], ("policy",)),
 }

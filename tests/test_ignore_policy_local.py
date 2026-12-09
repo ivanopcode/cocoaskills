@@ -185,7 +185,7 @@ def test_init_never_writes_deprecated(policy, capsys):
     root, _ = policy
     write_skillfile(root, {'schema_version': 2, 'ignore_mode': 'exclude', 'skills': []})
     before = files(root)
-    assert cli.main(['init', str(root), '--no-interactive']) == 2
+    assert cli.main(['init', str(root), '--no-interactive']) == cli.EXIT_POLICY
     assert 'skillfile_deprecated_form' in capsys.readouterr().err
     assert files(root) == before
     (root / 'Skillfile.json').unlink()
@@ -267,12 +267,12 @@ def test_cli_add_writer_gate(policy, skills_root, monkeypatch, capsys):
     config.save_config(make_config(home, skills_root, root))
     write_skillfile(root, {'schema_version': 2, 'ignore_mode': 'exclude', 'skills': []})
     before = files(root)
-    assert cli.main(['add', 'demo', '--tag', 'v1', '--project', str(root)]) == 2
+    assert cli.main(['add', 'demo', '--tag', 'v1', '--project', str(root)]) == cli.EXIT_POLICY
     assert 'skillfile_deprecated_form' in capsys.readouterr().err
     assert files(root) == before
     switch(root, home, 'exclude')
     migrated = files(root)
-    assert cli.main(['add', 'demo', '--tag', 'v1', '--project', str(root)]) == 2
+    assert cli.main(['add', 'demo', '--tag', 'v1', '--project', str(root)]) == cli.EXIT_POLICY
     assert 'edit the source selectors' in capsys.readouterr().err
     assert files(root) == migrated
 

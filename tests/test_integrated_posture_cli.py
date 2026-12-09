@@ -143,7 +143,7 @@ def test_empty_source_allowlist_precedes_mutation(tmp_path, monkeypatch, capsys,
     # A hardened install/update must fail before validation creates the skills root or a mutation lock.
     path = machine(tmp_path, monkeypatch, security_posture="hardened")
     before = path.read_bytes()
-    assert cli.main([*prefix, verb]) == 2
+    assert cli.main([*prefix, verb]) == cli.EXIT_POLICY
     assert "source_allowlist_empty" in capsys.readouterr().err
     assert list(path.parent.iterdir()) == [path] and path.read_bytes() == before
 
@@ -203,7 +203,7 @@ def test_config_show_reports_invalid_system_policy(tmp_path, monkeypatch, capsys
     system = tmp_path / "system.json"
     system.write_text("broken system policy")
     before = path.read_bytes()
-    assert cli.main(["config", "show"]) == 2
+    assert cli.main(["config", "show"]) == cli.EXIT_POLICY
     output = capsys.readouterr()
     assert "Malformed JSON in system config" in output.err and "security_posture_permissive" not in output.err
     assert path.read_bytes() == before

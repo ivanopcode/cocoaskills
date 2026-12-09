@@ -4,9 +4,13 @@ on:
   pull_request:
     paths:
       - ".github/workflows/colab-profile.yml"
+      - "src/csk/agent_contacts.py"
+      - "src/csk/agent_profiles.py"
       - "src/csk/agent_profiles_graph.py"
       - "src/csk/agent_profiles_commands.py"
       - "src/csk/agent_tool_catalog.py"
+      - "src/csk/agent_cli.py"
+      - "src/csk/cli.py"
   workflow_dispatch:
     inputs:
       use_latest_tag:

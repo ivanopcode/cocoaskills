@@ -149,7 +149,7 @@ def test_legacy_writer_refusal(project_cli, capsys, legacy):
         data.pop("ignore_mode")
         (root / "Skillfile.json").write_text(json.dumps(data))
     before = _snapshot(root, home)
-    assert cli.main(["remove", "missing", "--project", str(root)]) == 2
+    assert cli.main(["remove", "missing", "--project", str(root)]) == cli.EXIT_POLICY
     error = capsys.readouterr().err
     assert "skillfile_deprecated_form" in error
     if legacy != "ignore_mode":
@@ -413,7 +413,7 @@ def test_normal_writer_commands(project_cli, capsys, command):
     declare(declaration(["claude_code", "cursor"]))
     args = [command, str(root)] if command != "update" else [command]
     before = _snapshot(root, home)
-    assert cli.main(args) == 2
+    assert cli.main(args) == cli.EXIT_POLICY
     assert "skillfile_deprecated_form" in capsys.readouterr().err
     assert _snapshot(root, home) == before
     declare(declaration(["claude_code"]))

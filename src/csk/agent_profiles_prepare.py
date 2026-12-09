@@ -13,6 +13,7 @@ from .agent_env_origin import origin
 from .agent_profiles import _list, _locations, _registration, load_profile
 from .agent_profiles_graph import declaration
 from .agent_profiles_store import ProfileError
+from .exit_codes import is_non_interactive
 from .identifiers import is_valid_identifier
 
 
@@ -39,8 +40,7 @@ def prepare(home: Path, args: Any) -> int:
     from .agent_profiles import _load_config, _publish
     from .locking import ManagerHomeLock
     cfg = _load_config(home)
-    interactive = (not args.non_interactive and sys.stdin.isatty() and sys.stdout.isatty()
-                   and not {"CI", "CSK_HEADLESS", "GITHUB_ACTIONS"}.intersection(os.environ))
+    interactive = not is_non_interactive(args, stdin=sys.stdin, stdout=sys.stdout)
     operand = args.source_or_name
     try:
         regs, _, _ = _locations(home)

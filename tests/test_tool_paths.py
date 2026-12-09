@@ -389,5 +389,5 @@ def test_cli_reports_missing_git(tmp_path, monkeypatch, resolver, capsys):
     from csk import cli
 
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert cli.main(["init", str(tmp_path)]) == cli.EXIT_CONFIG
+    assert cli.main(["init", str(tmp_path)]) == cli.EXIT_IO
     assert "git executable not found" in capsys.readouterr().err

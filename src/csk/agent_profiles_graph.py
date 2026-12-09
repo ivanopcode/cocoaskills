@@ -210,7 +210,13 @@ def audit_package(p: Package, cfg: config.GlobalConfig) -> skillspec.SkillSpec |
                 raise ProfileError("manifest_invalid") from exc
             caps = spec.capabilities
             from .agent_contacts import strict_skill_contacts
-            strict_skill_contacts(p.files, caps, p.member["name"])
+            strict_skill_contacts(
+                p.files,
+                caps,
+                p.member["name"],
+                spec=spec,
+                executables=p.executables or (),
+            )
             if spec.build_repositories or any(dep.type != "system" for dep in spec.dependencies.values()):
                 raise ProfileError("profile_skill_runtime_unavailable")
         findings = detectors.detect_snapshot(root, caps)

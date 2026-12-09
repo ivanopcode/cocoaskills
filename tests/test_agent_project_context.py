@@ -34,7 +34,7 @@ def test_leaf_records(tmp_path, capsys):
             reason = case["expected"]
             if reason:
                 expected = reason["code"] + ": " + reason["gate"]
-                if rc != 2 or expected not in out.err:
+                if rc != cli.EXIT_POLICY or expected not in out.err:
                     failed.append((case["name"], expected, rc, out.err))
             elif rc or json.loads(out.out) != {"record_sha256":case["record_sha256"],"launch_admitted":False}:
                 failed.append((case["name"], "valid", rc, out.err))
@@ -52,7 +52,7 @@ def test_leaf_modes(tmp_path, capsys):
         out = capsys.readouterr()
         expected = case["expected"]
         if expected["code"]:
-            assert rc == 2 and expected["code"] in out.err, case["name"]
+            assert rc == cli.EXIT_POLICY and expected["code"] in out.err, case["name"]
         else:
             assert rc == 0 and json.loads(out.out) == expected, case["name"]
 

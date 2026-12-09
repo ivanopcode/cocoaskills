@@ -51,7 +51,7 @@ def test_project_registration_refuses_unresolvable_path(tmp_path, monkeypatch, c
     except OSError:
         pytest.skip("directory symlink creation requires host support")
     monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
-    assert cli.main(["project", "add", "app", str(loop)]) == cli.EXIT_CONFIG
+    assert cli.main(["project", "add", "app", str(loop)]) == cli.EXIT_POLICY
     error = capsys.readouterr().err
     assert "Cannot access project path" in error and str(loop) in error
     assert cfg.path.read_bytes() == before and loop.readlink() == Path(loop.name)
@@ -251,7 +251,7 @@ def test_all_retains_success_for_a_later_invalid_git_ref(tmp_path, monkeypatch, 
     assert "absent" in data["errors"][0]
     # The same direct single-scope failure still uses its existing stderr/exit contract.
     flags = ["another"] if bad_scope == "project" else ["--global"]
-    assert cli.main(["audit", *flags, "--json"]) == cli.EXIT_CONFIG
+    assert cli.main(["audit", *flags, "--json"]) == cli.EXIT_IO
     direct = capsys.readouterr()
     assert direct.out == "" and "absent" in direct.err
 
@@ -298,8 +298,8 @@ def test_hybrid_add_resolves_bare_relative_targets_in_calling_directory(tmp_path
 
     with monkeypatch.context() as denied_target:
         denied_target.setattr(Path, "resolve", denied)
-        assert cli.main(["hybrid", "add", "demo", "--tag", "v2", "--target", "blocked/target"]) == cli.EXIT_CONFIG
+        assert cli.main(["hybrid", "add", "demo", "--tag", "v2", "--target", "blocked/target"]) == cli.EXIT_POLICY
     assert manifest_path.read_bytes() == before
 
-    assert cli.main(["hybrid", "add", "demo", "--tag", "v2", "--target", ""]) == cli.EXIT_CONFIG
+    assert cli.main(["hybrid", "add", "demo", "--tag", "v2", "--target", ""]) == cli.EXIT_POLICY
     assert manifest_path.read_bytes() == before

@@ -47,7 +47,7 @@ def test_init_install_mcp_ignores(project_cli, capsys):
     root, home, _ = project_cli
     before = _snapshot(root, home)
     command = ["init", str(root), "--alias", "app", "--agents", ",".join(AGENTS), "--no-interactive"]
-    assert cli.main(command) == 2
+    assert cli.main(command) == cli.EXIT_POLICY
     assert "skillfile_deprecated_form" in capsys.readouterr().err
     assert _snapshot(root, home) == before
     data = json.loads((root / "Skillfile.json").read_text())

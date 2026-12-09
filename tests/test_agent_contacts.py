@@ -76,7 +76,7 @@ def test_contact_vectors(manager,tmp_path,monkeypatch,capsys,row,entry):
             assert before == {p.name: p.read_bytes() for p in legacy.iterdir()}
         return
     if canary or findings:
-        assert rc==2 and "profile_audit_blocked" in report.err,report.err
+        assert rc==cli.EXIT_POLICY and "profile_audit_blocked" in report.err,report.err
         assert not reg.exists()
         if findings:
             for item in findings:
@@ -98,7 +98,7 @@ def test_contact_vectors(manager,tmp_path,monkeypatch,capsys,row,entry):
 def test_migration_missing_marker(manager,capsys):
     legacy=legacy_marker(manager)
     (legacy/".csk-install.json").unlink()
-    assert cli.main(["profile","list"])==2
+    assert cli.main(["profile","list"])==(cli.EXIT_POLICY if os.name == "posix" else cli.EXIT_USAGE)
     expected = "environment_import_lossy" if os.name == "posix" else "environment_platform_unsupported"
     assert expected in capsys.readouterr().err
     assert not (manager/"environments/profiles/default.json").exists()
@@ -130,7 +130,7 @@ def test_first_profile_use(manager,tmp_path,monkeypatch,capsys):
 def test_legacy_untouched_when_runtime_missing(manager,tmp_path,monkeypatch,capsys):
     legacy=legacy_marker(manager)
     monkeypatch.setenv("PATH",str(tmp_path/"no-tools"))
-    assert cli.main(["profile","install",str(package(tmp_path/"new")),"--use"])==2
+    assert cli.main(["profile","install",str(package(tmp_path/"new")),"--use"])==(cli.EXIT_IO if os.name == "posix" else cli.EXIT_USAGE)
     expected = "adapter_runtime_missing" if os.name == "posix" else "environment_platform_unsupported"
     assert expected in capsys.readouterr().err
     assert not (manager/"environments/profiles/default.json").exists()

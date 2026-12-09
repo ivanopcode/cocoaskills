@@ -587,7 +587,7 @@ def test_audit_backend_git_auth_boundary(tmp_path, monkeypatch, capsys, mode, ki
 
     with monkeypatch.context() as transport_patch:
         transport_patch.setattr(subprocess, "run", observe_transport)
-        assert cli.main(["audit", "app", "--json"]) == cli.EXIT_CONFIG
+        assert cli.main(["audit", "app", "--json"]) == (cli.EXIT_POLICY if mode == "missing-repo" else cli.EXIT_IO)
     capsys.readouterr()
     observed = json.loads(capture.read_text(encoding="utf-8"))
     assert observed["auth"] == auth

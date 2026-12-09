@@ -304,7 +304,7 @@ def test_canonical_chmod0_trust_dir_refuses_csk_audit(
     finally:
         store_dirs[0].chmod(0o700)
     captured = capsys.readouterr()
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert audit_trust.CODE_TRUST_UNREADABLE in captured.err
 
 
@@ -810,7 +810,7 @@ def test_init_stat_refuses(monkeypatch, tmp_path, capsys, err):
     ) as firings:
         code = cli.main(["init", str(target)])
     assert firings == [err]
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert f"cannot access target path {target}" in capsys.readouterr().err
 
 
@@ -822,7 +822,7 @@ def test_init_absence_reports_does_not_exist(tmp_path, capsys, shape):
     target = tmp_path / "project"
     if shape == "file":
         target.write_text("x", encoding="utf-8")
-    assert cli.main(["init", str(target)]) == cli.EXIT_CONFIG
+    assert cli.main(["init", str(target)]) == cli.EXIT_POLICY
     assert f"target path does not exist: {target.resolve()}" in capsys.readouterr().err
 
 
@@ -836,8 +836,8 @@ def test_init_symlink_loop_is_structured_refusal(tmp_path, capsys):
         second.symlink_to(first)
     except OSError as exc:
         pytest.skip(f"symlinks unavailable: {exc}")
-    assert cli.main(["init", str(first)]) == cli.EXIT_CONFIG
-    assert capsys.readouterr().err.startswith("error: ")
+    assert cli.main(["init", str(first)]) == cli.EXIT_POLICY
+    assert capsys.readouterr().err.startswith("manifest_invalid: ")
 
 
 @_covers('csk.cli', '_cmd_config_show', 'read_bytes')
@@ -938,7 +938,7 @@ def test_parent_manifest_stat_refuses(monkeypatch, tmp_path, capsys, err):
     ) as firings:
         code = cli.main(["init", str(target)])
     assert firings == [err]
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot inspect" in capsys.readouterr().err
 
 
@@ -967,7 +967,7 @@ def test_configured_resolution_stat_refuses(
     ) as firings:
         code = cli.main(["project", "resolve", "app"])
     assert firings == [err]
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot access project path" in capsys.readouterr().err
 
 

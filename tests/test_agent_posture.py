@@ -60,7 +60,8 @@ def test_paired_posture(pair, tmp_path, capsys):
             assert status == 0
             assert json.loads(report.out)["launch_admitted"] is False
         else:
-            assert status == 2 and pair[direction]["expected"] in report.err
+            expected_code = cli.EXIT_DRIFT if pair[direction]["expected"] == "posture_binding_stale" else cli.EXIT_POLICY
+            assert status == expected_code and pair[direction]["expected"] in report.err
 
 
 # Resolving the default control yields the normative CCJ bytes and exact digest.
@@ -86,7 +87,7 @@ def test_noncanonical_posture(change, tmp_path, capsys):
     evidence = tmp_path / "evidence"
     evidence.write_text(json.dumps(OBSERVED["default-yolo"]["context"]))
     data.write_bytes(change(pinned("default-yolo.ccj")))
-    assert cli.main(["env","posture","verify",str(data),"--evidence",str(evidence)]) == 2
+    assert cli.main(["env","posture","verify",str(data),"--evidence",str(evidence)]) == cli.EXIT_POLICY
     assert "posture_invalid" in capsys.readouterr().err
 
 
@@ -99,7 +100,7 @@ def test_synthetic_never_starts(tmp_path, monkeypatch, capsys):
     args = ["run","codex_cli","--effective-posture",str(path)]
     for suffix, reason in (([], "posture_unqualified"), (["--no-tools"], "posture_downgrade"),
                            (["--", "changed"], "posture_suffix_changed")):
-        assert cli.main(args + suffix) == 2
+        assert cli.main(args + suffix) == (cli.EXIT_POLICY if os.name == "posix" else cli.EXIT_USAGE)
         expected = reason if os.name == "posix" else "environment_platform_unsupported"
         assert expected in capsys.readouterr().err
         assert not target.exists()

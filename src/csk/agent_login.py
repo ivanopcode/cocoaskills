@@ -15,14 +15,15 @@ from .agent_env import _settings, _profile, _ownership, _state, home_lease, mana
 from .agent_env_origin import origin
 from .agent_env_adapters import ADAPTERS, credential_policy, login_readiness
 from . import config
+from .exit_codes import EXIT_USAGE, is_non_interactive
 
 LOGIN = {"claude_code": ["auth", "login"], "codex_cli": ["login"], "muse": ["login"]}
 
 
-def login(root: Path, env_id: str, profile: str | None = None) -> int:
-    if not (sys.stdin.isatty() and sys.stdout.isatty()) or {"CI", "GITHUB_ACTIONS"}.intersection(os.environ):
+def login(root: Path, env_id: str, profile: str | None = None, *, non_interactive: bool = False) -> int:
+    if non_interactive or is_non_interactive(stdin=sys.stdin, stdout=sys.stdout):
         print("environment_login_interactive_required", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
     if env_id not in LOGIN:
         raise ValueError("environment_login_unsupported")
     fragment = resolve_environment(root, env_id, profile)
@@ -69,11 +70,17 @@ def login(root: Path, env_id: str, profile: str | None = None) -> int:
 
 def command(args: argparse.Namespace) -> int:
     try:
-        return login(config.config_path().parent, args.env_id, args.profile)
+        return login(
+            config.config_path().parent,
+            args.env_id,
+            args.profile,
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+        )
     except (ValueError, config.ConfigError) as exc:
-        from .terminal import terminal_text
-        print(terminal_text(exc), file=sys.stderr)
-        return 1
+        from .exit_codes import classify_exception, format_error_line
+        code, default_code = classify_exception(exc)
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return code
 
 
 def register_login(commands: Any) -> None:

@@ -19,7 +19,7 @@ def test_machine_wire(fixture, capsys):
     assert hashlib.sha256(fixture.read_bytes()).hexdigest() == json.loads((FIXTURES / "SHA256.json").read_bytes())[relative]
     code = cli.main(["env", "config", "validate", fixture.parent.name, str(fixture)])
     if fixture.name.startswith("invalid"):
-        assert code == 2
+        assert code == cli.EXIT_POLICY
         assert fixture.parent.name + "_invalid" in capsys.readouterr().err
     else:
         assert code == 0
@@ -33,7 +33,7 @@ def test_machine_migration(tmp_path, monkeypatch):
     monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "system"))
     raw = b'{"projects":{}, "skills_root":"/tmp/skills","schema_version":1, "git":{}}\n'
     path.write_bytes(raw)
-    assert cli.main(["env", "config", "set", "forms", 'false']) == 2
+    assert cli.main(["env", "config", "set", "forms", 'false']) == cli.EXIT_POLICY
     assert path.read_bytes() == raw and not path.with_suffix(".json.schema-1.bak").exists()
     assert cli.main(["env", "config", "set", "backup_retention", "0"]) == 0
     assert path.with_suffix(".json.schema-1.bak").read_bytes() == raw

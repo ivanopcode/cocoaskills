@@ -260,7 +260,7 @@ def test_compiled_profile_rejects_source_as_toolchain(manager, compiled_profile_
     monkeypatch.delenv("GOROOT", raising=False)
     monkeypatch.setenv("CSK_GO", str(launcher))
     monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
-    assert cli.main(["profile", "install", str(compiled_profile_source)]) == 2
+    assert cli.main(["profile", "install", str(compiled_profile_source)]) == cli.EXIT_POLICY
     assert "untrusted_go_executable selected Go executable is under a repository or project-managed root" in capsys.readouterr().err
     assert not (manager / "environments/profiles/sample.json").exists()
 
@@ -294,14 +294,14 @@ def test_profile_go_uses_manager_selection(manager, compiled_profile_source, tmp
     monkeypatch.setattr(go_provision, "_download", download)
     args = ["profile", "install", str(compiled_profile_source)]
     monkeypatch.setenv("CSK_NO_AUTO_TOOLCHAIN", "1")
-    assert cli.main(args) == 2
+    assert cli.main(args) == cli.EXIT_IO
     assert "go_toolchain_missing" in capsys.readouterr().err
     assert not (manager / "tools").exists()
     assert not downloads and not witness.exists()
 
     # A verified archive with a non-Go fixture launcher is published once but cannot register a command.
     monkeypatch.delenv("CSK_NO_AUTO_TOOLCHAIN")
-    assert cli.main(args) == 2
+    assert cli.main(args) == cli.EXIT_POLICY
     assert "untrusted_go_executable selected Go launcher is a wrapper" in capsys.readouterr().err
     sealed, managed = go_provision.select(manager, allow_download=False)
     assert managed and sealed.read_bytes() == b"offline launcher\n"
@@ -354,7 +354,7 @@ def test_composition_and_system_delta(manager, tmp_path, capsys, monkeypatch):
         def refuse(*args, **kwargs):
             raise profiles.ProfileError("config_backup_conflict")
         scoped.setattr(agent_config, "plan_knob", refuse)
-        assert cli.main(["profile", "compose", "add", "sample", str(over)]) == 2
+        assert cli.main(["profile", "compose", "add", "sample", str(over)]) == cli.EXIT_POLICY
     assert profiles.load_profile(manager, "sample")["pin"] == old["pin"]
     capsys.readouterr()
     (src / "context/system.md").write_text("Changed system module.\n")

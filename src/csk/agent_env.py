@@ -17,7 +17,20 @@ from pathlib import Path
 from typing import Any
 
 from . import config, protocol_json
-from .agent_env_adapters import ADAPTERS, PROMPT_CHANNELS, credential_policy, file_metadata as file_metadata, home_env, login_readiness, mcp_file, tree_hash, wire, write_wire_json
+from .agent_env_adapters import (
+    ADAPTERS,
+    HARNESS_ALIASES,
+    PROMPT_CHANNELS,
+    credential_policy,
+    file_metadata as file_metadata,
+    home_env,
+    login_readiness,
+    mcp_file,
+    resolve_harness_id,
+    tree_hash,
+    wire,
+    write_wire_json,
+)
 from .agent_env_surfaces import SKILLS_ONLY, root_files, skills as skill_files, no_collisions
 from .identifiers import is_valid_identifier, is_valid_portable_path
 from .terminal import shell_word, terminal_text
@@ -476,7 +489,8 @@ def preflight_environment(csk_home: Path, env_id: str, profile: str | None, *, r
 
 
 def resolve_environment(csk_home: Path, env_id: str, profile: str | None = None, *, repair: bool = False,
-                        preserve_lock: bool = False, locked: ManagerHomeLock | bool = False, takeover: bool = False) -> dict[str, Any]:
+                        preserve_lock: bool = False, locked: ManagerHomeLock | bool = False, takeover: bool = False,
+                        record_lapse: bool = True, cwd: Path | None = None) -> dict[str, Any]:
     _platform(env_id)
     if preserve_lock and not repair or takeover and not repair:
         raise ValueError("usage")
@@ -484,7 +498,13 @@ def resolve_environment(csk_home: Path, env_id: str, profile: str | None = None,
     from .agent_env_migration import selected, migrate
     legacy = selected(csk_home, env_id, profile)
     from .agent_env_trust import check_grants
-    check_grants(csk_home, env_id, Path.cwd(), lock=locked if isinstance(locked, ManagerHomeLock) else None)
+    check_grants(
+        csk_home,
+        env_id,
+        cwd or Path.cwd(),
+        lock=locked if isinstance(locked, ManagerHomeLock) else None,
+        record_lapse=record_lapse,
+    )
     if legacy:
         hint = f"csk env resolve {env_id} --profile {legacy[0]} --repair"
         if preserve_lock:
@@ -799,12 +819,32 @@ def _scrub(root: Path, env_id: str, profile: str, days: int) -> int:
     return count
 
 
+def _select_env_id(args: argparse.Namespace, *, required: bool = True, strict: bool = True) -> str:
+    positional: str | None = getattr(args, "env_id", None)
+    flag_harness: str | None = getattr(args, "harness", None)
+    raw: str | None
+    if positional and flag_harness:
+        if HARNESS_ALIASES.get(positional, positional) != HARNESS_ALIASES.get(flag_harness, flag_harness):
+            raise ValueError("usage")
+        raw = flag_harness
+    else:
+        raw = flag_harness or positional
+    if not raw:
+        if required:
+            raise ValueError("usage")
+        return ""
+    if strict:
+        return resolve_harness_id(raw)
+    return HARNESS_ALIASES.get(raw, raw)
+
+
 def _action(args: argparse.Namespace) -> int:
     import json
     if os.name != "posix":
         raise ValueError("environment_platform_unsupported")
     root = config.config_path().parent
-    env_id: str = getattr(args, "env_id", "") or ""
+    raw_env_id: str = getattr(args, "env_id", "") or ""
+    env_id = HARNESS_ALIASES.get(raw_env_id, raw_env_id) if raw_env_id else ""
     if args.env_action == "resolve":
         if args.dry_run:
             if not args.repair or args.takeover:
@@ -822,7 +862,7 @@ def _action(args: argparse.Namespace) -> int:
         if env_id == "codex_cli":
             from .agent_env_seeds import report_seed, seed_status
             name = fragment["profile"]["name"]
-            marker, _ = _ownership(root, managed_home(root,env_id,name), _state(root,name,env_id), False)
+            marker, _ = _ownership(root, managed_home(root, env_id, name), _state(root, name, env_id), False)
             if not marker or marker["profile"]["lock_sha256"] != fragment["profile"]["lock_sha256"]:
                 raise ValueError("environment_home_stale")
             report_seed(seed_status(marker))
@@ -840,11 +880,44 @@ def _action(args: argparse.Namespace) -> int:
                 command_path = verify_command_root(root, fragment)
                 exports.append("export PATH=" + shell_word(str(command_path)) + ':"$PATH"')
             print("\n".join(exports))
+    elif args.env_action == "repair":
+        selected_env = _select_env_id(args, required=False, strict=True)
+        cfg = config.load_config(quiet=True)
+        targets = [selected_env] if selected_env else ([e for e in cfg.default_agents if e in ADAPTERS] or ["claude_code"])
+        results: list[dict[str, Any]] = []
+        for target_env in targets:
+            if args.dry_run:
+                from .agent_env_store import store_plan
+                pending = store_plan(root, target_env, args.profile, repair=True, dry=True)
+                if pending:
+                    state_label = "would-rebuild-untrusted-store"
+                else:
+                    _, changes = _plan(root, target_env, args.profile, repair=True)
+                    state_label = "would-repair-home" if changes else "current"
+                results.append({"environment": target_env, "status": state_label, "dry_run": True})
+            else:
+                fragment = resolve_environment(
+                    root, target_env, args.profile,
+                    repair=True, preserve_lock=args.preserve_lock, takeover=args.takeover,
+                )
+                results.append({
+                    "environment": target_env,
+                    "profile": fragment["profile"]["name"],
+                    "status": "repaired",
+                    "dry_run": False,
+                })
+        if args.json:
+            print(json.dumps(results[0] if selected_env else results, sort_keys=True))
+        else:
+            for item in results:
+                print(f"{terminal_text(item['environment'])}: {terminal_text(item['status'])}")
+        return 0
     elif args.env_action == "materialize":
+        target_env = _select_env_id(args, required=True, strict=True)
         from .agent_env_snapshot import snapshot
         if args.manifest_only and args.format != "json":
             raise ValueError("usage")
-        payload = snapshot(root, env_id, args.profile, args.into)
+        payload = snapshot(root, target_env, args.profile, args.into)
         if args.format == "json":
             write_wire_json(payload)
         else:
@@ -856,8 +929,10 @@ def _action(args: argparse.Namespace) -> int:
                 _publish(root, held, retire(root, binding_id=args.binding_id))
             return 0
         from .agent_env_trust import trust_action
+        args.env_id = HARNESS_ALIASES.get(args.env_id, args.env_id)
         print(json.dumps(trust_action(root, args)))
     elif args.env_action == "status":
+        env_id = _select_env_id(args, required=False, strict=False)
         from . import status
         cfg = config.load_config(quiet=True)
         status.warn_permissive_posture(cfg)
@@ -926,10 +1001,59 @@ def _action(args: argparse.Namespace) -> int:
     return 0
 
 
+def _suppress_advanced_help(commands: Any, visible: set[str]) -> None:
+    actions = getattr(commands, "_choices_actions", None)
+    if isinstance(actions, list):
+        actions[:] = [a for a in actions if getattr(a, "dest", None) in visible]
+
+
 def register_env(subparsers: Any) -> None:
     from .agent_config import register_config
-    group = subparsers.add_parser("env", help="Manage agent homes and resolve launch fragments")
-    commands = group.add_subparsers(dest="env_action", required=True)
+    group = subparsers.add_parser(
+        "env",
+        help="Inspect, materialize, and repair managed agent homes",
+        epilog=(
+            "Primary commands: status, materialize, repair.\n"
+            "Legacy/advanced commands remain available: resolve, unmanage, origin, lease, login, "
+            "credential, posture, project-context, validate, verify-policy, backups, trust, config."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    commands = group.add_subparsers(
+        dest="env_action",
+        required=True,
+        metavar="{status,materialize,repair}",
+    )
+    # Primary minimal surface
+    st = commands.add_parser("status", help="Show read-only status of managed agent homes")
+    st.add_argument("env_id", nargs="?", metavar="HARNESS")
+    st.add_argument("--harness", choices=sorted(HARNESS_ALIASES), help="Target agent harness")
+    st.add_argument("--profile")
+    st.add_argument("--json", action="store_true")
+    st.add_argument("--check", action="store_true")
+    st.set_defaults(agent_handler=_action)
+
+    mat = commands.add_parser("materialize", help="Export a portable verified environment snapshot")
+    mat.add_argument("env_id", nargs="?", metavar="HARNESS")
+    mat.add_argument("--harness", choices=sorted(HARNESS_ALIASES), help="Target agent harness")
+    mat.add_argument("--profile")
+    dest = mat.add_mutually_exclusive_group(required=True)
+    dest.add_argument("--into", type=Path)
+    dest.add_argument("--manifest-only", action="store_true")
+    mat.add_argument("--format", choices=["json"])
+    mat.set_defaults(agent_handler=_action)
+
+    rep = commands.add_parser("repair", help="Explicitly repair stale or drifted managed agent homes")
+    rep.add_argument("env_id", nargs="?", metavar="HARNESS")
+    rep.add_argument("--harness", choices=sorted(HARNESS_ALIASES), help="Target agent harness")
+    rep.add_argument("--profile")
+    rep.add_argument("--dry-run", action="store_true", help="Plan repair without writing")
+    rep.add_argument("--preserve-lock", action="store_true")
+    rep.add_argument("--takeover", action="store_true")
+    rep.add_argument("--json", action="store_true")
+    rep.set_defaults(agent_handler=_action)
+
+    # Legacy / advanced subcommands kept functional, suppressed from primary help
     register_config(commands)
     from .agent_env_origin import register_origin
     register_origin(commands)
@@ -947,10 +1071,10 @@ def register_env(subparsers: Any) -> None:
     from .agent_env_validation import register_validate
     register_validate(commands)
     from .agent_env_store import inspect_policy
-    verify = commands.add_parser("verify-policy", help="Evaluate startup policy against a supplied evidence document")
+    verify = commands.add_parser("verify-policy")
     verify.add_argument("file", type=Path)
     verify.set_defaults(agent_handler=inspect_policy)
-    for name in ("resolve", "status", "materialize", "unmanage", "backups", "trust"):
+    for name in ("resolve", "unmanage", "backups", "trust"):
         cmd = commands.add_parser(name)
         if name == "backups":
             cmd = cmd.add_subparsers(required=True).add_parser("scrub")
@@ -971,7 +1095,7 @@ def register_env(subparsers: Any) -> None:
                     sub.add_argument("--reason", required=True)
                 sub.set_defaults(agent_handler=_action)
             continue
-        cmd.add_argument("env_id", **({"nargs": "?"} if name == "status" else {}))
+        cmd.add_argument("env_id")
         cmd.add_argument("--profile")
         cmd.set_defaults(agent_handler=_action)
         if name == "resolve":
@@ -981,13 +1105,6 @@ def register_env(subparsers: Any) -> None:
             cmd.add_argument("--takeover", action="store_true")
             cmd.add_argument("--format", choices=("json", "env", "shell"), default="json",
                              help="JSON fragment, single-line assignments (env), or Bash/Zsh exports (shell)")
-        elif name == "status":
-            cmd.add_argument("--json", action="store_true")
-            cmd.add_argument("--check", action="store_true")
-        elif name == "materialize":
-            dest = cmd.add_mutually_exclusive_group(required=True)
-            dest.add_argument("--into", type=Path)
-            dest.add_argument("--manifest-only", action="store_true")
-            cmd.add_argument("--format", choices=["json"])
         elif name == "unmanage":
             cmd.add_argument("--restore-backups", action="store_true")
+    _suppress_advanced_help(commands, {"status", "materialize", "repair"})

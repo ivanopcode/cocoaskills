@@ -36,6 +36,35 @@ ADAPTERS = {
     "muse": Adapter("muse", "config/muse/AGENTS.md", "data/muse/skills", None, "1.4.8", "--reasoning-effort", "--yolo"),
     "antigravity": Adapter("agy", "config/AGENTS.md", "config/skills", None, "1.5.16", "--effort", "--dangerously-skip-permissions"),
 }
+HARNESS_ALIASES: dict[str, str] = {
+    "claude": "claude_code",
+    "claude-code": "claude_code",
+    "claude_code": "claude_code",
+    "codex": "codex_cli",
+    "codex-cli": "codex_cli",
+    "codex_cli": "codex_cli",
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "opencode": "opencode",
+    "pi": "pi",
+    "muse": "muse",
+}
+HARNESS_SHORT_NAMES: dict[str, str] = {
+    "claude_code": "claude",
+    "codex_cli": "codex",
+    "antigravity": "antigravity",
+    "opencode": "opencode",
+    "pi": "pi",
+    "muse": "muse",
+}
+
+
+def resolve_harness_id(name: str) -> str:
+    """Resolve a short or canonical harness name to its internal adapter key."""
+    resolved = HARNESS_ALIASES.get(name)
+    if resolved is None:
+        raise ValueError("environment_unsupported")
+    return resolved
 PROMPT_CHANNELS = {
     "claude_code": [
         {"kind": "flag", "semantics": "append", "flag": "--append-system-prompt-file", "argument": "path"},

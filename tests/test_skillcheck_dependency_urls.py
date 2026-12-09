@@ -645,7 +645,7 @@ def test_network_handles_typed_and_untyped_git_errors(
     rc = cli.main(["skill", "check", "--network", str(skill_dir)])
     out = capsys.readouterr()
     if typed:
-        assert rc == cli.EXIT_CONFIG
+        assert rc == cli.EXIT_POLICY
         assert "trust anchor refused" in out.err
     else:
         assert rc == cli.EXIT_OK

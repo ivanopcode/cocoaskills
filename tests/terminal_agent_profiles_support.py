@@ -20,10 +20,10 @@ def _home(tmp_path, monkeypatch, name="manager"):
     return home
 
 
-def _refusal(argv, capsys, code):
-    assert cli.main(argv) == 2
+def _refusal(argv, capsys, code, *, exit_code=2):
+    assert cli.main(argv) == exit_code
     result = capsys.readouterr()
-    assert (result.out, result.err) == ("", f"error: {code}\n")
+    assert (result.out, result.err) == ("", f"{code}\n")
 
 
 def _arguments(path, source, value):
@@ -43,7 +43,7 @@ def _arguments(path, source, value):
         ("profile", "generations", "activate"): [value, "a" * 64],
     }
     if path[0] == "run":
-        return [*path, "--profile", value, "--check"]
+        return ["run", "--harness", "claude", "--profile", value, "--check"]
     return [*path, *fixed.get(path, [value])]
 
 
@@ -120,6 +120,8 @@ _PROFILE_FIELDS = {
     ("profile", "install"): "alias",
     ("profile", "import"): "alias",
     ("profile", "list"): "registration_filename",
+    ("profile", "status"): "profile",
+    ("profile", "rollback"): "profile",
     ("profile", "use"): "profile",
     ("profile", "update"): "profile",
     ("profile", "remove"): "profile",
@@ -130,6 +132,6 @@ _PROFILE_FIELDS = {
     ("profile", "generations", "inspect-draft"): "pair",
     **{("profile", "compose", op): "profile" for op in ("add", "remove", "list")},
     **{("profile", "generations", op): "profile" for op in ("list", "inspect", "activate", "rollback")},
-    **{("run", env): "profile" for env in ("claude_code", "codex_cli", "opencode", "pi", "muse", "antigravity")},
+    ("run",): "profile",
 }
 PROFILE_COVERAGE = {path: (partial(_operation, path), (field,)) for path, field in _PROFILE_FIELDS.items()}

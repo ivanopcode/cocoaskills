@@ -132,10 +132,126 @@ def hook_operation(tmp_path, monkeypatch, capsys, field, marker):
     return terminal_text(path) in captured.out and not captured.err
 
 
+def _v0250_cli_operation(cmd, tmp_path, monkeypatch, capsys, field, value):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "absent-system.json"))
+    if cmd[0] == "completion":
+        assert cli.main(["completion", cmd[1]]) == 0
+        out = capsys.readouterr()
+        return bool(out.out) and not out.err and terminal_document(out.out) == out.out and not (home / "config.json").exists()
+    if cmd == ("doctor",):
+        (home / "config.json").write_text(json.dumps({
+            "schema_version": 1,
+            "skills_root": str(tmp_path / "skills"),
+            "projects": {"demo": {"path": str(tmp_path / ("proj-" + value))}},
+        }), encoding="utf-8")
+        assert cli.main(["doctor"]) in (0, 3, 5)
+        captured = capsys.readouterr()
+        assert terminal_document(captured.out + captured.err) == captured.out + captured.err
+        assert "\nremediation: FORGED" not in captured.out + captured.err
+        assert cli.main(["doctor", "--json"]) in (0, 3, 5)
+        wire = json.loads(capsys.readouterr().out)
+        return "checks" in wire
+    if cmd[0] == "schema":
+        if cmd[1] == "list":
+            assert cli.main(["schema", "list"]) == 0
+            out = capsys.readouterr()
+            return "Commands:" in out.out and not out.err and terminal_document(out.out) == out.out
+        assert cli.main(["schema", "show", value]) == 2
+        refused = capsys.readouterr()
+        assert refused.err == "schema_unknown\n" and not refused.out
+        assert cli.main(["schema", "show", "command:project"]) == 0
+        return json.loads(capsys.readouterr().out)["prog"] == "csk project"
+    if cmd[0] == "config":
+        op = cmd[1]
+        if op == "effective":
+            (home / "config.json").write_text(json.dumps({
+                "schema_version": 1,
+                "skills_root": str(tmp_path / ("skills-" + value)),
+                "projects": {},
+            }), encoding="utf-8")
+            assert cli.main(["config", "effective"]) == 0
+            captured = capsys.readouterr()
+            assert terminal_text(value) in captured.out and not captured.err
+            assert terminal_document(captured.out) == captured.out
+            assert cli.main(["config", "effective", "--json"]) == 0
+            return value in json.loads(capsys.readouterr().out)["values"]["skills_root"]
+        if op == "get":
+            (home / "config.json").write_text(json.dumps({
+                "schema_version": 1,
+                "skills_root": str(tmp_path / ("skills-" + value)),
+                "projects": {},
+            }), encoding="utf-8")
+            assert cli.main(["config", "get", "skills_root"]) == 0
+            captured = capsys.readouterr()
+            return terminal_text(value) in captured.out and not captured.err and terminal_document(captured.out) == captured.out
+        if op == "set":
+            assert cli.main(["config", "set", "unknown." + value, "1"]) == 2
+            refused = capsys.readouterr()
+            return refused.err == "config_key_unknown\n" and not (home / "config.json").exists()
+        assert cli.main(["config", "unset", "unknown." + value]) == 2
+        refused = capsys.readouterr()
+        return refused.err == "config_key_unknown\n" and not (home / "config.json").exists()
+    if cmd[:2] == ("project", "trust"):
+        from terminal_agent_env_support import _json, _error, _call
+        op = cmd[-1]
+        workspace = tmp_path / "project-ws"
+        workspace.mkdir(exist_ok=True)
+        if op == "unbind":
+            argv = ["project", "trust", "unbind", value]
+        elif op == "list":
+            argv = ["project", "trust", "list", "pi"]
+        elif op == "add":
+            argv = ["project", "trust", "add", "pi", str(workspace), "--reason", value]
+        else:
+            argv = ["project", "trust", "remove", "pi", value]
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        assert terminal_document(captured.out + captured.err) == captured.out + captured.err
+        assert "\nremediation: FORGED" not in captured.out + captured.err
+        return code in (0, 2)
+    if cmd[0] == "project":
+        op = cmd[1]
+        if op == "remove":
+            assert cli.main(["project", "remove", value]) == 2
+            captured = capsys.readouterr()
+            assert terminal_text(value) in captured.err and not captured.out
+            return terminal_document(captured.err) == captured.err
+        target = tmp_path / ("proj-" + value)
+        argv = ["project", op] if op == "update" else ["project", op, str(target)]
+        if op == "update":
+            (home / "config.json").write_text(json.dumps({
+                "schema_version": 1,
+                "skills_root": str(tmp_path / ("skills-" + value)),
+                "projects": {},
+            }), encoding="utf-8")
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        assert terminal_document(captured.out + captured.err) == captured.out + captured.err
+        assert "\nremediation: FORGED" not in captured.out + captured.err
+        return code in (0, 1, 2, 3, 5)
+    return False
+
+
+from functools import partial as _partial
+
+_V0250_COMMANDS = {
+    **{("completion", sh): (_partial(_v0250_cli_operation, ("completion", sh)), ("shell",)) for sh in ("bash", "zsh", "fish", "powershell")},
+    ("doctor",): (_partial(_v0250_cli_operation, ("doctor",)), ("project",)),
+    ("schema", "list"): (_partial(_v0250_cli_operation, ("schema", "list")), ("schema",)),
+    ("schema", "show"): (_partial(_v0250_cli_operation, ("schema", "show")), ("schema",)),
+    **{("config", op): (_partial(_v0250_cli_operation, ("config", op)), ("key",)) for op in ("get", "set", "unset", "effective")},
+    **{("project", op): (_partial(_v0250_cli_operation, ("project", op)), ("target",)) for op in ("init", "install", "update", "status", "remove")},
+    **{("project", "trust", op): (_partial(_v0250_cli_operation, ("project", "trust", op)), ("policy",)) for op in ("add", "list", "remove", "unbind")},
+}
+
 OPERATIONAL_COVERAGE = {
     **ENV_COVERAGE,
     **PROFILE_COVERAGE,
     **STATION_COVERAGE,
+    **_V0250_COMMANDS,
     **{("hook", command): (hook_operation, (command,)) for command in ("approve", "approvals", "revoke")},
     ('config', 'build-ssh', 'doctor'): (doctor_operation, FIELDS),
     ('cache', 'prune'): (prune_operation, ('source', 'warning')),
@@ -294,7 +410,7 @@ def test_external_provider_path_is_one_terminal_field(tmp_path, monkeypatch, cap
     def search(name, **options):
         return hint if name == filename else which(name, **options)
     monkeypatch.setattr(agent_discovery.shutil, "which", search)
-    assert cli.main(["custom-output", value]) == 2
+    assert cli.main(["custom-output", value]) == 3
     refused = capsys.readouterr()
     assert not refused.out and refused.err.count("\n") == 1
     assert f"subcommand_provider_untrusted {terminal_text(hint)}" in refused.err

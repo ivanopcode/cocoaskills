@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,8 +15,115 @@ from typing import Any
 
 from . import agent_env, agent_models, config, protocol_json
 from .agent_config import validate_wire
-from .agent_env_adapters import ADAPTERS, PROMPT_CHANNELS, home_env, mcp_file, codex_overrides
+from .agent_env_adapters import (
+    ADAPTERS,
+    HARNESS_ALIASES,
+    HARNESS_SHORT_NAMES,
+    PROMPT_CHANNELS,
+    codex_overrides,
+    home_env,
+    mcp_file,
+    resolve_harness_id,
+)
 from .agent_profiles import load_profile
+
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_FORBIDDEN_ENV_PREFIXES = ("LD_", "DYLD_", "PYTHON", "NODE_", "NPM_", "CSK_", "GIT_", "XDG_")
+_FORBIDDEN_ENV_NAMES = frozenset(
+    {
+        "HOME",
+        "PATH",
+        "SHELL",
+        "ENV",
+        "BASH_ENV",
+        "COMSPEC",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "PI_CODING_AGENT_DIR",
+        "OPENCODE_CONFIG",
+        "TBH_CREDENTIAL_BACKEND",
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    }
+)
+
+
+def parse_extra_env(
+    entries: list[str],
+    *,
+    protected_keys: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """Parse repeatable ``--env NAME=VALUE`` assignments without echoing values."""
+    parsed: dict[str, str] = {}
+    for entry in entries:
+        if "=" not in entry:
+            raise ValueError("environment_env_invalid")
+        name, _, value = entry.partition("=")
+        if _ENV_NAME_RE.fullmatch(name) is None:
+            raise ValueError("environment_env_invalid")
+        if name in parsed:
+            raise ValueError("environment_env_duplicate")
+        upper = name.upper()
+        if (
+            upper.startswith(_FORBIDDEN_ENV_PREFIXES)
+            or upper in _FORBIDDEN_ENV_NAMES
+            or name in protected_keys
+        ):
+            raise ValueError("environment_env_forbidden")
+        parsed[name] = value
+    return parsed
+
+
+def _looks_like_path(value: str) -> bool:
+    return (
+        value in {".", "..", "~"}
+        or value.startswith(("./", "../", "~/"))
+        or "/" in value
+        or "\\" in value
+        or Path(value).is_absolute()
+    )
+
+
+def _resolve_launch_cwd(target: str | None, cwd_arg: str | None) -> Path | None:
+    if cwd_arg is not None:
+        candidate = Path(cwd_arg).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        try:
+            resolved = candidate.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("environment_cwd_invalid") from exc
+        if not resolved.is_dir():
+            raise ValueError("environment_cwd_invalid")
+        return resolved
+    if target is None:
+        return None
+    if _looks_like_path(target):
+        candidate = Path(target).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        try:
+            resolved = candidate.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("environment_cwd_invalid") from exc
+        if not resolved.is_dir():
+            raise ValueError("environment_cwd_invalid")
+        return resolved
+    cfg = config.load_config(quiet=True)
+    project = cfg.projects.get(target)
+    if project is None:
+        raise ValueError(f"project_unknown: Unknown project alias: {target}")
+    try:
+        resolved = project.path.expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("environment_cwd_invalid") from exc
+    if not resolved.is_dir():
+        raise ValueError("environment_cwd_invalid")
+    return resolved
 
 def _defaults(root: Path, env_id: str) -> dict[str, Any]:
     try:
@@ -70,6 +179,7 @@ def _channels(fragment: dict[str, Any], home: Path, argv: list[str], env: dict[s
 
 
 def _mode(fragment: dict[str, Any], explicit: str | None, default: str | None, native: list[str]) -> str:
+    del native
     policy = fragment.get("permissions", {})
     if policy.get("locked"):
         if "yolo" in (explicit, default):
@@ -79,9 +189,7 @@ def _mode(fragment: dict[str, Any], explicit: str | None, default: str | None, n
     if not mode and policy.get("source") == "profile":
         mode = policy["mode"]
     if not mode:
-        interactive = (sys.stdin.isatty() and sys.stdout.isatty() and not {"CI", "GITHUB_ACTIONS"}.intersection(os.environ)
-                       and not {"-p", "--print", "exec", "run", "serve", "app-server", "--mode"}.intersection(native))
-        mode = default or ("yolo" if interactive else "native")
+        mode = default or "native"
     if mode == "yolo" and not policy:
         raise ValueError("permission_policy_unsupported")
     return mode
@@ -90,7 +198,8 @@ def _mode(fragment: dict[str, Any], explicit: str | None, default: str | None, n
 def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None = None,
                 effort: str | None = None, permissions: str | None = None,
                 native_args: list[str] | None = None, system_prompt: bool = True, mcp: bool = True,
-                protocol_selection: dict[str, Any] | None = None, managed: bool = False) -> tuple[list[str], dict[str, str]]:
+                protocol_selection: dict[str, Any] | None = None, managed: bool = False,
+                use_defaults: bool = True, extra_env: Mapping[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
     revision = fragment.get("fragment")
     if revision not in {f"launch-env-fragment-v{n}" for n in (1, 2, 3, 4, 5, 7, 9)}:
         raise ValueError("environment_fragment_unsupported")
@@ -109,7 +218,7 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
     if (settings["pin"] != "sha256:"+fragment["profile"]["lock_sha256"] or
             advertised != settings["command_fragment"]):
         raise ValueError("profile_command_root_invalid")
-    machine = _defaults(csk_home, ident)
+    machine = _defaults(csk_home, ident) if use_defaults else {}
     choice = {**machine, **settings.get("models", {}).get(ident, {})}
     mode = _mode(fragment, permissions, machine.get("permissions"), native)
     from .agent_command_path import assemble
@@ -124,6 +233,10 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
     argv = [str(Path(executable).absolute())]
     env = dict(os.environ)
     env.update(fragment["env"])
+    if extra_env:
+        if any(key in fragment["env"] for key in extra_env):
+            raise ValueError("environment_env_forbidden")
+        env.update(extra_env)
     env["PATH"] = final_path
     if ident == "antigravity":
         argv.extend(["--gemini_dir", str(home)])
@@ -203,44 +316,95 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
 
 
 def run(args: argparse.Namespace) -> int:
+    harness_arg = getattr(args, "harness", None)
+    target_arg = getattr(args, "target", None)
+    if harness_arg is not None:
+        env_id = resolve_harness_id(harness_arg)
+        project_target = target_arg
+    elif target_arg in ADAPTERS:
+        env_id = target_arg
+        project_target = None
+        short = HARNESS_SHORT_NAMES[env_id]
+        print(
+            f"deprecated: use --harness {short} (positional runtime id will be removed in the next major release)",
+            file=sys.stderr,
+        )
+    elif target_arg in HARNESS_ALIASES:
+        env_id = resolve_harness_id(target_arg)
+        project_target = None
+        short = HARNESS_SHORT_NAMES[env_id]
+        print(
+            f"deprecated: use --harness {short} (positional runtime id will be removed in the next major release)",
+            file=sys.stderr,
+        )
+    else:
+        raise ValueError("usage: --harness is required")
+    args.env_id = env_id
+    extra_env = parse_extra_env(list(getattr(args, "extra_env", []) or []))
+    launch_cwd = _resolve_launch_cwd(project_target, getattr(args, "cwd", None))
     from .agent_posture import admit_requested
     admit_requested(args)
     suffix = args.native_args
     options = suffix[:suffix.index("--")] if "--" in suffix else suffix
-    if (args.env_id == "claude_code" and (
+    if (env_id == "claude_code" and (
             any(opt.partition("=")[0] in {"--bg", "--background"} for opt in options)
             or options[:1] == ["respawn"])
-            or args.env_id == "antigravity" and options[:2] == ["remote-control", "start"]):
+            or env_id == "antigravity" and options[:2] == ["remote-control", "start"]):
         raise ValueError("environment_detached_lease_unverified")
     root = config.config_path().parent.absolute()
+    use_defaults = not bool(getattr(args, "no_defaults", False))
+    if args.check:
+        # Strictly read-only validation: never repair files, take write locks, or record trust lapses.
+        fragment = agent_env.resolve_environment(
+            root, env_id, args.profile, repair=False, record_lapse=False, cwd=launch_cwd
+        )
+        profile = fragment["profile"]["name"]
+        with agent_env._lease_fd(root, env_id, profile, create=False):
+            pass
+        argv, environment = launch_plan(
+            root, fragment, model=args.model, effort=args.effort,
+            permissions=args.permissions, native_args=args.native_args,
+            system_prompt=args.system_prompt, mcp=args.mcp,
+            use_defaults=use_defaults, extra_env=extra_env,
+        )
+        checked = agent_models.check_catalogue(env_id, argv, environment, fragment)
+        print(json.dumps({
+            "environment": env_id,
+            "harness": HARNESS_SHORT_NAMES[env_id],
+            "profile": profile,
+            "model_checked": checked,
+            "cwd": str(launch_cwd or Path.cwd()),
+        }, sort_keys=True))
+        return 0
     station = None
     if getattr(args, "station", None):
         from . import agent_native
         station = agent_native.select(root, args)
-    fragment = agent_env.resolve_environment(root, args.env_id, args.profile, repair=True)
+    fragment = agent_env.resolve_environment(root, env_id, args.profile, repair=True, cwd=launch_cwd)
     profile = fragment["profile"]["name"]
-    with agent_env.home_lease(root, args.env_id, profile) as lease:
-        if agent_env.resolve_environment(root, args.env_id, profile) != fragment:
+    with agent_env.home_lease(root, env_id, profile) as lease:
+        if agent_env.resolve_environment(root, env_id, profile, cwd=launch_cwd) != fragment:
             raise ValueError("environment_generation_changed")
-        argv, environment = launch_plan(root, fragment, model=args.model, effort=args.effort,
-                                        permissions=args.permissions, native_args=args.native_args,
-                                        system_prompt=args.system_prompt, mcp=args.mcp)
-        if args.check:
-            checked = agent_models.check_catalogue(args.env_id, argv, environment, fragment)
-            print(json.dumps({"environment": args.env_id, "profile": profile, "model_checked": checked}))
-            return 0
+        argv, environment = launch_plan(
+            root, fragment, model=args.model, effort=args.effort,
+            permissions=args.permissions, native_args=args.native_args,
+            system_prompt=args.system_prompt, mcp=args.mcp,
+            use_defaults=use_defaults, extra_env=extra_env,
+        )
         if os.name == "posix":
             os.set_inheritable(lease, True)
             binding = agent_native.bind(*station, fragment, argv, environment, suffix=args.native_args) if station else contextlib.nullcontext()
             with binding:
                 if station:
                     os.chdir(station[1]["project"])
+                elif launch_cwd is not None:
+                    os.chdir(launch_cwd)
                 from .agent_env_trust import record_launch
-                record_launch(root, args.env_id, Path.cwd())
+                record_launch(root, env_id, Path.cwd())
                 from .agent_process_lease import bind_process
                 bind_process(root, fragment, os.getpid(), "csk-run")
                 os.execve(argv[0], argv, environment)
-        with subprocess.Popen(argv, env=environment) as child:
+        with subprocess.Popen(argv, env=environment, cwd=str(launch_cwd) if launch_cwd is not None else None) as child:
             try:
                 return child.wait()
             except KeyboardInterrupt:
@@ -248,16 +412,38 @@ def run(args: argparse.Namespace) -> int:
 
 
 def register_run(subparsers: Any) -> None:
-    parser = subparsers.add_parser("run", help="Launch a native managed environment")
+    parser = subparsers.add_parser("run", help="Launch a managed agent harness")
     from .agent_posture import register_launch
     register_launch(parser)
-    parser.add_argument("env_id", choices=sorted(ADAPTERS))
-    parser.add_argument("--profile")
+    parser.add_argument(
+        "target",
+        nargs="?",
+        metavar="PROJECT_OR_PATH",
+        help="Project alias or directory path (positional runtime id is deprecated)",
+    )
+    parser.add_argument(
+        "--harness",
+        choices=sorted(HARNESS_ALIASES),
+        help="Target agent harness (claude, codex, antigravity, opencode, pi, muse)",
+    )
+    parser.add_argument("--profile", help="Installed profile name")
+    parser.add_argument("--cwd", help="Working directory for the launched harness")
+    parser.add_argument(
+        "--env",
+        dest="extra_env",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="Additional environment variable for the harness (repeatable)",
+    )
     parser.add_argument("--station", help="Bind a native launch to a local station record")
     parser.add_argument("--permissions", choices=("native", "yolo"))
     parser.add_argument("--model")
     parser.add_argument("--effort")
-    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--check", action="store_true", help="Validate launch plan without executing (read-only)")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
+    parser.add_argument("--no-defaults", action="store_true", help="Ignore machine launch-defaults.json")
+    parser.add_argument("--non-interactive", action="store_true", help="Refuse interactive prompts")
     parser.add_argument("--system-prompt", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--mcp", action=argparse.BooleanOptionalAction, default=True)
     parser.set_defaults(agent_handler=run, native_args=[])

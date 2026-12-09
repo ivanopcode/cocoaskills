@@ -178,7 +178,7 @@ def test_global_add_remove_and_list(monkeypatch, tmp_path, skills_root, csk_home
     assert "skill-a (tag v1)" in listed
 
     assert cli.main(["global", "remove", "skill-a"]) == 0
-    assert cli.main(["global", "remove", "skill-a"]) == cli.EXIT_CONFIG
+    assert cli.main(["global", "remove", "skill-a"]) == cli.EXIT_POLICY
     err = capsys.readouterr().err
     assert "Global skill not declared: skill-a" in err
 

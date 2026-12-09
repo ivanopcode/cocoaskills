@@ -242,6 +242,8 @@ def stable_env(tmp_path: Path, incidental_git_ca: Path) -> Iterator[None]:
     with pytest.MonkeyPatch.context() as environment:
         deprecation.reset_for_tests()
         environment.delenv("CSK_CONFIG", raising=False)
+        for headless_var in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL", "CSK_HEADLESS"):
+            environment.delenv(headless_var, raising=False)
         environment.setenv("CSK_GIT_CA_BUNDLE", str(incidental_git_ca))
         environment.setenv("HOME", str(tmp_path / "home"))
         environment.setenv("USERPROFILE", str(tmp_path / "home"))

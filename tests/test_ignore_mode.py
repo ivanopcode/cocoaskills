@@ -338,7 +338,7 @@ def test_init_exclude_refusal(tmp_path, capsys, unsafe):
         target.mkdir()
     else:
         target.write_bytes(b"# user\r\n")
-    assert cli.main(["init", str(root), "--no-interactive"]) == (cli.EXIT_CONFIG if unsafe else 0)
+    assert cli.main(["init", str(root), "--no-interactive"]) == (cli.EXIT_POLICY if unsafe else 0)
     if unsafe:
         assert "git_exclude_invalid" in capsys.readouterr().err
         assert not (root / "Skillfile.json").exists()

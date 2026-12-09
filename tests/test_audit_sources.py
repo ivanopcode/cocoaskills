@@ -184,7 +184,7 @@ def test_audit_refuses_incomplete_selection_without_publication(
     _register(monkeypatch, csk_home, skills_root, project)
     before_project = _tree(project)
     try:
-        assert cli.main(["audit", "app", "--json"]) == 2
+        assert cli.main(["audit", "app", "--json"]) == cli.EXIT_POLICY
         captured = capsys.readouterr()
         expected = {"empty": "no selected skills", "empty-collection": "source_member_invalid",
                     "missing": "source_selection_invalid", "missing-metadata": "source_member_invalid",

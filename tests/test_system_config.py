@@ -228,7 +228,7 @@ def test_missing_user_skills_root_names_both_files(tmp_path, monkeypatch, capsys
     with pytest.raises(csk_config.ConfigError) as refused:
         csk_config.load_config(user)
     assert str(refused.value) == expected
-    assert cli.main(["status"]) == 2
+    assert cli.main(["status"]) == cli.EXIT_POLICY
     assert expected in capsys.readouterr().err
     assert (user.read_bytes(), system.read_bytes()) == before
     if system_root == "valid":
@@ -429,7 +429,7 @@ def test_config_read_errors_are_typed_and_leave_both_files_intact(tmp_path, monk
 
     with monkeypatch.context() as patch:
         patch.setattr(csk_config.protocol_json, "read_bytes", fail)
-        assert cli.main(["list"]) == cli.EXIT_CONFIG
+        assert cli.main(["list"]) == cli.EXIT_POLICY
         err = capsys.readouterr().err
         assert f"Cannot read {side} config {fault_path}" in err and "injected read failure" in err
         assert "Traceback" not in err

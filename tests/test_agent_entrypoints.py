@@ -100,7 +100,7 @@ def test_detached_native_route_refuses_before_provision(role):
     _, root, env = role
     res = command(env, "run", "claude_code", "--profile", "dev", "--", "--bg", check=False)
     expected = "environment_detached_lease_unverified" if os.name == "posix" else "environment_platform_unsupported"
-    assert res.returncode == 2 and expected in res.stderr
+    assert res.returncode == (3 if os.name == "posix" else 2) and expected in res.stderr
     assert not (root / "environments").exists()
 
 # Optional secret and control transports expose their exact pending-owner refusal without creating state.

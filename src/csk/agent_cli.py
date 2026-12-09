@@ -1,4 +1,4 @@
-"""Managed agent commands share the native CLI while preserving legacy root help."""
+"""Managed agent commands share the native CLI while preserving legacy overview."""
 from __future__ import annotations
 
 import argparse
@@ -6,10 +6,13 @@ import os
 import sys
 
 from . import config
+from .exit_codes import EXIT_USAGE, classify_exception, format_error_line
 from .locking import LockError
-from .terminal import terminal_text
+from .transactions import TransactionError
 
-COMMANDS = ("agents", "profile", "env", "run", "station", "mail-mcp")
+ROOT_COMMANDS = ("agents", "profile", "env", "run")
+STANDALONE_COMMANDS = ("station", "mail-mcp")
+COMMANDS = (*ROOT_COMMANDS, *STANDALONE_COMMANDS)
 
 
 def _registered_parser(name: str | None) -> argparse.ArgumentParser:
@@ -44,31 +47,47 @@ def command_parser(name: str) -> argparse.ArgumentParser:
     return _registered_parser(name)
 
 
-def main(argv: list[str]) -> int:
+def _normalize_argv(name: str, argv: list[str]) -> list[str]:
+    if name == "profile" and len(argv) >= 4 and argv[1] == "compose":
+        from .agent_profiles import normalize_compose_args
+        return ["profile", "compose", *normalize_compose_args(argv[2:])]
+    return argv
+
+
+def dispatch_parsed(args: argparse.Namespace) -> int:
+    name = args.command
+    if name == "agents":
+        _registered_parser(None).print_help()
+        return 0
+    inspection = name == "profile" and getattr(args, "generation_action", None) == "inspect-draft"
+    if os.name != "posix" and not inspection and name in {"profile", "run", "station", "mail-mcp"}:
+        code = "station_named_pipe_unsupported" if name in {"station", "mail-mcp"} else "environment_platform_unsupported"
+        print(code, file=sys.stderr)
+        return EXIT_USAGE
+    return int(args.agent_handler(args) or 0)
+
+
+def main(argv: list[str], *, non_interactive: bool = False) -> int:
     name = argv[0]
     parser = command_parser(name)
-    suffix = []
+    suffix: list[str] = []
     if name == "run" and "--" in argv:
         index = argv.index("--")
-        argv, suffix = argv[:index], argv[index+1:]
+        argv, suffix = argv[:index], argv[index + 1:]
+    argv = _normalize_argv(name, argv)
     try:
         args = parser.parse_args(argv[1:])
-        if name == "agents":
-            _registered_parser(None).print_help()
-            return 0
-        inspection = name == "profile" and getattr(args, "generation_action", None) == "inspect-draft"
-        if os.name != "posix" and not inspection and name in {"profile", "run", "station", "mail-mcp"}:
-            code = "station_named_pipe_unsupported" if name in {"station", "mail-mcp"} else "environment_platform_unsupported"
-            print(code, file=sys.stderr)
-            return 2
+        if non_interactive:
+            args.non_interactive = True
         if name == "run":
             args.native_args = suffix
-        return int(args.agent_handler(args) or 0)
+        return dispatch_parsed(args)
     except SystemExit as exc:
         if exc.code == 2 and argv[:2] == ["env", "lease"] and argv[2:3] and argv[2] in {"acquire", "bind", "release", "break", "list"}:
             from .agent_leases import usage
             usage(argv)
-        return exc.code if isinstance(exc.code, int) else 2
-    except (ValueError, OSError, config.ConfigError, LockError) as exc:
-        print("error: " + terminal_text(exc), file=sys.stderr)
-        return 2
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
+    except (ValueError, OSError, config.ConfigError, LockError, TransactionError) as exc:
+        exit_code, default_code = classify_exception(exc)
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code

@@ -242,7 +242,14 @@ def test_usage_errors_never_echo_argv_values_fuzz(stub_dispatch, capsys):
                 failures.append((argv, "output without a usage error", output.err[-200:]))
             continue
         usage_errors_seen += 1
-        if code != 2 or output.out or not is_closed_usage_error(output.err):
+        allow_lease_receipt = (
+            len(argv) >= 3
+            and argv[:2] == ["env", "lease"]
+            and argv[2] in {"acquire", "bind", "release", "break", "list"}
+            and bool(output.out)
+            and json.loads(output.out).get("code") == "usage"
+        )
+        if code != 2 or (output.out and not allow_lease_receipt) or not is_closed_usage_error(output.err):
             failures.append((argv, code, output.err[-300:]))
     assert not failures, f"{len(failures)} fuzz cases failed: {failures[:5]}"
     assert usage_errors_seen > FUZZ_CASES // 2
@@ -756,7 +763,7 @@ def test_rev4_f1_repeated_declared_option_after_separator_is_command_data(redact
     # own error may show.  The credential option's own value never is.
     assert cli.main(["audit", "--token-file", "FILEVALUE", "--", "--token-file=POSITIONAL"]) == cli.EXIT_CONFIG
     output = capsys.readouterr()
-    assert output.err == "error: Unknown project alias: --token-file=POSITIONAL\n"
+    assert output.err == "project_unknown: Unknown project alias: --token-file=POSITIONAL\n"
     assert "FILEVALUE" not in output.out + output.err
     assert not is_closed_usage_error(output.err)
 

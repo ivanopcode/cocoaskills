@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Unified root CLI surface and stabilized v0.25.0 command grammar:
+  - Top-level `csk --help` now presents `project`, `profile`, `config`, `env`,
+    `run`, `skill`, `audit`, `doctor`, `gc`, `recover`, `completion`, and
+    `schema` directly without needing `csk agents` (kept as a compatibility
+    alias alongside v1 commands such as `init`, `install`, `update`, `status`,
+    and `shell-init`).
+  - `csk project` now groups project lifecycle commands (`init`, `add`,
+    `install`, `update`, `status`, `remove`, `trust`, `resolve`), and
+    `project add` refuses reserved aliases (CLI command names, harness names,
+    UUIDs, and `proj-`/`ses-` prefixes).
+  - `csk profile` adds `status [name] [--json]` (read-only), shorthand
+    `rollback <name> [pin]`, `--json` and `--dry-run` on `install`, `update`,
+    and `remove`, and accepts both `compose <name> add|remove|list ...` and
+    `compose add|remove|list <name> ...`.
+  - `csk config` adds top-level `get`, `set`, `unset`, and `effective`
+    (with provenance reporting and read-only lookups) alongside `show`,
+    `build-ssh`, `build-https`, and `env config`.
+  - `csk env` exposes `status`, `materialize` (accepting `--harness`), and
+    explicit `repair` (`--dry-run`, `--json`, `--harness`) on its primary help
+    surface while keeping advanced subcommands functional.
+  - Added read-only `csk doctor [--all] [--json]`, `csk completion
+    <bash|zsh|fish|powershell>`, `csk schema [list|show <name>] [--json]`, and
+    read-only `--dry-run` / `--json` support on `csk gc` and `csk recover`.
+  - Added global `--non-interactive` and automatic headless detection for
+    non-TTY streams and standard CI environment variables (`CI`,
+    `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL`, `CSK_HEADLESS`).
+
 - Approvals for project shell fragments. `csk hook approve <path>` records the
   SHA-256 digest of a project `.agents/env.sh` or `.agents/env.ps1`,
   `csk hook approvals` lists the recorded approvals and `csk hook revoke <path>`
@@ -79,6 +106,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Stabilized `csk run` grammar and defaults:
+  - Canonical form is now `csk run [project|path] --harness <H> [--profile P]
+    [--cwd DIR] [--env NAME=VALUE]... [--permissions native|yolo] [--model M]
+    [--effort E] [--check] [--json] [--no-defaults] [-- <native args...>]`,
+    accepting short harness aliases (`claude`/`claude-code`, `codex`/`codex-cli`,
+    `agy`/`antigravity`, `opencode`, `pi`, `muse`). Legacy positional runtime
+    IDs (such as `csk run codex_cli ...`) continue to work with a stderr
+    deprecation notice.
+  - Interactive launches now default to safe `--permissions native` instead of
+    `yolo`; `yolo` requires explicit `--permissions yolo` or explicit
+    `launch-defaults.json` configuration.
+  - `csk run --check` is strictly read-only (`repair=False`, no silent file
+    mutations or lock creation, while still detecting active leases and drift).
+
+- Unified CLI exit codes (`0` success, `1` I/O, network or external tool error,
+  `2` CLI argument/syntax error with zero side effects, `3` policy, audit,
+  signature, schema, manifest or security refusal, `4` lock or active lease
+  contention, `5` state drift requiring explicit `update`, `recover`, or
+  `repair`) across both root and managed-agent commands, with stable machine
+  error codes printed as the first token on stderr.
+
 - Automatic recovery keeps a transaction journal whose recorded project and Git common directory are missing, because a moved, renamed or unmounted project looks the same as a deleted one. It changes nothing and reports `transaction_project_missing` with the journal ID and project path. Restore the project at that path and rerun `csk install`, or, after confirming the deletion, run `csk recover --rollback ID`. That command now also finishes cleanup of a committed journal whose project is missing, and warns which project part it discarded. If it stops after giving the project up, rerun it: csk never touches files at a given-up path again, even when the project returns.
 
 - A schema-1 user configuration without `skills_root` now fails even when the system configuration supplies it, because the frozen schema requires the field in the user file. The error names both files and the value to add; copy `skills_root` from the system file into the user file.
@@ -142,6 +190,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/cli.md`).
 
 ### Fixed
+
+- Pure-context / manifestless skills (no `scripts/` directory, no executable
+  files, and no declared commands, builds, or runtime roots) no longer block
+  `csk profile install` with `profile_audit_blocked` on ordinary reference
+  `http(s)://` links inside `SKILL.md` and `references/*.md`; those links now
+  produce advisory warnings while hard blocking remains enforced for canary
+  hosts, executable files / `scripts/`, non-markdown files, and manifested
+  skills with declared commands. `csk skill check` and `csk profile install`
+  now share this contact classification logic.
 
 - `csk profile install` checks host commands declared by skills before publishing
   the profile. It reports every missing executable with its skill and installation

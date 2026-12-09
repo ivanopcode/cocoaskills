@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from .terminal import terminal_text
 
+import os
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import canonical_urls, git_ops, locale, skillspec, whitelist
+from . import agent_contacts, canonical_urls, git_ops, locale, skillspec, whitelist
+from .agent_profiles_store import ProfileError
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,7 @@ def validate_skill(
     locale_value: str | None = None,
     network: bool = False,
     check_dependency_urls: bool = True,
+    check_contacts: bool = False,
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     spec: skillspec.SkillSpec | None = None
@@ -63,6 +67,8 @@ def validate_skill(
             issues.extend(_dependency_url_issues(skill_dir, spec, network=network))
         issues.extend(_runtime_root_reference_warnings(skill_dir, spec))
         issues.extend(_command_resolution_warnings(skill_dir, spec))
+        if check_contacts and (skill_dir / "SKILL.md").is_file():
+            issues.extend(_network_contact_issues(skill_dir, spec))
 
     try:
         locale_analysis = locale.analyze_locale(
@@ -338,3 +344,85 @@ def _is_below_excluded_root(path: Path, skill_dir: Path, exclude_roots: tuple[st
         if relative_parts[: len(root_parts)] == root_parts:
             return True
     return False
+
+
+_MANIFEST_FILENAMES = frozenset({
+    skillspec.CANONICAL_MANIFEST,
+    skillspec.LEGACY_MANIFEST,
+    skillspec.RUNTIME_FALLBACK,
+})
+_MAX_CONTACT_SCAN_BYTES = 1_000_000
+
+
+def _network_contact_issues(skill_dir: Path, spec: skillspec.SkillSpec) -> list[ValidationIssue]:
+    files: dict[str, bytes] = {}
+    executables: list[str] = []
+    for root_str, dirnames, filenames in os.walk(skill_dir, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        current = Path(root_str)
+        for filename in sorted(filenames):
+            candidate = current / filename
+            try:
+                info = candidate.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            rel = candidate.relative_to(skill_dir).as_posix()
+            if _is_below_excluded_root(candidate, skill_dir, spec.build_roots):
+                continue
+            if rel in _MANIFEST_FILENAMES:
+                continue
+            if os.name == "posix" and (info.st_mode & 0o111):
+                executables.append(rel)
+            if info.st_size > _MAX_CONTACT_SCAN_BYTES:
+                continue
+            try:
+                files[rel] = candidate.read_bytes()
+            except OSError:
+                continue
+    try:
+        blocking, advisory, canary = agent_contacts.classify_skill_contacts(
+            files,
+            spec.capabilities,
+            spec=spec,
+            executables=executables,
+        )
+    except ProfileError as exc:
+        return [
+            ValidationIssue(
+                "error",
+                "audit.capability.network-invalid",
+                "",
+                str(exc),
+            )
+        ]
+    issues: list[ValidationIssue] = []
+    if canary:
+        issues.append(
+            ValidationIssue(
+                "error",
+                "audit.capability.network-canary",
+                "",
+                "Static canary host exfiltrate.example.com detected in skill files.",
+            )
+        )
+    for item in blocking:
+        issues.append(
+            ValidationIssue(
+                "error",
+                item["class"],
+                item["file"],
+                f"Undeclared network host {item['host']}; declare covering host globs in capabilities.network.",
+            )
+        )
+    for item in advisory:
+        issues.append(
+            ValidationIssue(
+                "warning",
+                item["class"],
+                item["file"],
+                f"Reference URL host {item['host']} in pure-context markdown documentation (advisory).",
+            )
+        )
+    return issues

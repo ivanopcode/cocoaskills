@@ -64,7 +64,7 @@ def document(selector):
 def refusal(root, home):
     before = _snapshot(root, home)
     result = command(root, "add", "next", "--tag", "v1")
-    assert result.returncode == 2, result
+    assert result.returncode == 3, result
     assert "skillfile_deprecated_form" in result.stderr
     assert _snapshot(root, home) == before
 
@@ -107,7 +107,7 @@ def test_joint_migrations_real_cli(project_cli, first, mode, selector, canonical
     # A clean source Skillfile still refuses legacy additions; schema 1 accepts the same declaration.
     before = _snapshot(root, home)
     result = command(root, "add", "next", "--tag", "v1")
-    assert result.returncode == 2 and "source selectors" in result.stderr
+    assert result.returncode == 3 and "source selectors" in result.stderr
     assert "skillfile_deprecated_form" not in result.stderr
     assert _snapshot(root, home) == before
     path.write_text(json.dumps({"schema_version": 1, "agents": ["claude_code"], "skills": []}))

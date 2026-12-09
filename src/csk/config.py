@@ -966,6 +966,13 @@ def add_project(
     return dataclasses.replace(config, projects=projects)
 
 
+def remove_project(config: GlobalConfig, alias: str) -> GlobalConfig:
+    if alias not in config.projects:
+        raise ValueError(f"project_unknown: Unknown project alias: {alias}")
+    projects = {key: value for key, value in config.projects.items() if key != alias}
+    return dataclasses.replace(config, projects=projects)
+
+
 def validate_skills_root_for_work(config: GlobalConfig) -> None:
     if config.skills_root.exists() and not config.skills_root.is_dir():
         raise ConfigError(f"skills_root exists but is not a directory: {config.skills_root}")

@@ -108,7 +108,7 @@ def test_environment_wire_vectors(tmp_path, capsys):
             f.write_bytes(data)
             code = cli.main(["env", "validate", schema, str(f)])
             out = capsys.readouterr()
-            if code != (0 if valid else 2) or (not valid and "environment_document_invalid" not in out.err):
+            if code != (0 if valid else cli.EXIT_POLICY) or (not valid and "environment_document_invalid" not in out.err):
                 mismatches.append((family, ident, schema, valid, code, out.err[:130]))
             counts["accept" if valid else "refuse"] += 1
         coverage[family] = dict(counts)
@@ -144,7 +144,7 @@ def test_codex_mcp_layer_matches_its_managed_file(tmp_path, capsys):
         section.update(channels=[channel], path=path)
         before = json.dumps(fragment).encode()
         source.write_bytes(before)
-        assert cli.main(argv) == (0 if valid else 2)
+        assert cli.main(argv) == (0 if valid else cli.EXIT_POLICY)
         stderr = capsys.readouterr().err
         if not valid:
             assert "environment_document_invalid" in stderr

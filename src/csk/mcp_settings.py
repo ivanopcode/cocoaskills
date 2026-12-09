@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .exit_codes import is_non_interactive
 from .terminal import terminal_text
 
 import argparse
@@ -65,7 +66,7 @@ def main(argv: list[str]) -> int:
 
 def _approve(subjects: list[o.ConsentSubject]) -> None:
     for subject in subjects:
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
+        if is_non_interactive(stdin=sys.stdin, stdout=sys.stdout):
             raise ValueError(
                 "mcp_plan_unapproved: local: cursor needs its own terminal approval; run csk mcp local-target add cursor"
             )
@@ -162,7 +163,7 @@ def run(args: argparse.Namespace) -> None:
         and not subjects
         and (args.server or "*") not in current
     ):
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
+        if is_non_interactive(stdin=sys.stdin, stdout=sys.stdout):
             raise ValueError(
                 "mcp_plan_unapproved: new local target needs terminal approval"
             )

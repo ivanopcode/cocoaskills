@@ -752,8 +752,9 @@ def review_consent(
     # every local server/target are reviewed individually.
     groups = ([list(plan.pending)] if all(len(s.agents) > 1 and not s.scope.startswith("project-local:") for s in plan.pending)
               else [[subject] for subject in plan.pending])
+    from .exit_codes import is_headless_env
     for group in groups:
-        if not interactive or not sys.stdin.isatty() or not sys.stdout.isatty():
+        if not interactive or is_headless_env():
             raise refusal("mcp_plan_unapproved", "operator approval is required")
         try:
             answer = input(f"Approve {len(group)} MCP server(s) for {terminal_text(project)} ({terminal_text(','.join(group[0].agents))})? [y/N] ")

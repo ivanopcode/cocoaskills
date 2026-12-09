@@ -483,6 +483,10 @@ class TransactionEngine:
         pending = self._journal_ids()
         return pending[0] if pending else None
 
+    def pending_transaction_ids(self) -> list[str]:
+        """Return all pending transaction IDs without creating files or taking locks."""
+        return list(self._journal_ids())
+
     def check_recovery_for_plan(self) -> None:
         """Inspect journal names without creating locks or authorizing any mutation."""
         pending = self.first_pending_transaction()

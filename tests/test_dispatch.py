@@ -1914,7 +1914,7 @@ def test_project_add_refuses_manager_home_inside_checkout(
     cfg = make_config(home, skills_root, project, agents=["claude_code"])
     save_config(cfg)
     monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
-    assert cli.main(["project", "add", "sneaky", str(project)]) == cli.EXIT_CONFIG
+    assert cli.main(["project", "add", "sneaky", str(project)]) == cli.EXIT_POLICY
     captured = capsys.readouterr()
     assert "inside" in captured.err
     assert "manager home" in captured.err

@@ -135,7 +135,7 @@ def test_c1_redaction_matrix_no_marker_in_output(redaction_config, capsys):
     assert len(bound) == 10
     for row, argv, err in bound:
         assert "--" in argv, row
-        assert err.startswith("error: Unknown project alias: "), (row, err)
+        assert err.startswith("project_unknown: Unknown project alias: "), (row, err)
 
 
 # ---------------------------------------------------------------------------
@@ -596,7 +596,7 @@ def test_redaction_dispatch_reuse_echoes_target_not_credential(redaction_config,
     argv = ["audit", "--token-file", marker, marker]
     assert cli.main(argv) == cli.EXIT_CONFIG
     output = capsys.readouterr()
-    assert output.err == f"error: Unknown project alias: {marker}\n"
+    assert output.err == f"project_unknown: Unknown project alias: {marker}\n"
     assert output.out == ""
 
 
@@ -721,7 +721,7 @@ def test_audit_warning_after_scope_selection(redaction_config, monkeypatch, caps
     assert cli.main([*argv, "unknown", "--json"]) == cli.EXIT_CONFIG
     out, err = capsys.readouterr()
     assert out == ""
-    assert err == "error: Unknown project alias: unknown\n"
+    assert err == "project_unknown: Unknown project alias: unknown\n"
 
     assert cli.main([*argv, "--help"]) == cli.EXIT_OK
     out, err = capsys.readouterr()

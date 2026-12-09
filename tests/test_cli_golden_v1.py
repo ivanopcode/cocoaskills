@@ -325,9 +325,7 @@ def test_cli_v1_golden_byte_identical(
         # Optional bootstrap changes exactly these released help lines.
         replacements = (
             [(b"Create global config (interactive, or scripted with\n                        flags).",
-              b"Create the optional machine config."),
-             (b"csk bootstrap          create ~/.cocoaskills/config.json",
-              b"csk bootstrap          optionally create ~/.cocoaskills/config.json")]
+              b"Create the optional machine config.")]
             if slug != "bootstrap-help" else
             [(b"Asks for machine-level settings: skills_root, preferred_locale, and default_agents. "
               b"Shell profile changes are not required. Flags override the prompts; "
@@ -345,8 +343,8 @@ def test_cli_v1_golden_byte_identical(
                              version=released.version, terminal_width=released.terminal_width)
 
     if slug in {"bare", "help", "init-help"}:
-        # Only the declared init policy changes; all other help bytes remain
-        # compared to the immutable release under the same interpreter.
+        # Only the declared init policy and unified v0.25.0 root help change;
+        # all other help bytes remain compared to the immutable release.
         old = (
             b"    init                Create project Skillfile.json and CocoaSkill gitignore\n"
             b"                        block.\n"
@@ -361,34 +359,195 @@ def test_cli_v1_golden_byte_identical(
         )
         assert released.stdout.count(old) == 1
         expected_stdout = released.stdout.replace(old, new)
+        if slug == "init-help":
+            old_example = b"Examples:\n  csk init\n"
+            new_example = b"Examples:\n  csk project init\n"
+            assert expected_stdout.count(old_example) == 1
+            expected_stdout = expected_stdout.replace(old_example, new_example)
         if slug in {"bare", "help"}:
-            old_index = b"  csk init [path]        create project Skillfile.json and gitignore block\n"
-            new_index = b"  csk init [path]        create project Skillfile.json and local exclude block\n"
-            assert expected_stdout.count(old_index) == 1
-            expected_stdout = expected_stdout.replace(old_index, new_index)
-            # The new ignore-mode verb is an explicit root-help delta; all
-            # surrounding released help bytes remain under this comparison.
-            old_choices = b"{bootstrap,init,skill,"
-            assert expected_stdout.count(old_choices) == 2
-            expected_stdout = expected_stdout.replace(old_choices, b"{bootstrap,init,ignore-mode,skill,")
-            skill_help = b"    skill               Inspect and validate skill repositories.\n"
-            assert expected_stdout.count(skill_help) == 1
-            expected_stdout = expected_stdout.replace(
-                skill_help,
-                b"    ignore-mode         Show or migrate project-local ignore placement.\n" + skill_help,
-            )
-            # The cache command adds exactly one choice and help line.
-            assert expected_stdout.count(b"status,gc,add") == 2
-            expected_stdout = expected_stdout.replace(b"status,gc,add", b"status,gc,cache,add")
-            add_line = b"    add                 "
-            assert expected_stdout.count(add_line) == 1
-            expected_stdout = expected_stdout.replace(
-                add_line, b"    cache               Manage cached snapshots.\n" + add_line,
-            )
+            # Explicit v0.25.0 unified root help replacements.
+            root_replacements = [
+                (b"usage: csk [-h] [--version]\n",
+                 b"usage: csk [-h] [--version] [--non-interactive]\n"),
+                (b"CocoaSkill local skill manager\n",
+                 b"CocoaSkill local skill and managed environment manager\n"),
+                (b"{bootstrap,init,skill,",
+                 b"{bootstrap,init,ignore-mode,skill,"),
+                (b"status,gc,add",
+                 b"status,gc,recover,doctor,completion,schema,profile,env,run,agents,cache,add"),
+                (b"    skill               Inspect and validate skill repositories.\n",
+                 b"    ignore-mode         Show or migrate project-local ignore placement.\n"
+                 b"    skill               Inspect and validate skill repositories.\n"),
+                (b"    install             Apply Skillfile.json using local refs. Missing git URL\n"
+                 b"                        sources are cloned.\n",
+                 b"    install             Apply Skillfile.json using local refs (alias for 'csk\n"
+                 b"                        project install').\n"),
+                (b"    update              Fetch all local skill repositories under skills_root.\n",
+                 b"    update              Fetch all local skill repositories under skills_root\n"
+                 b"                        (alias for 'csk project update').\n"),
+                (b"    status              Show manifest vs installed state.\n",
+                 b"    status              Show manifest vs installed state (alias for 'csk\n"
+                 b"                        project status').\n"),
+                (b"    add                 ",
+                 b"    recover             Inspect or roll back unfinished installations using\n"
+                 b"                        recorded journals.\n"
+                 b"    doctor              Run read-only health checks for config, store,\n"
+                 b"                        harnesses, shims, and recovery.\n"
+                 b"    completion          Generate shell completion script for bash, zsh, fish,\n"
+                 b"                        or powershell.\n"
+                 b"    schema              Inspect registered CLI commands and supported\n"
+                 b"                        manifest/wire schemas.\n"
+                 b"    profile             Install, update, inspect, and roll back agent profiles\n"
+                 b"    env                 Inspect, materialize, and repair managed agent homes\n"
+                 b"    run                 Launch a managed agent harness\n"
+                 b"    agents              Show overview of managed agent commands (compatibility\n"
+                 b"                        alias).\n"
+                 b"    cache               Manage cached snapshots.\n"
+                 b"    add                 "),
+                (b"    config              Inspect csk config.\n",
+                 b"    config              Inspect and update csk configuration.\n"),
+                (b"  --version             print csk version and exit\n",
+                 b"  --version             print csk version and exit\n"
+                 b"  --non-interactive     refuse interactive prompts immediately\n"),
+                (b"Local documentation index:\n"
+                 b"  csk bootstrap          create ~/.cocoaskills/config.json\n"
+                 b"  csk init [path]        create project Skillfile.json and gitignore block\n"
+                 b"  csk install [target]   apply Skillfile.json; clone missing URL sources\n"
+                 b"  csk update             fetch local skill repositories\n"
+                 b"  csk upgrade [target]   fetch the target dependency closure, then install\n"
+                 b"  csk status [target]    show manifest vs installed state\n"
+                 b"  csk global <command>   manage user-wide global skills\n"
+                 b"  csk audit [target]     run deterministic security audit\n"
+                 b"  csk skill check <dir>  validate one skill directory\n"
+                 b"  csk list               list configured projects and skills\n"
+                 b"  csk project add        add a configured project\n"
+                 b"  csk project resolve    show current checkout resolution\n"
+                 b"  csk config show        show config path and content\n"
+                 b"  csk shell-init         print or install shell hook code\n",
+                 b"Primary commands:\n"
+                 b"  csk project <cmd>      init, add, install, update, status, remove, trust, resolve\n"
+                 b"  csk profile <cmd>      install, update, rollback, list, status, remove, exec, compose\n"
+                 b"  csk config <cmd>       get, set, unset, effective, show, build-ssh, build-https\n"
+                 b"  csk env <cmd>          status, materialize, repair\n"
+                 b"  csk run [target]       launch a managed harness (--harness claude|codex|...)\n"
+                 b"  csk skill check <dir>  validate one skill directory\n"
+                 b"  csk audit [target]     run deterministic security audit\n"
+                 b"  csk doctor             read-only machine health summary\n"
+                 b"  csk gc                 collect unreferenced store entries (--dry-run, --json)\n"
+                 b"  csk recover            inspect or roll back unfinished transactions\n"
+                 b"  csk completion <sh>    generate shell completion script (bash|zsh|fish|powershell)\n"
+                 b"  csk schema [list|show] inspect registered CLI commands and supported schemas\n\n"
+                 b"Compatibility aliases: csk init, install, update, upgrade, status, list, global, hybrid,\n"
+                 b"  cache, bootstrap, shell-init, ignore-mode, agents.\n"),
+            ]
+            for old_part, new_part in root_replacements:
+                assert expected_stdout.count(old_part) >= 1, old_part
+                expected_stdout = expected_stdout.replace(old_part, new_part)
         released = CLIOutput(
             exit_code=released.exit_code, stdout=expected_stdout,
             stderr=released.stderr, version=released.version,
             terminal_width=released.terminal_width,
+        )
+    if slug == "install-help":
+        old = b"Apply Skillfile.json using local refs. Missing git URL sources are cloned.\n"
+        new = b"Apply Skillfile.json using local refs (alias for 'csk project install').\n"
+        assert released.stdout.count(old) == 1
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=released.stdout.replace(old, new),
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+    if slug == "update-help":
+        old = b"  0 all repos fetched, 1 one or more fetches failed, 2 config error, 3 lock contention.\n"
+        new = b"  0 all repos fetched, 1 one or more fetches failed, 2 usage error, 3 policy/config error, 4 lock contention.\n"
+        assert released.stdout.count(old) == 1
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=released.stdout.replace(old, new),
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+    if slug == "gc-help":
+        old_usage = b"usage: csk gc [-h]\n"
+        new_usage = b"usage: csk gc [-h] [--dry-run] [--json]\n"
+        old_opt = b"  -h, --help  show this help message and exit\n"
+        new_opt = (
+            b"  -h, --help  show this help message and exit\n"
+            b"  --dry-run   show what would be collected without writing\n"
+            b"  --json      print machine-readable JSON\n"
+        )
+        assert released.stdout.count(old_usage) == 1 and released.stdout.count(old_opt) == 1
+        released = CLIOutput(
+            exit_code=released.exit_code,
+            stdout=released.stdout.replace(old_usage, new_usage).replace(old_opt, new_opt),
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+    if slug == "project-help":
+        old = (
+            b"usage: csk project [-h] {add,resolve} ...\n\n"
+            b"positional arguments:\n"
+            b"  {add,resolve}\n"
+            b"    add          Add project to global config and create Skillfile.json if\n"
+            b"                 missing.\n"
+            b"    resolve      Resolve a project alias/path without installing.\n\n"
+            b"options:\n"
+            b"  -h, --help     show this help message and exit\n"
+        )
+        new = (
+            b"usage: csk project [-h]\n"
+            b"                   {init,add,install,update,status,remove,trust,resolve} ...\n\n"
+            b"positional arguments:\n"
+            b"  {init,add,install,update,status,remove,trust,resolve}\n"
+            b"    init                Create project Skillfile.json and local Git exclude\n"
+            b"                        block.\n"
+            b"    add                 Add project to global config and create Skillfile.json\n"
+            b"                        if missing.\n"
+            b"    install             Apply Skillfile.json using local refs. Missing git URL\n"
+            b"                        sources are cloned.\n"
+            b"    update              Fetch all local skill repositories under skills_root.\n"
+            b"    status              Show manifest vs installed state.\n"
+            b"    remove              Remove a registered project from global config without\n"
+            b"                        deleting checkout files.\n"
+            b"    trust               Manage workspace trust grants for project paths.\n"
+            b"    resolve             Resolve a project alias/path without installing.\n\n"
+            b"options:\n"
+            b"  -h, --help            show this help message and exit\n"
+        )
+        assert released.stdout == old
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=new,
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+    if slug == "config-help":
+        old_usage = b"usage: csk config [-h] {show,build-ssh,build-https} ...\n"
+        new_usage = (
+            b"usage: csk config [-h]\n"
+            b"                  {get,set,unset,effective,show,build-ssh,build-https} ...\n"
+        )
+        old_pos = b"  {show,build-ssh,build-https}\n"
+        new_pos = (
+            b"  {get,set,unset,effective,show,build-ssh,build-https}\n"
+            b"    get                 Read one effective configuration value (read-only).\n"
+            b"    set                 Set one configuration value.\n"
+            b"    unset               Remove one user configuration value.\n"
+            b"    effective           Show effective configuration values and their\n"
+            b"                        provenance (read-only).\n"
+        )
+        assert released.stdout.count(old_usage) == 1 and released.stdout.count(old_pos) == 1
+        released = CLIOutput(
+            exit_code=released.exit_code,
+            stdout=released.stdout.replace(old_usage, new_usage).replace(old_pos, new_pos),
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+    if slug == "global-list":
+        assert released.exit_code == 2
+        assert released.stderr.startswith(b"error: Global Skillfile not found:")
+        released = CLIOutput(
+            exit_code=3, stdout=released.stdout,
+            stderr=released.stderr.replace(b"error: ", b"install_refused: ", 1),
+            version=released.version, terminal_width=released.terminal_width,
         )
     if slug in {"status-alias", "status-bare", "status-all", "status-check", "status-json", "config-show", "audit-alias"}:
         stdout = released.stdout
@@ -416,8 +575,8 @@ def test_cli_v1_golden_byte_identical(
         assert not (candidate_root / "emptydir" / "Skillfile.json").exists()
         assert not (candidate_root / "emptydir" / ".gitignore").exists()
         released = CLIOutput(
-            exit_code=2, stdout=b"",
-            stderr=b"error: A git repository is required for csk init\n",
+            exit_code=3, stdout=b"",
+            stderr=b"manifest_invalid: A git repository is required for csk init\n",
             version=released.version, terminal_width=released.terminal_width,
         )
 

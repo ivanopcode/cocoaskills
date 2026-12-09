@@ -176,7 +176,7 @@ def test_show_exclude_source_is_project_owned_and_read_only(tmp_path, monkeypatc
         exclude.parent.symlink_to(parent_target, target_is_directory=True)
     else:
         exclude.mkdir()
-    assert cli.main(['ignore-mode', 'show', '--json']) == 2
+    assert cli.main(['ignore-mode', 'show', '--json']) == cli.EXIT_POLICY
     output = capsys.readouterr()
     assert 'git_exclude_invalid' in output.err
     assert output.out == ''

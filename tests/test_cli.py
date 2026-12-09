@@ -196,7 +196,7 @@ def test_cli_init_non_git_refuses_without_writes(monkeypatch, tmp_path, capsys):
     code = cli.main(["init"])
     captured = capsys.readouterr()
 
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "git repository is required" in captured.err
     assert not (project / "Skillfile.json").exists()
     assert not (project / ".gitignore").exists()
@@ -223,7 +223,7 @@ def test_cli_init_rejects_nested_project(tmp_path):
     nested = project / "Nested"
     nested.mkdir()
 
-    assert cli.main(["init", str(nested)]) == cli.EXIT_CONFIG
+    assert cli.main(["init", str(nested)]) == cli.EXIT_POLICY
 
 
 # Initializing Git after the refusal lets init produce an installable empty project.
@@ -231,7 +231,7 @@ def test_cli_init_non_git_then_git_init_leaves_installable_empty_project(monkeyp
     make_skill_repo(skills_root, "unused", tag="v1")
     project = tmp_path / "plain-project"
     project.mkdir()
-    assert cli.main(["init", str(project)]) == cli.EXIT_CONFIG
+    assert cli.main(["init", str(project)]) == cli.EXIT_POLICY
     run(["git", "init"], project)
     run(["git", "branch", "-M", "main"], project)
     assert_own_git_repo(project)
@@ -732,7 +732,7 @@ def test_cli_install_dot_without_skillfile_returns_clean_config_error(monkeypatc
     monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
     monkeypatch.chdir(tmp_path)
 
-    assert cli.main(["install", "."]) == cli.EXIT_CONFIG
+    assert cli.main(["install", "."]) == cli.EXIT_POLICY
 
 
 def test_cli_bare_install_without_skillfile_hints_all(monkeypatch, tmp_path, csk_home, skills_root, capsys):
@@ -752,7 +752,7 @@ def test_cli_bare_install_without_skillfile_hints_all(monkeypatch, tmp_path, csk
     monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
     monkeypatch.chdir(tmp_path)
 
-    assert cli.main(["install"]) == cli.EXIT_CONFIG
+    assert cli.main(["install"]) == cli.EXIT_POLICY
     err = capsys.readouterr().err
 
     assert "no Skillfile.json found" in err
@@ -884,7 +884,7 @@ def test_cli_project_add_requires_existing_path(monkeypatch, tmp_path, csk_home)
         encoding="utf-8",
     )
     monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
-    assert cli.main(["project", "add", "app", str(tmp_path / "does-not-exist")]) == cli.EXIT_CONFIG
+    assert cli.main(["project", "add", "app", str(tmp_path / "does-not-exist")]) == cli.EXIT_POLICY
 
 
 def test_cli_missing_skills_root_returns_config_exit(monkeypatch, tmp_path, csk_home):
@@ -895,7 +895,7 @@ def test_cli_missing_skills_root_returns_config_exit(monkeypatch, tmp_path, csk_
     )
     monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["install"]) == cli.EXIT_CONFIG
+    assert cli.main(["install"]) == cli.EXIT_POLICY
 
 
 def test_cli_lock_contention_returns_lock_exit(tmp_path, csk_home, skills_root):
@@ -1043,8 +1043,8 @@ def test_cli_add_and_remove_edit_project_skillfile(monkeypatch, tmp_path, csk_ho
     # Schema-1 removal still applies with install; only source schemas need upgrade.
     assert "Run 'csk install' to apply." in capsys.readouterr().out
 
-    # Removing an undeclared skill is a config error.
-    assert cli.main(["remove", "skill-a"]) == 2
+    # Removing an undeclared skill is a manifest/policy error.
+    assert cli.main(["remove", "skill-a"]) == cli.EXIT_POLICY
     assert "not declared" in capsys.readouterr().err
 
 
@@ -1070,7 +1070,7 @@ def test_cli_remove_guidance_matches_edited_schema(
     path = project / "Skillfile.json"
     edited = path.read_bytes()
     assert json.loads(edited)["skills"] == []
-    assert cli.main(["remove", "skill-a", "--project", "app"]) == 2
+    assert cli.main(["remove", "skill-a", "--project", "app"]) == cli.EXIT_POLICY
     assert "not declared" in capsys.readouterr().err
     assert path.read_bytes() == edited
 
@@ -1081,7 +1081,7 @@ def test_cli_add_rejects_invalid_name_without_writing(monkeypatch, tmp_path, csk
     _register_project(monkeypatch, csk_home, skills_root, project)
     monkeypatch.chdir(project)
 
-    assert cli.main(["add", "../evil", "--tag", "v1"]) == 2
+    assert cli.main(["add", "../evil", "--tag", "v1"]) == cli.EXIT_POLICY
     data = json.loads((project / "Skillfile.json").read_text(encoding="utf-8"))
     assert data["skills"] == []
 
@@ -1119,7 +1119,7 @@ def test_cli_bootstrap_non_interactive(monkeypatch, tmp_path, capsys):
 
     # Empty skills_root is rejected.
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "cfg2" / "config.json"))
-    assert cli.main(["bootstrap", "--non-interactive", "--skills-root", " "]) == 2
+    assert cli.main(["bootstrap", "--non-interactive", "--skills-root", " "]) == cli.EXIT_POLICY
     assert "skills_root" in capsys.readouterr().err
 
 
@@ -1667,7 +1667,7 @@ def test_cli_commands_parse_before_reporting_unloadable_config(
     _break_registered_config(monkeypatch, tmp_path, project, kind, cfg_path)
 
     # Even native permission and component errors use the configuration exit and retain their cause.
-    assert cli.main(["status", "app"]) == cli.EXIT_CONFIG, kind
+    assert cli.main(["status", "app"]) == cli.EXIT_POLICY, kind
     err = capsys.readouterr().err
     assert "config" in err.lower() and "invalid choice" not in err, (kind, err)
     assert "Traceback" not in err, (kind, err)
@@ -1685,7 +1685,7 @@ def test_cli_commands_parse_before_reporting_unloadable_config(
             assert f"[Errno {native_errno[kind]}]" in err
 
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "missing-check-config.json"))
-    assert cli.main(["check", "app"]) == 2, kind
+    assert cli.main(["check", "app"]) == (cli.EXIT_POLICY if kind == "system-config-malformed" else cli.EXIT_USAGE), kind
     check_error = capsys.readouterr().err
     # Removing only the user file preserves system-policy refusals; otherwise no project is registered.
     expected = "Malformed JSON in system config" if kind == "system-config-malformed" else "Unknown project alias: app"
@@ -2341,8 +2341,8 @@ _SECRET_CLASS_SURFACES = (
     ("check", ["check", "app"], 1),
     ("install", ["install", "app"], 1),
     ("upgrade", ["upgrade", "app"], 1),
-    ("status", ["status", "app"], 2),
-    ("status-json", ["status", "app", "--json"], 2),
+    ("status", ["status", "app"], 3),
+    ("status-json", ["status", "app", "--json"], 3),
 )
 _SECRET_CLASS_SURFACE_IDS = [surface[0] for surface in _SECRET_CLASS_SURFACES]
 
@@ -2575,7 +2575,7 @@ def test_cli_status_structural_error_renders_diagnostic(monkeypatch, tmp_path, c
     _register_draft_project(monkeypatch, csk_home, skills_root, project)
     _enable_env_opt_in(monkeypatch)
 
-    assert cli.main(["status", "app"]) == 2
+    assert cli.main(["status", "app"]) == cli.EXIT_POLICY
     _assert_diagnostic(
         capsys.readouterr().err,
         code="source_name_conflict",
@@ -3475,7 +3475,7 @@ def test_cli_status_transport_exhaustion_renders_attempts(
         raise _exhaustion_error()
 
     monkeypatch.setattr(status.source_publish, "evaluate_schema2_installation", faulted)
-    assert cli.main(["status", "app"]) == 2
+    assert cli.main(["status", "app"]) == cli.EXIT_POLICY
     assert reached, "the injected fault must reach the real call site"
     err = capsys.readouterr().err
     assert "repository_endpoint_unavailable:" in err, err
@@ -3722,7 +3722,7 @@ def test_cli_launch_installed_state_needs_no_live_inputs(
     assert after == before
 
 
-@pytest.mark.parametrize("flags, code", [([], cli.EXIT_CONFIG), (["--if-missing"], cli.EXIT_OK)])
+@pytest.mark.parametrize("flags, code", [([], cli.EXIT_POLICY), (["--if-missing"], cli.EXIT_OK)])
 def test_bootstrap_racing_a_first_writer_preserves_its_bytes(tmp_path, monkeypatch, capsys, flags, code):
     # A competing writer is kept intact; the race diagnostic recommends inspecting the winner.
     path = tmp_path / "config.json"

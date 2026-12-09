@@ -27,7 +27,7 @@ def test_machine_input(tmp_path, capsys, row):
     if row["want"] == "accept":
         assert rc == 0
     else:
-        assert rc == 2 and output.err.strip() == "error: " + row["want"] + ": extensions.claude_env"
+        assert rc == cli.EXIT_POLICY and output.err.strip() == row["want"] + ": extensions.claude_env"
         assert not output.out
 
 
@@ -179,8 +179,8 @@ def test_machine_upgrade_preserves_backup(tmp_path, monkeypatch, capsys):
     backup = cfg.with_name("config.json.schema-1.bak")
     backup.write_bytes(b"other-backup")
     argv = ["env", "claude-env", "set", str(budget)]
-    assert cli.main(argv) == 2
-    assert capsys.readouterr().err.strip() == "error: config_backup_conflict"
+    assert cli.main(argv) == cli.EXIT_POLICY
+    assert capsys.readouterr().err.strip() == "config_backup_conflict"
     assert cfg.read_bytes() == old and backup.read_bytes() == b"other-backup"
 
     backup.unlink()
@@ -222,14 +222,14 @@ def test_machine_set_refuses_unsafe_home_before_lock(tmp_path, monkeypatch, caps
         real.chmod(0o777)
     monkeypatch.setenv("CSK_CONFIG", str(root / "config.json"))
     monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(tmp_path / "absent-system.json"))
-    assert cli.main(["env", "claude-env", "set", str(source)]) == 2
+    assert cli.main(["env", "claude-env", "set", str(source)]) == cli.EXIT_POLICY
     err = capsys.readouterr().err.strip()
     if os.name == "nt":
-        assert err == "error: config_path_unsafe"
+        assert err == "config_path_unsafe"
     elif unsafe == "linked":
-        assert err == "error: environment_write_would_follow_link"
+        assert err == "environment_write_would_follow_link"
     else:
-        assert err == f"error: environment_store_untrusted: permissions: {root}"
+        assert err == f"environment_store_untrusted: permissions: {root}"
     assert {p.name: p.read_bytes() for p in real.iterdir()} == original
 
 

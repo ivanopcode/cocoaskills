@@ -149,7 +149,7 @@ def test_preflight_display_and_semantics(tmp_path, monkeypatch, capsys, value):
             def dispatch(args):
                 raise failure
             patch.setattr(cli, '_dispatch', dispatch)
-            assert cli.main(['install']) == (cli.EXIT_CONFIG if wrapped else cli.EXIT_PARTIAL_FAIL)
+            assert cli.main(['install']) == (cli.EXIT_POLICY if wrapped else cli.EXIT_PARTIAL_FAIL)
             captured = capsys.readouterr()
         assert_display(captured.out + captured.err)
     # Unknown evidence cannot become a terminal-safety rejection or a new refusal.

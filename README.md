@@ -437,26 +437,79 @@ csk hybrid add workflow-lint --git git@gitlab.example.com:skills/workflow-lint.g
 
 ## Команды
 
-Раздел содержит обзор основных команд `csk` по пяти функциональным группам.
+Раздел содержит обзор основных команд `csk` (стабилизированная грамматика `v0.25.0`). Прежние корневые формы (`csk init`, `csk install`, `csk update`, `csk status`, `csk agents`, `csk run codex_cli ...`) сохраняются как алиасы обратной совместимости.
 
-<details>
-<summary>Проект</summary>
+<details open>
+<summary>Проект (`csk project`)</summary>
 
 ```bash
-csk init [path]                     # Инициализирует Skillfile.json и локальные Git excludes
-csk add <name>                      # Добавляет или обновляет объявление скилла в Skillfile.json
-csk remove <name>                   # Удаляет объявление скилла из Skillfile.json
-csk status [target]                 # Показывает статус установленных скиллов и манифеста
-csk check [target]                  # Проверяет Skillfile без установки
-csk list                            # Выводит список зарегистрированных проектов и скиллов
-csk project add <alias> <path>      # Сохраняет абсолютный путь проекта в глобальной конфигурации
+csk project init [path]             # Инициализирует Skillfile.json и локальные Git excludes
+csk project add <alias> <path>      # Регистрирует проект (отклоняет зарезервированные алиасы и UUID)
+csk project install [target]        # Устанавливает объявленные скиллы по локальным git-ссылкам
+csk project update                  # Выполняет git fetch для всех источников в skills_root
+csk project status [target]         # Показывает статус установленных скиллов и манифеста
+csk project remove <alias>          # Удаляет регистрацию проекта без удаления файлов на диске
+csk project trust <add|list|remove|unbind> ...  # Управляет доверием проектных путей
 csk project resolve [target]        # Показывает резолюцию манифеста и целевых путей
+csk add <name> / csk remove <name>  # Добавляет или удаляет объявление скилла в Skillfile.json
+csk check [target] / csk upgrade    # Проверяет Skillfile / обновляет лок и устанавливает
+csk list                            # Выводит список зарегистрированных проектов и скиллов
 ```
 
 </details>
 
 <details>
-<summary>Скиллы и зависимости</summary>
+<summary>Профили, окружения и запуск (`csk profile`, `csk env`, `csk run`)</summary>
+
+```bash
+csk profile install <src> [--as NAME] [--dry-run] [--json]
+csk profile update [name] [--all] [--dry-run] [--json]
+csk profile rollback <name> [pin] [--json]
+csk profile status [name] [--json]
+csk profile list / csk profile remove <name> [--dry-run] [--json]
+csk profile compose <name> add|remove|list ...  # поддерживаются оба порядка аргументов
+csk profile exec <name> -- <cmd...>
+
+csk env status [harness] [--profile P] [--json] [--check]
+csk env materialize --harness <H> --into <dir> [--profile P]
+csk env repair [--harness H] [--profile P] [--dry-run] [--json]
+
+csk run [project|path] --harness claude|codex|antigravity|opencode|pi|muse \
+    [--profile P] [--cwd DIR] [--env K=V]... [--permissions native|yolo] \
+    [--model M] [--effort E] [--check] [--json] [--no-defaults] [-- <native args...>]
+```
+
+По умолчанию `csk run` использует безопасный режим `--permissions native`; `--check` выполняет строго read-only проверку без ремонта файлов на диске.
+
+</details>
+
+<details>
+<summary>Конфигурация и диагностика (`csk config`, `csk doctor`, `csk gc`, `csk recover`)</summary>
+
+```bash
+csk config get <key> [--json]       # Читает действующее значение ключа (read-only)
+csk config set <key> <value>        # Изменяет машинную настройку или environment knob
+csk config unset <key>              # Удаляет пользовательское переопределение ключа
+csk config effective [--json]       # Показывает действующие настройки и их источник
+csk config show                     # Выводит путь и содержимое текущей конфигурации
+
+csk skill check <dir> [--json]      # Проверяет структуру, манифест и сетевые контакты скилла
+csk audit [target] [--all] [--json] # Запускает детерминированный аудит безопасности
+csk doctor [--all] [--json]         # Read-only сводка здоровья (конфиг, store, харнесы, shims, recovery)
+csk gc [--dry-run] [--json]         # Очищает неиспользуемые артефакты (0 записей при --dry-run)
+csk recover [--rollback ID] [--dry-run] [--json] # Просмотр или откат незавершённых транзакций
+csk completion <bash|zsh|fish|powershell>        # Генерация автодополнения shell
+csk schema [list|show <name>] [--json]           # Просмотр зарегистрированных команд и JSON-схем
+csk shell-init                      # Генерирует или устанавливает хук активации PATH
+csk bootstrap                       # При необходимости создаёт ~/.cocoaskills/config.json
+```
+
+Коды выхода унифицированы по всему CLI: `0` — успех, `1` — ошибка I/O/сети/внешней утилиты, `2` — ошибка аргументов/синтаксиса (0 побочных эффектов), `3` — отказ политики/аудита/схемы/безопасности, `4` — конфликт лока или активного lease, `5` — рассинхрон состояния (требуется явный `update`/`recover`/`repair`). Флаг `--non-interactive` (а также не-TTY или `CI`/`GITHUB_ACTIONS`/`GITLAB_CI`/`BUILDKITE`/`JENKINS_URL`) отключает интерактивные запросы.
+
+</details>
+
+<details>
+<summary>Скиллы и зависимости (v1-алиасы)</summary>
 
 ```bash
 csk install [target]                # Устанавливает объявленные скиллы по локальным git-ссылкам
@@ -705,12 +758,12 @@ csk profile install https://github.com/relux-works/curator-profile-colab-g4.git 
 csk profile exec colab-g4-keeper -- colab --help
 # Первый вход в Google Colab выполните в своём терминале
 csk profile exec colab-g4-keeper -- colab usage
-csk run codex_cli --profile colab-g4-keeper --permissions native
+csk run --harness codex --profile colab-g4-keeper
 ```
 
-По URL CocoaSkills выбирает последний подходящий тег. Для воспроизводимой установки добавьте к первой команде `--tag v0.1.2` или `--revision` с полным SHA коммита. При установке CocoaSkills проверяет системные команды, собирает `colab-glm53` из Go-исходников и устанавливает `colab` из каталога инструментов. Обе CLI попадают в `PATH` запущенного агента. Вызов `colab --help` позволяет проверить установку до входа в Google.
+По URL CocoaSkills выбирает последний подходящий тег. Для воспроизводимой установки добавьте к первой команде `--tag v0.1.2` или `--revision` с полным SHA коммита. При установке CocoaSkills проверяет системные команды, собирает `colab-glm53` из Go-исходников и устанавливает `colab` из каталога инструментов. Обе CLI попадают в `PATH` запущенного агента. Вызов `colab --help` позволяет проверить установку до входа в Google. Режим `--permissions native` действует по умолчанию; прежняя форма `csk run codex_cli --profile colab-g4-keeper` сохранена как deprecated-алиас.
 
-Install a local role package with `csk profile install /absolute/path/to/role`. Use `csk env resolve claude_code --profile ROLE --repair --format json` to provision a managed home and inspect its launch fragment. Launch the agent with `csk run claude_code --profile ROLE --permissions native`. Supply vendor arguments after `--`. Settings, installed generations, home markers and station records live beside the manager config file.
+Install a local role package with `csk profile install /absolute/path/to/role`. Use `csk env repair --harness claude --profile ROLE` to provision a managed home, `csk env status claude --profile ROLE --json` to inspect it, and `csk run --harness claude --profile ROLE` to launch the agent (safe `native` permissions by default; pass vendor arguments after `--`). Settings, installed generations, home markers and station records live beside the manager config file.
 
 `csk agents --help` lists the managed-agent command groups. `csk station create --help` describes station identity, runtime, mailbox and wake policy. `csk station up ID`, `csk station deliver ID --request-id REQUEST TEXT` and `csk station down ID` launch, address and stop a station.
 

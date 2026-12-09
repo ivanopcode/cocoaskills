@@ -120,7 +120,7 @@ def _concurrent_witness(consumers, tmp_path, schema, operation, linked, disabled
                 child.wait()
     data = (repository / '.git/info/exclude').read_bytes()
     if disabled and not drop_preimage:
-        assert children[0].returncode == (2 if operation == 'init' else 1), outputs
+        assert children[0].returncode == (3 if operation == 'init' else 1), outputs
         assert "Git info/exclude changed during planning" in outputs[0][1]
         assert children[1].returncode == 0, outputs
         assert gitignore_gate.project_block(data, gitignore_gate.project_key(projects[0])) is None

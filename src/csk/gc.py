@@ -115,6 +115,95 @@ def collect_runtime(
     )
 
 
+def collect_runtime_dry_run(config: GlobalConfig, csk_home: Path) -> GcStats:
+    """Plan garbage collection strictly read-only without creating locks or files."""
+    stats = GcStats()
+    if not os.path.lexists(csk_home):
+        return stats
+    csk_home = retention.trusted_root(csk_home)
+    engine = transactions.TransactionEngine(csk_home)
+    engine.check_recovery_for_plan()
+    references = _References()
+    warnings: list[str] = []
+    try:
+        retention.directory_chain(csk_home)
+        known = _load_consumers_strict(csk_home)
+    except (OSError, ValueError) as exc:
+        known = []
+        warnings.append(f"consumer registry is uncertain; retaining referenced state: {exc}")
+
+    scope_roots: dict[Path, Path] = {}
+    for project in config.projects.values():
+        root = retention.trusted_root(project.path)
+        scope_roots[root] = root / ".agents" / "skills"
+    for consumer in known:
+        root = retention.trusted_root(consumer)
+        scope_roots[root] = root / ".agents" / "skills"
+    for name in ("global", "hybrid"):
+        scope_roots[csk_home / name] = csk_home / name / "skills"
+    active: set[Path] = set()
+    for scope, store in scope_roots.items():
+        try:
+            if not retention.directory_chain(scope):
+                continue
+        except (OSError, ValueError) as exc:
+            active.add(scope)
+            warnings.append(f"consumer {scope} is uncertain; retaining it: {exc}")
+            continue
+        try:
+            if _collect_scope_lock(scope, references):
+                active.add(scope)
+        except (OSError, ValueError, SourceError) as exc:
+            active.add(scope)
+            warnings.append(f"uncertain source lock at {scope}: {exc}")
+        try:
+            if not retention.directory_chain(store):
+                continue
+            found, problems = _collect_marker_root(store, references)
+            warnings.extend(problems)
+            if found or problems:
+                active.add(scope)
+        except (OSError, ValueError) as exc:
+            active.add(scope)
+            warnings.append(f"consumer {scope} is uncertain; retaining it: {exc}")
+    try:
+        references.commits.update(_installed_profile_commits(csk_home))
+    except (OSError, ValueError) as exc:
+        warnings.append(f"installed profile locks are uncertain; retaining referenced state: {exc}")
+    if warnings:
+        stats.warnings.extend(warnings)
+        stats.warnings.append(
+            "GC retained runtime, snapshot, and build entries because the mark phase was incomplete"
+        )
+        return stats
+    alive = [p for p in known if retention.trusted_root(p) in active]
+    stats.consumers_pruned = len(known) - len(alive)
+
+    runtime_root = csk_home / "runtime"
+    if os.path.lexists(runtime_root) and not runtime_root.is_symlink() and runtime_root.is_dir():
+        for skill_dir in runtime_root.iterdir():
+            if skill_dir.is_symlink() or not skill_dir.is_dir():
+                continue
+            for commit_dir in skill_dir.iterdir():
+                if _ORPHAN_RE.match(commit_dir.name) or commit_dir.is_symlink() or not commit_dir.is_dir():
+                    continue
+                if (skill_dir.name, commit_dir.name) not in references.runtime:
+                    stats.runtime_removed += 1
+
+    snapshots_root = csk_home / "cache" / "snapshots"
+    if os.path.lexists(snapshots_root) and not snapshots_root.is_symlink() and snapshots_root.is_dir():
+        for source_dir in snapshots_root.iterdir():
+            if source_dir.is_symlink() or not source_dir.is_dir():
+                continue
+            for commit_dir in source_dir.iterdir():
+                if commit_dir.is_symlink() or not commit_dir.is_dir():
+                    continue
+                if (source_dir.name, commit_dir.name) not in references.snapshots and commit_dir.name not in references.commits:
+                    stats.snapshots_removed += 1
+    stats.snapshot_sweep_complete = True
+    return stats
+
+
 def _collect_locked(
     config: GlobalConfig,
     csk_home: Path,

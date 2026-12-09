@@ -19,6 +19,7 @@ from .agent_profiles_store import (
     record, render, save, scan, write_tree,
 )
 from .locking import ManagerHomeLock
+from .terminal import terminal_text
 
 HEX = re.compile(r"[a-f0-9]{64}")
 
@@ -577,6 +578,169 @@ def _import(home: Path, cfg: config.GlobalConfig, name: str, accept: bool) -> di
     return {"path": str(source)}
 
 
+def normalize_compose_args(rest: list[str]) -> list[str]:
+    """Accept both ``compose <name> add|remove|list ...`` and ``compose add|remove|list <name> ...``."""
+    verbs = {"add", "remove", "list"}
+    if len(rest) >= 2 and rest[0] not in verbs and not rest[0].startswith("-") and rest[1] in verbs:
+        return [rest[1], rest[0], *rest[2:]]
+    return rest
+
+
+def _profile_status_rows(home: Path, selected: str | None) -> list[dict[str, Any]]:
+    """Collect read-only profile status rows without creating or mutating any files."""
+    try:
+        regs, store, _ = _locations(home)
+    except FileNotFoundError as exc:
+        if selected is not None:
+            raise ProfileError("profile_unknown", ident(selected)) from exc
+        return []
+    names = [ident(selected)] if selected is not None else _list(regs)
+    knobs = _load_config(home).environments
+    scoped = knobs.get("scoped_current", {})
+    rows: list[dict[str, Any]] = []
+    for name in names:
+        meta = _registration(regs, name)
+        view = load_profile(home, name)
+        history_dir = store.parent / "history" / name
+        retained: list[str] = []
+        if history_dir.is_dir() and not history_dir.is_symlink():
+            pins = sorted(entry.name for entry in history_dir.iterdir())
+            if any(not HEX.fullmatch(pin) for pin in pins):
+                raise ProfileError("environment_store_untrusted")
+            retained = ["sha256:" + pin for pin in pins]
+        previous = meta.get("previous")
+        rows.append(
+            {
+                "name": name,
+                "pin": view["pin"],
+                "previous": ("sha256:" + previous) if isinstance(previous, str) else None,
+                "retained_generations": retained,
+                "current": knobs.get("current_profile") == name,
+                "scopes": sorted(k for k, v in scoped.items() if v == name),
+                "source": meta["source"],
+                "overlays": meta["overlays"],
+                "members": view["members"],
+                "has_commands": bool(view.get("command_fragment")),
+            }
+        )
+    return rows
+
+
+def _render_profile_status_text(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "No profiles installed"
+    lines: list[str] = []
+    for row in rows:
+        flags = []
+        if row["current"]:
+            flags.append("current")
+        if row["scopes"]:
+            flags.append("scopes=" + ",".join(row["scopes"]))
+        suffix = f" ({'; '.join(flags)})" if flags else ""
+        lines.append(f"{terminal_text(row['name'])}: {row['pin'][:19]}{terminal_text(suffix)}")
+        if row["previous"]:
+            lines.append(f"  previous: {row['previous'][:19]}")
+        lines.append(f"  generations: {len(row['retained_generations'])}")
+        lines.append(f"  members: {len(row['members'])}")
+    return "\n".join(lines)
+
+
+def _dry_run_install(home: Path, cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
+    if args.use:
+        _scope(cfg, None)
+    req = {k: getattr(args, k) for k in ("range", "tag", "revision", "directory") if getattr(args, k)}
+    src = declaration(args.source, req)
+    overlay_map = dict(cfg.environments.get("overlays", {}))
+    overlays = overlay_map.get(args.alias, []) if args.alias else None
+    packages, lock = graph(home, src, overlays, cfg)
+    name = ident(args.alias or lock["root"])
+    pin = "sha256:" + _pin(lock)
+    try:
+        regs, _, _ = _locations(home)
+        existing = _registration(regs, name)
+    except (FileNotFoundError, ProfileError) as exc:
+        if isinstance(exc, ProfileError) and exc.code != "profile_unknown":
+            raise
+        existing = None
+    if existing is not None and existing["source"] != src:
+        raise ProfileError("profile_name_taken")
+    payload = {
+        "dry_run": True,
+        "action": "install",
+        "name": name,
+        "pin": pin,
+        "existing_pin": ("sha256:" + existing["lock"]) if existing else None,
+        "changed": existing is None or existing["lock"] != pin[7:],
+        "members": len(packages),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        print(f"dry-run: install profile {terminal_text(name)} ({pin[:19]})")
+    return 0
+
+
+def _dry_run_update(home: Path, cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
+    if args.name and args.all:
+        raise ProfileError("profile_update_invalid")
+    knobs = cfg.environments
+    overlay_map = dict(knobs.get("overlays", {}))
+    regs, _, _ = _locations(home)
+    names = _list(regs) if args.all else [ident(args.name or knobs.get("current_profile"))]
+    plans: list[dict[str, Any]] = []
+    for name in names:
+        r = _registration(regs, name)
+        try:
+            _, lock = graph(home, r["source"], overlay_map.get(name, []), cfg)
+        except ProfileError as exc:
+            if exc.code == "profile_audit_blocked":
+                raise ProfileError("profile_update_blocked", str(exc)) from exc
+            raise
+        planned = _pin(lock)
+        plans.append(
+            {
+                "name": name,
+                "current_pin": "sha256:" + r["lock"],
+                "planned_pin": "sha256:" + planned,
+                "changed": planned != r["lock"],
+            }
+        )
+    if getattr(args, "json", False):
+        print(json.dumps({"dry_run": True, "action": "update", "profiles": plans}, sort_keys=True))
+    else:
+        for row in plans:
+            state = "would update" if row["changed"] else "up-to-date"
+            print(f"dry-run: {terminal_text(row['name'])}: {state} ({row['planned_pin'][:19]})")
+    return 0
+
+
+def _dry_run_remove(home: Path, cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
+    knobs = cfg.environments
+    regs, _, _ = _locations(home)
+    name = ident(args.name)
+    r = _registration(regs, name)
+    if name == knobs.get("current_profile") or name in knobs.get("scoped_current", {}).values():
+        raise ProfileError("profile_in_use")
+    from .agent_env import ensure_profile_idle
+    ensure_profile_idle(home, name)
+    root_name = load_profile(home, name)["lock"]["root"]
+    for other in _list(regs):
+        if other != name and any(row["overlay"] and row["name"] == root_name for row in load_profile(home, other)["members"]):
+            raise ProfileError("profile_in_use")
+    payload = {
+        "dry_run": True,
+        "action": "remove",
+        "name": name,
+        "pin": "sha256:" + r["lock"],
+        "purge": bool(args.purge),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        print(f"dry-run: remove profile {terminal_text(name)} ({payload['pin'][:19]})")
+    return 0
+
+
 def _generation(home: Path, args: argparse.Namespace) -> int:
     from .agent_env import ensure_profile_idle, publish_activation
     from .transactions import TransactionEngine
@@ -607,8 +771,10 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
         ensure_profile_idle(home, name)
         if view.get("command_fragment"):
             from .agent_profiles_commands import verify
-            verify(home,name,selected,view["command_fragment"],full=True)
+            verify(home, name, selected, view["command_fragment"], full=True)
         if active["lock"] == selected:
+            if getattr(args, "json", False):
+                print(json.dumps({"name": name, "pin": "sha256:" + selected, "changed": False}, sort_keys=True))
             return 0
         cfg = _load_config(home)
         overlays = dict(cfg.environments.get("overlays", {}))
@@ -619,8 +785,16 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
         target["previous"] = active["lock"]
         changes[regs / (name + ".json")] = protocol_json.canonical_bytes(target)
         publish_activation(home, [], lock, changes)
-        print("environment_home_stale: refresh materialized scopes with profile use", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "name": name,
+                "pin": "sha256:" + selected,
+                "previous": "sha256:" + active["lock"],
+                "changed": True,
+            }, sort_keys=True))
+        print("environment_home_stale: refresh materialized scopes with csk env repair or profile use", file=sys.stderr)
         return 0
+
 
 def command(args: argparse.Namespace) -> int:
     op = args.profile_action
@@ -628,9 +802,31 @@ def command(args: argparse.Namespace) -> int:
         from .agent_generation_evidence import inspect
         return inspect(args)
     home = config.config_path().absolute().parent
+    if op == "status":
+        rows = _profile_status_rows(home, getattr(args, "name", None))
+        if getattr(args, "json", False):
+            payload: Any = rows[0] if getattr(args, "name", None) is not None else rows
+            print(json.dumps(payload, sort_keys=True))
+        else:
+            print(_render_profile_status_text(rows))
+        return 0
+    if op == "rollback":
+        gen_args = argparse.Namespace(
+            name=args.name,
+            pin=getattr(args, "pin", None),
+            generation_action="activate" if getattr(args, "pin", None) else "rollback",
+            json=getattr(args, "json", False),
+        )
+        return _generation(home, gen_args)
     if op in ("install", "import", "update"):
         from .agent_profiles_graph import require_profile_install_posture
         require_profile_install_posture(_load_config(home))
+    if op == "install" and getattr(args, "dry_run", False):
+        return _dry_run_install(home, _load_config(home), args)
+    if op == "update" and getattr(args, "dry_run", False):
+        return _dry_run_update(home, _load_config(home), args)
+    if op == "remove" and getattr(args, "dry_run", False):
+        return _dry_run_remove(home, _load_config(home), args)
     if op in ("install", "import") and args.use or op == "use" and not args.clear:
         _scope(_load_config(home), getattr(args, "env", None))
     if op == "tools":
@@ -743,15 +939,22 @@ def command(args: argparse.Namespace) -> int:
                                 imported=op == "import", confirm=getattr(args, "confirm_system_delta", False))
             if args.use:
                 _activate(home, name, cfg, None, lock, takeover=args.takeover)
-            print(name)
+            if getattr(args, "json", False):
+                print(json.dumps({"name": name, "pin": load_profile(home, name)["pin"], "action": "installed"}, sort_keys=True))
+            else:
+                print(name)
             return 0
         regs, _, _ = _locations(home)
         if op == "update":
             if args.name and args.all:
                 raise ProfileError("profile_update_invalid")
+            updated_rows: list[dict[str, Any]] = []
             for name in _list(regs) if args.all else [ident(args.name or knobs.get("current_profile"))]:
                 r = _registration(regs, name)
                 _publish(home, cfg, r["source"], name, overlay_map.get(name, []), held=lock, confirm=args.confirm_system_delta, updating=True)
+                updated_rows.append({"name": name, "pin": load_profile(home, name)["pin"]})
+            if getattr(args, "json", False):
+                print(json.dumps({"action": "updated", "profiles": updated_rows}, sort_keys=True))
             return 0
         name = ident(args.name)
         orphan = False
@@ -806,44 +1009,41 @@ def command(args: argparse.Namespace) -> int:
                 changes[regs / (name + ".json")] = None
             if args.purge:
                 from .agent_profiles_purge import command_lease, finish, plan
-                with command_lease(home,name,exclusive=True):
-                    claim, payload = plan(home,name)
+                with command_lease(home, name, exclusive=True):
+                    claim, payload = plan(home, name)
                     changes[claim] = payload
                     publish_activation(home, [], lock, changes)
-                    finish(home,name,claim)
+                    finish(home, name, claim)
             else:
                 publish_activation(home, [], lock, changes)
+            if getattr(args, "json", False):
+                print(json.dumps({"name": name, "purged": bool(args.purge), "action": "removed"}, sort_keys=True))
             return 0
     raise ProfileError("profile_operation_unknown")
 
 
 def register_profile(subparsers: Any) -> None:
-    profile = subparsers.add_parser("profile", help="Install and select an agent role")
-    commands = profile.add_subparsers(dest="profile_action", required=True)
+    profile = subparsers.add_parser(
+        "profile",
+        help="Install, update, inspect, and roll back agent profiles",
+        epilog=(
+            "Primary commands: install, update, rollback, list, status, remove, exec, compose.\n"
+            "Legacy/advanced commands remain available: use, generations, prepare, import, migrate-global, tools."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    commands = profile.add_subparsers(
+        dest="profile_action",
+        required=True,
+        metavar="{install,update,rollback,list,status,remove,exec,compose}",
+    )
     profile.set_defaults(agent_handler=command)
-    commands.add_parser("migrate-global", help="Import installed legacy global skills under their immutable Git pins")
     def source_flags(parser: argparse.ArgumentParser) -> None:
         group = parser.add_mutually_exclusive_group()
         for flag in ("range", "tag", "revision"):
             group.add_argument("--" + flag)
         parser.add_argument("--directory")
-    tools_group = commands.add_parser("tools").add_subparsers(dest="tool_action",required=True)
-    stage = tools_group.add_parser("stage")
-    stage.add_argument("--archive", type=Path, required=True)
-    stage.add_argument("--platform", choices=["darwin-arm64","darwin-amd64","linux-arm64","linux-amd64"])
-    p = commands.add_parser("prepare")
-    p.add_argument("source_or_name")
-    p.add_argument("--non-interactive", action="store_true")
-    subgroup = commands.add_parser("generations").add_subparsers(dest="generation_action", required=True)
-    draft = subgroup.add_parser("inspect-draft", help="Verify published generation evidence and the abstract A1 replay trace")
-    draft.add_argument("--archive",type=Path)
-    draft.add_argument("--pair")
-    for action in ("list", "inspect", "activate", "rollback"):
-        gen = subgroup.add_parser(action)
-        gen.add_argument("name")
-        if action in ("inspect", "activate"):
-            gen.add_argument("pin")
-    p = commands.add_parser("install")
+    p = commands.add_parser("install", help="Install a profile from a Git URL or local path")
     p.add_argument("source")
     p.add_argument("--env", dest="binding_envs", action="append", default=[], help="Bind the exact local repository to this environment (repeatable)")
     p.add_argument("--binding-id", help="Idempotent local binding request identity")
@@ -851,28 +1051,35 @@ def register_profile(subparsers: Any) -> None:
     p.add_argument("--use", action="store_true")
     p.add_argument("--takeover", action="store_true")
     p.add_argument("--confirm-system-delta", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="Validate and plan installation without writing")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
     source_flags(p)
-    p = commands.add_parser("import")
-    p.add_argument("--as", dest="alias")
-    p.add_argument("--allow-lossy", action="store_true")
-    p.add_argument("--use", action="store_true")
-    p.add_argument("--takeover", action="store_true")
-    commands.add_parser("list").add_argument("--json", action="store_true")
-    p = commands.add_parser("use")
-    p.add_argument("name", nargs="?")
-    scope = p.add_mutually_exclusive_group()
-    scope.add_argument("--env")
-    scope.add_argument("--target", dest="env", choices=["xcode-coding-assistant"])
-    p.add_argument("--clear", action="store_true")
-    p.add_argument("--takeover", action="store_true")
-    p = commands.add_parser("update")
+    p = commands.add_parser("update", help="Update one or all installed profiles")
     p.add_argument("name", nargs="?")
     p.add_argument("--all", action="store_true")
     p.add_argument("--confirm-system-delta", action="store_true")
-    p = commands.add_parser("remove")
+    p.add_argument("--dry-run", action="store_true", help="Check for updates without writing")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
+    p = commands.add_parser("rollback", help="Roll back a profile to its previous or pinned generation")
+    p.add_argument("name")
+    p.add_argument("pin", nargs="?", help="Optional retained generation digest (defaults to previous generation)")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
+    commands.add_parser("list", help="List installed profiles").add_argument("--json", action="store_true")
+    p = commands.add_parser("status", help="Show read-only status of installed profiles and generations")
+    p.add_argument("name", nargs="?", help="Optional profile name")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
+    p = commands.add_parser("remove", help="Remove an installed profile")
     p.add_argument("name")
     p.add_argument("--purge", action="store_true")
-    p = commands.add_parser("compose")
+    p.add_argument("--dry-run", action="store_true", help="Validate removal without writing")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
+    p = commands.add_parser("exec", help="Execute a command exported by an installed profile")
+    p.add_argument("name")
+    p.add_argument("argv", nargs=argparse.REMAINDER)
+    p = commands.add_parser(
+        "compose",
+        help="Manage profile overlays (compose <name> add|remove|list or compose add|remove|list <name>)",
+    )
     edits = p.add_subparsers(dest="action", required=True)
     for key in ("add", "remove", "list"):
         edit = edits.add_parser(key)
@@ -882,6 +1089,33 @@ def register_profile(subparsers: Any) -> None:
         if key == "add":
             edit.add_argument("--weight", type=int)
             source_flags(edit)
-    p = commands.add_parser("exec")
-    p.add_argument("name")
-    p.add_argument("argv", nargs=argparse.REMAINDER)
+    # Legacy and advanced subcommands kept functional outside primary help listing.
+    p = commands.add_parser("use")
+    p.add_argument("name", nargs="?")
+    scope = p.add_mutually_exclusive_group()
+    scope.add_argument("--env")
+    scope.add_argument("--target", dest="env", choices=["xcode-coding-assistant"])
+    p.add_argument("--clear", action="store_true")
+    p.add_argument("--takeover", action="store_true")
+    subgroup = commands.add_parser("generations").add_subparsers(dest="generation_action", required=True)
+    draft = subgroup.add_parser("inspect-draft", help="Verify published generation evidence and the abstract A1 replay trace")
+    draft.add_argument("--archive", type=Path)
+    draft.add_argument("--pair")
+    for action in ("list", "inspect", "activate", "rollback"):
+        gen = subgroup.add_parser(action)
+        gen.add_argument("name")
+        if action in ("inspect", "activate"):
+            gen.add_argument("pin")
+    p = commands.add_parser("prepare")
+    p.add_argument("source_or_name")
+    p.add_argument("--non-interactive", action="store_true")
+    p = commands.add_parser("import")
+    p.add_argument("--as", dest="alias")
+    p.add_argument("--allow-lossy", action="store_true")
+    p.add_argument("--use", action="store_true")
+    p.add_argument("--takeover", action="store_true")
+    commands.add_parser("migrate-global")
+    tools_group = commands.add_parser("tools").add_subparsers(dest="tool_action", required=True)
+    stage = tools_group.add_parser("stage")
+    stage.add_argument("--archive", type=Path, required=True)
+    stage.add_argument("--platform", choices=["darwin-arm64", "darwin-amd64", "linux-arm64", "linux-amd64"])

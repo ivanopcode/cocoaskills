@@ -843,7 +843,7 @@ def test_security_posture_field_in_schema1_is_explained(tmp_path, monkeypatch, c
     target = home / "config.json" if where == "machine" else tmp_path / "organization.json"
     raw = json.loads(target.read_text())
     target.write_text(json.dumps({**raw, "security_posture": "hardened"}))
-    assert cli.main(["list"]) == 2
+    assert cli.main(["list"]) == cli.EXIT_POLICY
     err = capsys.readouterr().err
     assert f"{target} field 'security_posture' requires configuration schema 2" in err
     assert "unsupported field" not in err and "Schema 1 always uses the permissive posture" in err

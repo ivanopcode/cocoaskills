@@ -137,14 +137,14 @@ def test_skillfile_writers_validate_selectors(project_cli, capsys, selector, wri
     setup(selector)
     if selector != ["claude_code"]:
         before = _snapshot(root, home)
-        assert cli.main(args) == 2
+        assert cli.main(args) == cli.EXIT_POLICY
         assert "mcp_declaration_invalid" in capsys.readouterr().err
         assert _snapshot(root, home) == before
         setup(["claude_code"])
 
     if writer == "add":
         before = _snapshot(root, home)
-        assert cli.main(args) == 2
+        assert cli.main(args) == cli.EXIT_POLICY
         assert "edit the source selectors" in capsys.readouterr().err
         assert _snapshot(root, home) == before
         assert cli.main(["remove", "seed", "--project", str(root)]) == 0
@@ -235,7 +235,7 @@ def test_other_skillfile_writers_validate_selectors(
     elif command == "remove":
         args += ["seed"]
     before = _snapshot(root, home)
-    assert cli.main(args) == 2
+    assert cli.main(args) == cli.EXIT_POLICY
     assert "mcp_declaration_invalid" in capsys.readouterr().err
     assert _snapshot(root, home) == before
     # Schema 1 in these scopes has no MCP extension, including canonical selectors.

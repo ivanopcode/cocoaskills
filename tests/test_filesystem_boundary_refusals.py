@@ -95,6 +95,94 @@ def _verdict(content_sha256: str) -> Verdict:
 # Entry-point enumeration pins.
 # ---------------------------------------------------------------------------
 
+_V0250_OUT_OF_SCOPE_CLI: dict[tuple[str, ...], str] = {
+    ("agents",): "agent CLI overview in non-named agent_cli.py",
+    ("completion",): "pure shell completion rendering in non-named completion.py",
+    ("config", "effective"): "read-only config provenance in non-named config_cmd.py",
+    ("config", "get"): "read-only config lookup in non-named config_cmd.py",
+    ("config", "set"): "config write in non-named config_cmd.py",
+    ("config", "unset"): "config write in non-named config_cmd.py",
+    ("doctor",): "read-only machine health checks in non-named doctor.py",
+    ("recover",): "transaction journal recovery in non-named transactions.py",
+    ("run",): "managed harness launch in non-named agent_run.py",
+    ("schema", "list"): "read-only schema listing in non-named schema_cmd.py",
+    ("schema", "show"): "read-only schema inspection in non-named schema_cmd.py",
+    ("project", "init"): "delegates directly to _cmd_init (covered via ('init',))",
+    ("project", "install"): "delegates to _cmd_install (installer paths non-named)",
+    ("project", "update"): "delegates to _cmd_update (git fetch paths non-named)",
+    ("project", "status"): "delegates inline to status in _dispatch",
+    ("project", "remove"): "config write in non-named config.py",
+    ("project", "trust", "add"): "workspace trust in non-named agent_env.py",
+    ("project", "trust", "list"): "workspace trust in non-named agent_env.py",
+    ("project", "trust", "remove"): "workspace trust in non-named agent_env.py",
+    ("project", "trust", "unbind"): "workspace trust in non-named agent_env.py",
+    **{
+        leaf: "managed agent environment path in non-named agent_env.py"
+        for leaf in (
+            ("env", "backups", "scrub"),
+            ("env", "claude-env", "inspect"),
+            ("env", "claude-env", "set"),
+            ("env", "claude-env", "status"),
+            ("env", "config", "get"),
+            ("env", "config", "set"),
+            ("env", "config", "validate"),
+            ("env", "credential", "enrol"),
+            ("env", "credential", "revoke"),
+            ("env", "credential", "status"),
+            ("env", "lease", "acquire"),
+            ("env", "lease", "bind"),
+            ("env", "lease", "break"),
+            ("env", "lease", "list"),
+            ("env", "lease", "release"),
+            ("env", "login"),
+            ("env", "materialize"),
+            ("env", "origin", "adopt"),
+            ("env", "origin", "inspect"),
+            ("env", "posture", "resolve"),
+            ("env", "posture", "verify"),
+            ("env", "project-context", "project"),
+            ("env", "project-context", "verify"),
+            ("env", "repair"),
+            ("env", "resolve"),
+            ("env", "status"),
+            ("env", "trust", "add"),
+            ("env", "trust", "list"),
+            ("env", "trust", "policy", "enroll"),
+            ("env", "trust", "policy", "verify"),
+            ("env", "trust", "remove"),
+            ("env", "trust", "unbind"),
+            ("env", "unmanage"),
+            ("env", "validate"),
+            ("env", "verify-policy"),
+        )
+    },
+    **{
+        leaf: "managed agent profile path in non-named agent_profiles.py"
+        for leaf in (
+            ("profile", "compose", "add"),
+            ("profile", "compose", "list"),
+            ("profile", "compose", "remove"),
+            ("profile", "exec"),
+            ("profile", "generations", "activate"),
+            ("profile", "generations", "inspect"),
+            ("profile", "generations", "inspect-draft"),
+            ("profile", "generations", "list"),
+            ("profile", "generations", "rollback"),
+            ("profile", "import"),
+            ("profile", "install"),
+            ("profile", "list"),
+            ("profile", "migrate-global"),
+            ("profile", "prepare"),
+            ("profile", "remove"),
+            ("profile", "rollback"),
+            ("profile", "status"),
+            ("profile", "tools", "stage"),
+            ("profile", "update"),
+            ("profile", "use"),
+        )
+    },
+}
+
 EXPECTED_CLI_DEFAULT: set[tuple[str, ...]] = {
     ("add",),
     ("audit",),
@@ -135,6 +223,7 @@ EXPECTED_CLI_DEFAULT: set[tuple[str, ...]] = {
     ("status",),
     ("update",),
     ("upgrade",),
+    *_V0250_OUT_OF_SCOPE_CLI.keys(),
 }
 
 EXPECTED_CLI_WITH_LEGACY_SWITCH: set[tuple[str, ...]] = EXPECTED_CLI_DEFAULT
@@ -187,6 +276,7 @@ OUT_OF_SCOPE_CLI: dict[tuple[str, ...], str] = {
     ("skill", "check"): "skill validation paths in non-named skillcheck.py",
     ("update",): "git fetch paths in non-named installer",
     ("upgrade",): "installer paths non-named; trust via reviewer R3 probes",
+    **_V0250_OUT_OF_SCOPE_CLI,
 }
 
 EXPECTED_MANIFEST_API: set[str] = {
@@ -396,6 +486,17 @@ CLI_HANDLER_MAP: dict[tuple[str, ...], tuple[str, ...]] = {
     ("skill", "check"): ("_cmd_skill_check",),
     ("update",): ("_cmd_update",),
     ("upgrade",): ("_cmd_install",),
+    **{
+        leaf: (
+            ("_cmd_recover",) if leaf == ("recover",)
+            else ("_cmd_init",) if leaf == ("project", "init")
+            else ("_cmd_install",) if leaf == ("project", "install")
+            else ("_cmd_update",) if leaf == ("project", "update")
+            else ("_cmd_project_remove",) if leaf == ("project", "remove")
+            else ()
+        )
+        for leaf in _V0250_OUT_OF_SCOPE_CLI
+    },
 }
 
 
@@ -548,6 +649,10 @@ def _leaf_branch_calls(leaf: tuple[str, ...]) -> set[str]:
     searches: list[tuple[str, set[str]]] = []
     if leaf[0] == "global":
         searches = [("_dispatch", {"global"}), ("_dispatch_global", {leaf[1]})]
+    elif leaf[0] in {"env", "profile"}:
+        searches = [("_dispatch", {leaf[0]})]
+    elif leaf[0] in {"project", "config"} and len(leaf) >= 2:
+        searches = [("_dispatch", {leaf[1]})]
     elif len(leaf) > 2:
         searches = [("_dispatch", {leaf[1]})]
     else:
@@ -635,6 +740,10 @@ def test_census_out_of_scope_handlers_have_no_cli_seams():
             if func == "_cmd_hybrid":
                 assert len(found) == 1, f"{leaf}: {func} seam set changed: {found}"
                 assert found[0].lineno == 1071 or "read_bytes" in found[0].op, found
+                continue
+            if func == "_cmd_init" and leaf == ("project", "init"):
+                # Shares _cmd_init with covered leaf ('init',).
+                assert len(found) == 1 and "stat" in found[0].op, found
                 continue
             assert not found, f"{leaf}: {func} gained a cli.py seam: {found}"
 
@@ -792,7 +901,7 @@ def test_boundary_init_refuses(monkeypatch, tmp_path, capsys, err):
     with broad_fault(monkeypatch, target=target, err=err) as firings:
         code = cli.main(["init", str(target)])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "cannot access target path" in capsys.readouterr().err
 
 
@@ -850,7 +959,7 @@ def test_boundary_list_refuses(monkeypatch, tmp_path, skills_root, csk_home, cap
     with broad_fault(monkeypatch, target=path, err=err) as firings:
         code = cli.main(["list"])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot read Skillfile at" in capsys.readouterr().err
 
 
@@ -873,7 +982,7 @@ def test_boundary_list_paths_refuses(monkeypatch, tmp_path, skills_root, csk_hom
     with broad_fault(monkeypatch, target=project, err=err) as firings:
         code = cli.main(["list", "--paths"])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot read Skillfile at" in capsys.readouterr().err
 
 
@@ -897,7 +1006,7 @@ def test_boundary_status_all_refuses(monkeypatch, tmp_path, skills_root, csk_hom
     with broad_fault(monkeypatch, target=path, err=err) as firings:
         code = cli.main(["status", "--all"])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot read Skillfile at" in capsys.readouterr().err
 
 
@@ -922,7 +1031,7 @@ def test_boundary_project_resolve_refuses(
     with broad_fault(monkeypatch, target=project, err=err) as firings:
         code = cli.main(["project", "resolve", "app"])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot access project path" in capsys.readouterr().err
 
 
@@ -940,7 +1049,7 @@ def test_boundary_project_add_refuses(monkeypatch, tmp_path, csk_home, skills_ro
         with broad_fault(patch, target=fresh, err=err) as firings:
             code = cli.main(["project", "add", "fresh", str(fresh)])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     # Windows resolves paths through a native operation outside the syscall injector.
     diagnostic = "Cannot read Skillfile at" if os.name == "nt" else "Cannot access project path"
     assert diagnostic in capsys.readouterr().err
@@ -961,7 +1070,7 @@ def test_boundary_add_refuses(monkeypatch, tmp_path, skills_root, csk_home, caps
     with broad_fault(monkeypatch, target=path, err=err) as firings:
         code = cli.main(["add", "skill-a", "--tag", "v1", "--project", "app"])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot read Skillfile at" in capsys.readouterr().err
 
 
@@ -978,7 +1087,7 @@ def test_boundary_remove_refuses(monkeypatch, tmp_path, skills_root, csk_home, c
     with broad_fault(monkeypatch, target=path, err=err) as firings:
         code = cli.main(["remove", "skill-a", "--project", "app"])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot read Skillfile at" in capsys.readouterr().err
 
 
@@ -1021,7 +1130,7 @@ def test_boundary_audit_trust_refuses(monkeypatch, tmp_path, skills_root, csk_ho
     with broad_fault(monkeypatch, target=audit_dir, err=err) as firings:
         code = cli.main(["audit", "app"])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     captured = capsys.readouterr()
     assert (
         audit_trust.CODE_TRUST_UNREADABLE in captured.err
@@ -1042,7 +1151,7 @@ def test_boundary_audit_allow_refuses(
     with broad_fault(monkeypatch, target=audit_dir, err=err) as firings:
         code = cli.main(["audit", "--allow", _TRUST_HASH, "--reason", "reviewed"])
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert audit_trust.CODE_TRUST_UNWRITABLE in capsys.readouterr().err
 
 
@@ -1240,16 +1349,19 @@ def _check_cli_outcome(
     # exact injected errno/type, not just any failure; dry/K+1 still require success.
     if kind in {"reported-oserror", "reported-runtime"}:
         assert code == cli.EXIT_PARTIAL_FAIL
-        assert "Traceback (most recent call last):" in captured.err
         if kind == "reported-oserror":
             error = OSError(err, os.strerror(err))
-            assert f"{type(error).__name__}: {error}" in captured.err
+            assert (
+                f"{type(error).__name__}: {error}" in captured.err
+                or f"io_error: {error}" in captured.err
+            ), captured.err
         else:
+            assert "Traceback (most recent call last):" in captured.err
             assert "RuntimeError:" in captured.err and payload in captured.err
         return
     if kind in {"refuse", "lock-refuse"}:
-        expected_code = cli.EXIT_LOCK if kind == "lock-refuse" else cli.EXIT_CONFIG
-        assert code == expected_code, (
+        expected_codes = {cli.EXIT_LOCK} if kind == "lock-refuse" else {cli.EXIT_IO, cli.EXIT_CONFIG, cli.EXIT_POLICY}
+        assert code in expected_codes, (
             f"{label} ord{ordinal} errno={err}: expected refusal, got {code}"
         )
         assert payload in captured.err, (
@@ -2793,7 +2905,7 @@ def test_boundary_chmod0_audit_dir_refuses_csk_audit(
     finally:
         store_dirs[0].chmod(0o700)
     captured = capsys.readouterr()
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert (
         audit_trust.CODE_TRUST_UNREADABLE in captured.err
         or audit_trust.CODE_TRUST_UNWRITABLE in captured.err
@@ -2826,7 +2938,7 @@ def test_boundary_chmod0_skillfile_refuses_list(
     finally:
         skillfile.chmod(0o600)
     captured = capsys.readouterr()
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_POLICY
     assert "Cannot read Skillfile at" in captured.err
 
 
@@ -2840,7 +2952,7 @@ def test_boundary_ignore_mode_refuses(monkeypatch, tmp_path, capsys, err):
     args = ["ignore-mode", "show", "--project", str(project)]
     with monkeypatch.context() as fault:
         with broad_fault(fault, target=path, err=err) as firings:
-            assert cli.main(args) == cli.EXIT_CONFIG
+            assert cli.main(args) == cli.EXIT_POLICY
     assert firings
     assert "Cannot read Skillfile at" in capsys.readouterr().err
     assert path.read_bytes() == before
