@@ -422,16 +422,19 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
     for entry, reason in decisions(inventory, certain, now_ns, policy):
         remove = reason == "unreachable"
         removed = False
-        for prefix in ("", "remove_") if remove else ("",):
+        item, expected = locations[entry]
+        protected = item.snapshot_dir in protected_paths
+        # Policy ranks the whole inventory. A separate store-boundary refusal
+        # prevents execution of an unreachable entry; dry-run reports it as
+        # retained and marks the sweep incomplete to match real collection.
+        if remove and protected:
+            ok = False
+        countable_remove = remove and not (dry_run and protected)
+        for prefix in ("", "remove_") if countable_remove else ("",):
             report.totals[prefix + "entries"] += 1
             report.totals[prefix + "allocated_bytes"] += entry.allocated
             report.totals[prefix + "logical_bytes"] += entry.logical
-        item, expected = locations[entry]
-        # Policy ranks the whole inventory. A separate store-boundary refusal
-        # can still prevent execution of a removal counted by the plan.
-        if remove and not dry_run and item.snapshot_dir in protected_paths:
-            ok = False
-        elif remove and not dry_run:
+        if remove and not dry_run and not protected:
             try:
                 assert guard is not None
                 guard.assert_held()
@@ -451,7 +454,7 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
         report.entries.append({
             "source": entry.source, "commit": entry.commit, "last_used_at": iso + "Z",
             "allocated_bytes": entry.allocated, "logical_bytes": entry.logical,
-            "reachable": entry.reachable, "action": "remove" if remove else "retain",
+            "reachable": entry.reachable, "action": "remove" if countable_remove else "retain",
             "reason": reason, "removed": removed,
         })
     return report, ok

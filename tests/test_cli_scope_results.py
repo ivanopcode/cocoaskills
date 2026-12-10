@@ -133,7 +133,7 @@ def test_audit_all_reports_past_missing_scopes(tmp_path, monkeypatch, capsys):
     cfg = replace(cfg, projects={"absent": missing, **cfg.projects})
     config.save_config(cfg)
     monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
-    assert cli.main(["audit", "--all", "--json"]) == cli.EXIT_CONFIG
+    assert cli.main(["audit", "--all", "--json"]) == cli.EXIT_POLICY
     payload = json.loads(capsys.readouterr().out)
     assert [report["skill"] for report in payload["reports"]] == ["sample"]
     assert any("absent" in message for message in payload["errors"])
@@ -240,7 +240,7 @@ def test_all_retains_success_for_a_later_invalid_git_ref(tmp_path, monkeypatch, 
         write_skillfile(global_root, bad)
     config.save_config(cfg)
     monkeypatch.setenv("CSK_CONFIG", str(cfg.path))
-    assert cli.main(["audit", "--all", "--json"]) == cli.EXIT_CONFIG
+    assert cli.main(["audit", "--all", "--json"]) == cli.EXIT_POLICY
     capture = capsys.readouterr()
     assert capture.out, capture.err
     data = json.loads(capture.out)

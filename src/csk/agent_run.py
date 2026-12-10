@@ -54,6 +54,8 @@ _FORBIDDEN_ENV_PREFIXES = (
     "TLS_",
     "OPENSSL_",
     "DENO_",
+    "BUN_",
+    "CGO_",
     "CURL_",
     "REQUESTS_",
     "SSH_",
@@ -96,6 +98,11 @@ _FORBIDDEN_ENV_NAMES = frozenset(
         "PAGER",
         "MANPAGER",
         "LESSOPEN",
+        "LESSCLOSE",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "SHINIT",
         "FCEDIT",
         "MAIL",
         "MAILPATH",
@@ -127,11 +134,31 @@ _FORBIDDEN_ENV_NAMES = frozenset(
         "CLASSPATH",
         "__PYVENV_LAUNCHER__",
         "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "JDK_JAVA_OPTIONS",
+        "GODEBUG",
+        "CGO_CFLAGS",
+        "CC",
+        "CXX",
+        "MAKEFLAGS",
+        "SUDO_ASKPASS",
+        "KUBECONFIG",
+        "DOCKER_HOST",
+        "NETRC",
+        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        "BUN_TLS_REJECT_UNAUTHORIZED",
+        "OPENROUTER_BASE_URL",
+        "OLLAMA_HOST",
+        "BASE_URL",
+        "ENDPOINT",
+        "PROXY",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
         "FTP_PROXY",
+        "SOCKS_PROXY",
+        "SOCKS5_PROXY",
         "GOENV",
         "GOPATH",
         "GOROOT",
@@ -150,6 +177,22 @@ _FORBIDDEN_ENV_NAMES = frozenset(
         "TBH_CREDENTIAL_BACKEND",
         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     }
+)
+_FORBIDDEN_ENV_SUFFIXES = (
+    "_KEY",
+    "_KEYS",
+    "_BASE_URL",
+    "_ENDPOINT",
+    "_PROXY",
+)
+_FORBIDDEN_SECRET_SUBSTRINGS = (
+    "APIKEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PRIVATEKEY",
+    "CREDENTIAL",
 )
 _FORBIDDEN_SECRET_TOKENS = frozenset(
     {
@@ -179,14 +222,18 @@ def _is_forbidden_env_name(name: str, *, protected_upper: frozenset[str] = froze
     upper = name.upper()
     if (
         upper.startswith(_FORBIDDEN_ENV_PREFIXES)
+        or upper.endswith(_FORBIDDEN_ENV_SUFFIXES)
         or upper in _FORBIDDEN_ENV_NAMES
         or upper in protected_upper
     ):
         return True
+    scrubbed = upper.replace("TOKENIZERS", "").replace("TOKENIZER", "")
+    if any(sub in scrubbed for sub in _FORBIDDEN_SECRET_SUBSTRINGS):
+        return True
     tokens = {tok for tok in upper.split("_") if tok}
     if tokens & _FORBIDDEN_SECRET_TOKENS:
         return True
-    if upper == "KEY" or upper.endswith(("_KEY", "_KEYS")):
+    if upper == "KEY":
         return True
     return False
 
@@ -195,7 +242,7 @@ def _has_control_chars(value: str) -> bool:
     return any(
         ord(ch) < 0x20
         or 0x7F <= ord(ch) <= 0x9F
-        or unicodedata.category(ch) in {"Cc", "Cs", "Cf"}
+        or unicodedata.category(ch) in {"Cc", "Cs", "Cf", "Zl", "Zp"}
         for ch in value
     )
 
@@ -369,9 +416,12 @@ _PERMISSION_BYPASS_VALUE_FLAGS = frozenset(
         "-s",
     }
 )
+_PERMISSION_BYPASS_SHORT_VALUE_FLAGS = ("-a", "-s")
 _PERMISSION_BYPASS_VALUES = frozenset(
     {
         "bypasspermissions",
+        "dontask",
+        "auto",
         "yolo",
         "never",
         "danger-full-access",
@@ -389,6 +439,8 @@ def _native_requests_permission_bypass(
         yolo_flag = ADAPTERS[ident].yolo_flag
         if yolo_flag:
             bypass_flags.add(yolo_flag)
+    if ident in {"antigravity", "muse"}:
+        bypass_flags.add("-y")
     for idx, token in enumerate(native_options):
         flag, has_eq, val = token.partition("=")
         if flag in bypass_flags:
@@ -396,6 +448,15 @@ def _native_requests_permission_bypass(
         if flag in _PERMISSION_BYPASS_VALUE_FLAGS:
             arg_val = val if has_eq else (native_options[idx + 1] if idx + 1 < len(native_options) else "")
             if arg_val.strip().strip("\"'").lower() in _PERMISSION_BYPASS_VALUES:
+                return True
+        if (
+            not has_eq
+            and len(token) > 2
+            and token.startswith(_PERMISSION_BYPASS_SHORT_VALUE_FLAGS)
+            and not token.startswith("--")
+        ):
+            attached = token[2:].strip().strip("\"'").lower()
+            if attached in _PERMISSION_BYPASS_VALUES:
                 return True
     if ident == "codex_cli":
         for setting in assignments:

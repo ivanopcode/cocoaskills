@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from . import agent_contacts, canonical_urls, git_ops, locale, protocol_json, skillspec, whitelist
 from .agent_profiles_store import ProfileError
 from .audit import detectors
+from .command_names import CommandNameReservedError
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,7 @@ class ValidationIssue:
     message: str
 
 
-def _has_exact_skill_md(skill_dir: Path) -> bool:
+def _has_exact_skill_md(skill_dir: Path, *, check_case: bool = False) -> bool:
     candidate = skill_dir / "SKILL.md"
     try:
         info = candidate.lstat()
@@ -29,10 +30,23 @@ def _has_exact_skill_md(skill_dir: Path) -> bool:
         return False
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         return False
+    if not check_case:
+        return True
     try:
         return "SKILL.md" in os.listdir(skill_dir)
     except OSError:
         return False
+
+
+def _is_empty_skill_md(skill_dir: Path) -> bool:
+    candidate = skill_dir / "SKILL.md"
+    try:
+        info = candidate.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return False
+    return info.st_size == 0
 
 
 def validate_skill(
@@ -45,7 +59,7 @@ def validate_skill(
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     spec: skillspec.SkillSpec | None = None
-    exact_skill_md = _has_exact_skill_md(skill_dir)
+    exact_skill_md = _has_exact_skill_md(skill_dir, check_case=check_contacts)
     if not exact_skill_md:
         issues.append(
             ValidationIssue(
@@ -55,10 +69,19 @@ def validate_skill(
                 f"Required SKILL.md not found in skill snapshot: {skill_dir}",
             )
         )
+    elif check_contacts and _is_empty_skill_md(skill_dir):
+        issues.append(
+            ValidationIssue(
+                "error",
+                "skill.empty_skill_md",
+                "SKILL.md",
+                f"Required SKILL.md must not be empty (0 bytes): {skill_dir}",
+            )
+        )
 
     try:
         spec = skillspec.load_skill_spec(skill_dir, profile=check_contacts)
-    except (skillspec.SkillSpecError, ProfileError) as exc:
+    except (skillspec.SkillSpecError, ProfileError, CommandNameReservedError) as exc:
         issues.append(
             ValidationIssue(
                 "error",
@@ -126,7 +149,7 @@ def has_http_repository_urls(skill_dir: Path) -> bool:
     """Return whether the skill manifest declares any valid HTTP(S) repository URL."""
     try:
         spec = skillspec.load_skill_spec(skill_dir, profile=True)
-    except skillspec.SkillSpecError:
+    except (skillspec.SkillSpecError, ProfileError, CommandNameReservedError):
         return False
     for name in sorted(spec.requirements):
         try:

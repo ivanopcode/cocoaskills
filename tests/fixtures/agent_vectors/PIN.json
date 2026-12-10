@@ -1,7 +1,7 @@
 {
   "source_commit": "015993db5b8172b3439ba0b1757a041c0057d6f4",
   "sha256": "a5e030205910928eaa74c2aeb57282edea05ef8aed1390c70b5129a3b478033a",
-  "wire_sha256": "daaa52505115dd627e333adbc04ea74f826fedea8c08e08ecde93c18eff9b747",
+  "wire_sha256": "f495ee9f0030b841fb3e6d62ba117851c3dac1c022f533fd141808b9cdf03527",
   "families": [
     "v1",
     "environments-repair-preserve-lock",

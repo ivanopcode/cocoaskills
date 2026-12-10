@@ -156,7 +156,7 @@ def test_unclassifiable_native_journal_has_supported_rollback(tmp_path):
         return subprocess.run([sys.executable, "-m", "csk", "recover", "--rollback", identifier],
                               cwd=case.project, env=case.env, text=True, capture_output=True, timeout=60)
     wrong = rollback("missing")
-    assert wrong.returncode == 1 and "cannot read journal missing" in wrong.stderr and journals(case)
+    assert wrong.returncode == 2 and "transaction_unknown" in wrong.stderr and journals(case)
     assert _snapshot(case.project, case.home) == before
     recovered = rollback("unknown-native")
     assert recovered.returncode == 0, recovered.stdout + recovered.stderr

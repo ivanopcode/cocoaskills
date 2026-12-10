@@ -16,7 +16,7 @@ COMMANDS = (*ROOT_COMMANDS, *STANDALONE_COMMANDS)
 
 
 def _registered_parser(name: str | None) -> argparse.ArgumentParser:
-    from .cli import _CskArgumentParser
+    from .cli import _CskArgumentParser, _attach_non_interactive
     parser = _CskArgumentParser(prog="csk")
     commands = parser.add_subparsers(dest="command", required=True)
     if name in {"profile", None}:
@@ -32,25 +32,32 @@ def _registered_parser(name: str | None) -> argparse.ArgumentParser:
         from .station import register_station
         register_station(commands)
     if name is None:
+        _attach_non_interactive(parser, is_root=True)
         return parser
     child = commands.choices[name]
     child.set_defaults(command=name)
+    _attach_non_interactive(child, is_root=True)
     return child
 
 
 def command_parser(name: str) -> argparse.ArgumentParser:
     if name == "agents":
-        from .cli import _CskArgumentParser
+        from .cli import _CskArgumentParser, _attach_non_interactive
         parser = _CskArgumentParser(prog="csk agents", add_help=False)
         parser.add_argument("-h", "--help", action="store_true", help="Show the managed agent commands.")
+        _attach_non_interactive(parser, is_root=True)
         return parser
     return _registered_parser(name)
 
 
 def _normalize_argv(name: str, argv: list[str]) -> list[str]:
-    if name == "profile" and len(argv) >= 4 and argv[1] == "compose":
-        from .agent_profiles import normalize_compose_args
-        return ["profile", "compose", *normalize_compose_args(argv[2:])]
+    if name == "profile" and len(argv) >= 4:
+        idx = 1
+        while idx < len(argv) and argv[idx] == "--non-interactive":
+            idx += 1
+        if idx < len(argv) and argv[idx] == "compose":
+            from .agent_profiles import normalize_compose_args
+            return [*argv[: idx + 1], *normalize_compose_args(argv[idx + 1 :])]
     return argv
 
 
@@ -67,23 +74,8 @@ def dispatch_parsed(args: argparse.Namespace) -> int:
     return int(args.agent_handler(args) or 0)
 
 
-def _strip_non_interactive(argv: list[str]) -> tuple[list[str], bool]:
-    if "--non-interactive" not in argv:
-        return argv, False
-    cutoff = argv.index("--") if "--" in argv else len(argv)
-    found = False
-    kept: list[str] = []
-    for idx, token in enumerate(argv):
-        if idx < cutoff and token == "--non-interactive":
-            found = True
-            continue
-        kept.append(token)
-    return kept, found
-
-
 def main(argv: list[str], *, non_interactive: bool = False) -> int:
-    argv, inline_non_interactive = _strip_non_interactive(list(argv))
-    non_interactive = bool(non_interactive or inline_non_interactive)
+    argv = list(argv)
     name = argv[0]
     parser = command_parser(name)
     suffix: list[str] = []

@@ -114,16 +114,16 @@ def test_mcp_semantic_errors(project_cli, capsys, command):
     root, home, declare = project_cli
     declare({})
     rc, output = observe(['mcp', *command, '--project', str(root)], capsys)
-    assert rc in (0, 1), repr(output)
+    assert rc in (0, cli.EXIT_POLICY), repr(output)
     if command == ['local-target', 'add']:
-        assert rc == 1 and 'approval' in output
+        assert rc == cli.EXIT_POLICY and 'approval' in output
     else:
         assert rc == 0, repr(output)
     safe(output)
     declare({'docs': {'server': {'transport': 'http', 'url': 'https://example.invalid', 'bad-\u202eFORGED\u202c': True}}})
     before = (root / 'Skillfile.json').read_bytes()
     rc, output = observe(['mcp', *command, '--project', str(root)], capsys)
-    assert rc == 1 and 'mcp_declaration_invalid' in output, repr(output)
+    assert rc == cli.EXIT_POLICY and 'mcp_declaration_invalid' in output, repr(output)
     assert (root / 'Skillfile.json').read_bytes() == before
     safe(output)
 

@@ -496,7 +496,7 @@ def test_cli_retains_reports_around_oversize(monkeypatch, tmp_path, csk_home, sk
     cfg = replace(cfg, audit=replace(cfg.audit, max_request_bytes=10000, mode='strict', fail_on='critical'))
     config.save_config(cfg)
     monkeypatch.setenv('CSK_CONFIG', str(cfg.path))
-    assert cli.main(['audit', 'app', '--json']) == 2
+    assert cli.main(['audit', 'app', '--json']) == cli.EXIT_POLICY
     output = capsys.readouterr()
     assert output.out, output.err
     payload = json.loads(output.out)

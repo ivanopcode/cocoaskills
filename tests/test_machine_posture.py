@@ -201,7 +201,7 @@ def test_forged_approval_and_link(tmp_path, monkeypatch, capsys):
     except OSError:
         pytest.skip("symlinks unavailable")
     before = forged.read_bytes()
-    assert cli.main(["hook", "revoke", str(path)]) == 2
+    assert cli.main(["hook", "revoke", str(path)]) == cli.EXIT_POLICY
     assert "unsafe shell-hook approval file" in capsys.readouterr().err
     assert state.is_symlink() and forged.read_bytes() == before
 
@@ -256,10 +256,10 @@ def test_unsafe_fragments_or_approval_state(tmp_path, monkeypatch, capsys, kind)
     else:
         state.write_text('{"approvals":[{}]}')
         previous = state.read_bytes()
-    expected_rc = cli.EXIT_IO if kind in ("directory", "symlink") else cli.EXIT_USAGE
-    assert cli.main(["hook", "approve", str(path)]) == expected_rc
+    assert cli.main(["hook", "approve", str(path)]) == cli.EXIT_POLICY
     err_out = capsys.readouterr().err
-    assert ("io_error:" if expected_rc == cli.EXIT_IO else "invalid_argument:") in err_out
+    expected_code = "hook_registry_invalid:" if kind == "corrupt-registry" else "hook_approval_unsafe:"
+    assert expected_code in err_out
     assert state.read_bytes() == previous
 
 
@@ -467,7 +467,7 @@ def test_status_via_home_alias(tmp_path, monkeypatch, capsys):
     assert "shell_hook_files" not in json.loads(capsys.readouterr().out)[0]
     assert {p.name for p in home.iterdir()} == before
     path = fragments(project)
-    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert cli.main(["hook", "approve", str(path)]) == cli.EXIT_POLICY
     assert "verified physical manager home" in capsys.readouterr().err
     assert not (home / hook_trust.STATE_FILE).exists()
 
@@ -608,7 +608,7 @@ def test_group_writable_home_warns_without_failing(tmp_path, monkeypatch, capsys
     assert all("permits untrusted mutation" in row["reason"] and "approved_by" not in row for row in rows)
     assert cli.main(["status", "demo"]) == 0
     assert f"chmod go-w {home}" in capsys.readouterr().out
-    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert cli.main(["hook", "approve", str(path)]) == cli.EXIT_POLICY
     assert f"chmod go-w {home}" in capsys.readouterr().err
     assert state.read_bytes() == saved
 
@@ -770,7 +770,7 @@ def test_manager_home_inside_project_never_authorizes(tmp_path, monkeypatch, cap
     assert row["state"] == "shell_hook_env_unapproved" and "outside the project" in row["reason"]
     before = (inside / hook_trust.STATE_FILE).read_bytes()
     path.write_bytes(b"changed")
-    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert cli.main(["hook", "approve", str(path)]) == cli.EXIT_POLICY
     assert "outside the project" in capsys.readouterr().err
     assert (inside / hook_trust.STATE_FILE).read_bytes() == before
 
@@ -802,7 +802,7 @@ def test_posix_ledger_mode_is_checked(tmp_path, monkeypatch, capsys, weak):
     assert action == "legacy" and notice.startswith("csk: shell_hook_env_unapproved: ")
     before = state.read_bytes()
     capsys.readouterr()
-    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert cli.main(["hook", "approve", str(path)]) == cli.EXIT_POLICY
     assert "permits untrusted mutation" in capsys.readouterr().err
     assert state.read_bytes() == before
 

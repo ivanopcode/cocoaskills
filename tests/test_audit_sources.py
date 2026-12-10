@@ -193,7 +193,7 @@ def test_audit_refuses_incomplete_selection_without_publication(
         assert not captured.out.strip()  # No partial success payload on selection failure.
         # Only aggregate audit returns a JSON error for an empty selected scope, with a single scope label.
         if bad == "empty":
-            assert cli.main(["audit", "--all", "--json"]) == 2
+            assert cli.main(["audit", "--all", "--json"]) == cli.EXIT_POLICY
             aggregate = json.loads(capsys.readouterr().out)
             assert aggregate["reports"] == []
             assert "app: no selected skills to audit" in aggregate["errors"]

@@ -12,7 +12,7 @@ import pytest
 
 from child_cli_environment import child_cli_environment
 from conftest import make_config, make_project, run, write_skillfile
-from csk import config, gitignore_gate, locking, transactions
+from csk import cli, config, gitignore_gate, locking, transactions
 
 
 @pytest.fixture
@@ -325,7 +325,8 @@ def test_explicit_rollback_validates_shared_destination(consumers, tmp_path, cha
         assert not target.exists()
         assert not journal.exists()
     else:
-        assert result.returncode == 1, (result.stdout, result.stderr)
+        expected_rc = cli.EXIT_POLICY if change == 'own-block' else cli.EXIT_DRIFT
+        assert result.returncode == expected_rc, (result.stdout, result.stderr)
         expected = 'source_output_overlap' if change == 'own-block' else 'Shared exclude journal destination changed'
         assert expected in result.stdout + result.stderr
         assert target.read_bytes() == before

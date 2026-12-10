@@ -58,7 +58,7 @@ def audit_projects(config: GlobalConfig, *, alias: str | None = None, errors: li
 def audit_project(config: GlobalConfig, project: ProjectConfig, *, errors: list[str] | None = None) -> tuple[AuditReport, ...]:
     project_manifest = manifest.load_manifest(project.path)
     if project_manifest is None:
-        raise AuditError(f"Skillfile.json not found at {project.path}")
+        raise AuditError(f"Skillfile.json not found at {terminal_text(project.path)}")
     with ExitStack() as stack:
         if project_manifest.schema_version in (2, 3):
             plans = _source_plans(config, project, project_manifest, stack)
@@ -87,7 +87,7 @@ def _source_plans(
         source_roots=roots, git_resolutions=resolutions,
     )
     if not members:
-        raise AuditError(f"{project.alias}: no selected skills to audit")
+        raise AuditError(f"{terminal_text(project.alias)}: no selected skills to audit")
     captures = publish.capture_schema2_members(members, home=mode.home, project_root=project.path)
     nodes = publish.resolve_source_closure(
         config, members, captures, project_manifest, resolutions, mode=mode,
@@ -138,7 +138,7 @@ def _selected_projects(config: GlobalConfig, alias: str | None) -> list[ProjectC
         return list(config.projects.values())
     project = config.projects.get(alias)
     if project is None:
-        raise AuditError(f"Unknown project alias: {alias}")
+        raise AuditError(f"Unknown project alias: {terminal_text(alias)}")
     return [project]
 
 
@@ -153,5 +153,5 @@ def _audit_each(
         except AuditInputTooLarge as exc:
             if errors is None:
                 raise
-            errors.append(f"{scope}: {plan.decl.name}: {exc}")
+            errors.append(f"{terminal_text(scope)}: {terminal_text(plan.decl.name)}: {terminal_text(exc)}")
     return tuple(reports)

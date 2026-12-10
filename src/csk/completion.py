@@ -58,14 +58,19 @@ def _bash_completion() -> str:
     )
     return f"""# bash completion for csk
 _csk_completions() {{
-    local cur prev cmd
+    local cur cmd i pos
     cur="${{COMP_WORDS[COMP_CWORD]}}"
-    cmd="${{COMP_WORDS[1]}}"
-    if [[ $COMP_CWORD -eq 1 ]]; then
+    i=1
+    while [[ $i -lt $COMP_CWORD && "${{COMP_WORDS[$i]}}" == -* ]]; do
+        ((i++))
+    done
+    pos=$((COMP_CWORD - i + 1))
+    if [[ $pos -le 1 ]]; then
         COMPREPLY=( $(compgen -W "{top} --help --version --non-interactive" -- "$cur") )
         return 0
     fi
-    if [[ $COMP_CWORD -eq 2 ]]; then
+    if [[ $pos -eq 2 ]]; then
+        cmd="${{COMP_WORDS[$i]}}"
         case "$cmd" in
 {cases}
         esac
@@ -84,16 +89,24 @@ def _zsh_completion() -> str:
     return f"""#compdef csk
 _csk() {{
     local -a commands
+    local -i i pos
     commands=(
 {top_entries}
     )
-    if (( CURRENT == 2 )); then
+    i=2
+    while (( i < CURRENT )) && [[ "${{words[$i]}}" == -* ]]; do
+        (( i++ ))
+    done
+    pos=$(( CURRENT - i + 2 ))
+    if (( pos <= 2 )); then
         _describe 'command' commands
         return
     fi
-    case "${{words[2]}}" in
+    if (( pos == 3 )); then
+        case "${{words[$i]}}" in
 {cases}
-    esac
+        esac
+    fi
 }}
 compdef _csk csk
 """
@@ -120,7 +133,19 @@ Register-ArgumentCompleter -Native -CommandName csk -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
     $top = @({top})
     $subs = @{{ {sub_map} }}
-    $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }})
+    $rawTokens = @($commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }})
+    $tokens = @()
+    if ($rawTokens.Count -gt 0) {{
+        $tokens += $rawTokens[0]
+        $i = 1
+        $limit = if ([string]::IsNullOrEmpty($wordToComplete)) {{ $rawTokens.Count }} else {{ $rawTokens.Count - 1 }}
+        while ($i -lt $limit -and $rawTokens[$i] -like '-*') {{
+            $i++
+        }}
+        for (; $i -lt $rawTokens.Count; $i++) {{
+            $tokens += $rawTokens[$i]
+        }}
+    }}
     $argIndex = if ([string]::IsNullOrEmpty($wordToComplete)) {{ $tokens.Count }} else {{ $tokens.Count - 1 }}
     if ($argIndex -le 1) {{
         $candidates = $top

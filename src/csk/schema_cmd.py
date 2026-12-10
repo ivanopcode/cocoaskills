@@ -45,6 +45,8 @@ def _external_command_parsers() -> dict[str, argparse.ArgumentParser]:
 
     parsers: dict[str, argparse.ArgumentParser] = {}
     for name, factory in cli.entry_parser_factories().items():
+        if not name:
+            continue
         parsers[name] = factory()
     parsers["mcp"] = mcp_settings.parser()
     for name in agent_cli.STANDALONE_COMMANDS:

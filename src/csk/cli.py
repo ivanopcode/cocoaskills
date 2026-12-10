@@ -6,6 +6,7 @@ from .terminal import TerminalWriter, exception_text, terminal_document, termina
 from contextlib import redirect_stdout, redirect_stderr
 
 import argparse
+import errno
 import getpass
 import json
 import re
@@ -197,6 +198,40 @@ def _token_env_type(value: str) -> str:
     return value
 
 
+def _attach_non_interactive(
+    parser: argparse.ArgumentParser,
+    *,
+    is_root: bool = False,
+    _seen: set[int] | None = None,
+) -> None:
+    """Register hidden ``--non-interactive`` on every subparser except REMAINDER commands."""
+    seen = set() if _seen is None else _seen
+    if id(parser) in seen:
+        return
+    seen.add(id(parser))
+    has_remainder = any(action.nargs == argparse.REMAINDER for action in parser._actions)
+    if not has_remainder:
+        existing = [
+            action for action in parser._actions
+            if "--non-interactive" in action.option_strings
+        ]
+        if existing:
+            if not is_root:
+                for action in existing:
+                    action.default = argparse.SUPPRESS
+        else:
+            parser.add_argument(
+                "--non-interactive",
+                action="store_true",
+                default=False if is_root else argparse.SUPPRESS,
+                help=argparse.SUPPRESS,
+            )
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                _attach_non_interactive(child, is_root=False, _seen=seen)
+
+
 def _build_hook_parser() -> argparse.ArgumentParser:
     parser = _CskArgumentParser(prog="csk hook", description="Manage approvals for project shell fragments.")
     operations = parser.add_subparsers(dest="hook_command", required=True)
@@ -204,6 +239,7 @@ def _build_hook_parser() -> argparse.ArgumentParser:
         operations.add_parser(verb, help=help_text).add_argument("path", type=Path)
     operations.add_parser("approvals", help="List recorded approvals.")
     parser.set_defaults(command="hook", version=False)
+    _attach_non_interactive(parser, is_root=True)
     return parser
 
 
@@ -227,7 +263,9 @@ def _build_recover_parser() -> argparse.ArgumentParser:
         prog="csk recover",
         description="Inspect or roll back unfinished installations using recorded journals.",
     )
-    return _configure_recover_parser(parser)
+    _configure_recover_parser(parser)
+    _attach_non_interactive(parser, is_root=True)
+    return parser
 
 
 def entry_parser_factories() -> dict[str, Callable[[], argparse.ArgumentParser]]:
@@ -253,21 +291,6 @@ def main(argv: list[str] | None = None) -> int:
             # Source-controlled newlines belong to exception data, not layout.
             print(exception_text(exc), file=sys.stderr)
             return EXIT_PARTIAL_FAIL
-
-
-def _extract_non_interactive_before_ddash(arguments: list[str]) -> tuple[list[str], bool]:
-    """Extract standalone ``--non-interactive`` flags before any ``--`` separator."""
-    if "--non-interactive" not in arguments:
-        return arguments, False
-    cutoff = arguments.index("--") if "--" in arguments else len(arguments)
-    found = False
-    kept: list[str] = []
-    for idx, token in enumerate(arguments):
-        if idx < cutoff and token == "--non-interactive":
-            found = True
-            continue
-        kept.append(token)
-    return kept, found
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -306,13 +329,11 @@ def _main(argv: list[str] | None = None) -> int:
             and not any(isinstance(action, argparse._SubParsersAction) and arguments[0] in action.choices
                         for action in parser._actions)):
         return _dispatch(argparse.Namespace(command="external", external_argv=arguments))
-    arguments, inline_non_interactive = _extract_non_interactive_before_ddash(arguments)
-    leading_non_interactive = bool(leading_non_interactive or inline_non_interactive)
     run_suffix: list[str] = []
     if arguments and arguments[0] == "run" and "--" in arguments:
         index = arguments.index("--")
         arguments, run_suffix = arguments[:index], arguments[index + 1:]
-    if arguments and arguments[0] == "profile" and len(arguments) >= 4 and arguments[1] == "compose":
+    if arguments and arguments[0] == "profile" and len(arguments) >= 4:
         arguments = agent_cli._normalize_argv("profile", arguments)
     is_check = bool(arguments and arguments[0] == "check")
     is_dispatch = bool(arguments and arguments[0] == "dispatch")
@@ -795,6 +816,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help="atomically cache the hook under the CocoaSkills home and print the profile source command",
     )
+    _attach_non_interactive(parser, is_root=True)
     return parser
 
 
@@ -882,7 +904,7 @@ def _add_update(
         epilog=(
             "Purpose:\n  Runs git fetch --all --tags --prune for every git repo under skills_root.\n\n"
             "Side effects:\n  Mutates local skill repositories only. Projects are not modified.\n\n"
-            "Exit codes:\n  0 all repos fetched, 1 one or more fetches failed, 2 usage error, 3 policy/config error, 4 lock contention.\n\n"
+            "Exit codes:\n  0 all repos fetched, 1 one or more fetches failed, 2 usage error, 3 policy/config error, 4 lock contention, 5 state drift.\n\n"
             f"Example:\n  csk {name}"
         ),
     )
@@ -1065,6 +1087,7 @@ def _build_check_parser() -> argparse.ArgumentParser:
         "(one discovery request per URL without credential helpers, prompts, extra headers or cookies; "
         "~/.netrc may still answer an authentication challenge from the same host, with a second request)",
     )
+    _attach_non_interactive(parser, is_root=True)
     return parser
 
 
@@ -1121,6 +1144,7 @@ def _build_dispatch_parser() -> argparse.ArgumentParser:
         help="archive the corrupt pointer and start fresh when no "
         "readable generation remains",
     )
+    _attach_non_interactive(parser, is_root=True)
     return parser
 
 
@@ -1772,7 +1796,7 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
     except FileNotFoundError:
         config_present = False
     except OSError as exc:
-        print(f"error: cannot inspect config at {terminal_text(path)}: {terminal_text(exc)}", file=sys.stderr)
+        print(f"config_io_error: cannot inspect config at {terminal_text(path)}: {terminal_text(exc)}", file=sys.stderr)
         return EXIT_CONFIG
     else:
         config_present = True
@@ -1780,7 +1804,7 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
         print(f"Kept existing config: {terminal_text(path)}")
         return EXIT_OK
     if config_present and not args.force:
-        print(f"error: config exists at {terminal_text(path)}; pass --force to overwrite", file=sys.stderr)
+        print(f"config_exists: config exists at {terminal_text(path)}; pass --force to overwrite", file=sys.stderr)
         return EXIT_CONFIG
     if not config_present:
         config.config_file_missing(path)
@@ -1807,7 +1831,7 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
             if args.if_missing:
                 print(f"Kept existing config: {terminal_text(path)}")
                 return EXIT_OK
-            raise config.ConfigError(f"Another command created {path}; inspect it with csk config show") from None
+            raise config.ConfigError(f"Another command created {terminal_text(path)}; inspect it with csk config show") from None
     print(f"Wrote {terminal_text(path)}")
     print("Shell profile changes are not required: agent skills resolve project and global command shims directly.")
     print("Optional bare project commands for humans: csk shell-init --install")
@@ -1822,32 +1846,34 @@ def _cmd_init(args: argparse.Namespace) -> int:
     try:
         root = target.resolve()
     except FileNotFoundError as exc:
-        raise manifest.ManifestError(f"target path does not exist: {target}") from exc
+        raise manifest.ManifestError(f"target path does not exist: {terminal_text(target)}") from exc
     except (OSError, RuntimeError) as exc:
-        raise manifest.ManifestError(f"cannot access target path {target}: {exc}") from exc
+        raise manifest.ManifestError(f"cannot access target path {terminal_text(target)}: {terminal_text(exc)}") from exc
     try:
         mode = root.stat().st_mode
     except (FileNotFoundError, NotADirectoryError) as exc:
-        raise manifest.ManifestError(f"target path does not exist: {root}") from exc
+        raise manifest.ManifestError(f"target path does not exist: {terminal_text(root)}") from exc
     except OSError as exc:
-        raise manifest.ManifestError(f"cannot access target path {root}: {exc}") from exc
+        raise manifest.ManifestError(f"cannot access target path {terminal_text(root)}: {terminal_text(exc)}") from exc
     if not stat.S_ISDIR(mode):
-        raise manifest.ManifestError(f"target path does not exist: {root}")
+        raise manifest.ManifestError(f"target path does not exist: {terminal_text(root)}")
 
     parent = _nearest_parent_manifest(root)
     if parent is not None:
-        raise manifest.ManifestError(f"already inside project at {parent}; nested projects unsupported")
+        raise manifest.ManifestError(f"already inside project at {terminal_text(parent)}; nested projects unsupported")
 
     agents = _init_agents(args)
     raw_alias = args.alias or root.name
     alias = project_resolver.clean_alias(raw_alias)
-    if not alias:
-        raise manifest.ManifestError("--alias must contain at least one alphanumeric character")
     if args.alias is not None:
+        if not alias:
+            raise manifest.ManifestError("--alias must contain at least one alphanumeric character")
         alias_err = _project_alias_error(alias)
         if alias_err is not None:
             code, detail = alias_err
             raise ValueError(f"{code}: {detail}")
+    else:
+        alias = _derive_safe_project_alias(alias)
 
     if not _is_inside_git_worktree(root):
         raise manifest.ManifestError("A git repository is required for csk init")
@@ -1873,21 +1899,38 @@ def _cmd_config_show() -> int:
     path = config.config_path()
     print(f"Config path: {terminal_text(path)}")
     try:
+        config_cmd._check_parent_safe(path)
+    except config.ConfigError:
+        print(
+            f"config_path_unsafe: config directory must not be a symlink: {terminal_text(path.parent)}",
+            file=sys.stderr,
+        )
+        return EXIT_POLICY
+    try:
         content = protocol_json.read_bytes(path, follow_symlinks=False).decode("utf-8")
         content = content.replace("\r\n", "\n").replace("\r", "\n")
     except FileNotFoundError:
         try:
             missing = config.config_file_missing(path)
         except config.ConfigError as exc:
+            if "dangling" in str(exc):
+                print(f"config_path_unsafe: {terminal_text(exc)}", file=sys.stderr)
+                return EXIT_POLICY
             print(f"error: {terminal_text(exc)}", file=sys.stderr)
             return EXIT_CONFIG
         if not missing:
-            raise config.ConfigError(f"Global config changed during read: {path}")
+            raise config.ConfigError(f"Global config changed during read: {terminal_text(path)}")
         cfg = config.default_config(path)
         status.warn_permissive_posture(cfg)
         print("Config does not exist; using in-memory defaults")
         print(terminal_document(json.dumps(config.validate_config(cfg), indent=2)))
     except (OSError, UnicodeDecodeError) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ELOOP and exc.strerror == "linked file refused":
+            print(
+                f"config_path_unsafe: config path must not be a symlink: {terminal_text(path)}",
+                file=sys.stderr,
+            )
+            return EXIT_POLICY
         print(f"error: cannot read config at {terminal_text(path)}: {terminal_text(exc)}", file=sys.stderr)
         return EXIT_CONFIG
     else:
@@ -1944,7 +1987,7 @@ def _cmd_config_build_ssh(args: argparse.Namespace) -> int:
             rule for rule in cfg.build_ssh if rule.scope != args.scope
         )
         if len(remaining) == len(cfg.build_ssh):
-            print(f"No build-ssh scope {terminal_text(args.scope)!r}", file=sys.stderr)
+            print(f"invalid_argument: No build-ssh scope {terminal_text(args.scope)!r}", file=sys.stderr)
             return EXIT_CONFIG
         config.save_config(replace(cfg, build_ssh=remaining))
         print(f"Removed build-ssh scope {terminal_text(args.scope)}")
@@ -1967,7 +2010,7 @@ def _cmd_config_build_ssh(args: argparse.Namespace) -> int:
     # add
     if args.agent is None and args.identity is None:
         print(
-            "build-ssh add requires at least one of --agent or --identity",
+            "invalid_argument: build-ssh add requires at least one of --agent or --identity",
             file=sys.stderr,
         )
         return EXIT_CONFIG
@@ -1983,7 +2026,7 @@ def _cmd_config_build_ssh(args: argparse.Namespace) -> int:
         others = tuple(r for r in cfg.build_ssh if r.scope != args.scope)
         config.save_config(replace(cfg, build_ssh=others + (rule,)))
     except (build_ssh.BuildSSHError, config.ConfigError) as exc:
-        print(terminal_text(str(exc)), file=sys.stderr)
+        print(format_error_line(exc, "config_invalid"), file=sys.stderr)
         return EXIT_CONFIG
     print(f"Configured build-ssh scope {terminal_text(args.scope)}")
     return EXIT_OK
@@ -2028,7 +2071,7 @@ def _cmd_config_build_https(args: argparse.Namespace) -> int:
             rule for rule in cfg.build_https if rule.scope != args.scope
         )
         if len(remaining) == len(cfg.build_https):
-            print(f"No build-https scope {terminal_text(args.scope)!r}", file=sys.stderr)
+            print(f"invalid_argument: No build-https scope {terminal_text(args.scope)!r}", file=sys.stderr)
             return EXIT_CONFIG
         config.save_config(replace(cfg, build_https=remaining))
         had_token = _remove_build_https_scope_token(args.scope)
@@ -2073,7 +2116,7 @@ def _cmd_config_build_https(args: argparse.Namespace) -> int:
             updated = replace(cfg, build_https=others + (rule,))
             config.validate_config(updated)
         except (build_ssh.BuildSSHError, build_https.BuildHTTPSError, config.ConfigError) as exc:
-            print(terminal_text(str(exc)), file=sys.stderr)
+            print(format_error_line(exc, "config_invalid"), file=sys.stderr)
             return EXIT_CONFIG
         if sys.stdin.isatty():
             if is_non_interactive(args, stdin=sys.stdin, stdout=sys.stdout):
@@ -2086,7 +2129,7 @@ def _cmd_config_build_https(args: argparse.Namespace) -> int:
         else:
             token = sys.stdin.readline().strip()
         if not token:
-            print("No token supplied", file=sys.stderr)
+            print("invalid_argument: No token supplied", file=sys.stderr)
             return EXIT_CONFIG
         try:
             build_https.store_namespaced_token(
@@ -2098,14 +2141,14 @@ def _cmd_config_build_https(args: argparse.Namespace) -> int:
             )
             config.save_config(updated)
         except (build_https.BuildHTTPSError, config.ConfigError) as exc:
-            print(terminal_text(str(exc)), file=sys.stderr)
+            print(format_error_line(exc, "config_invalid"), file=sys.stderr)
             return EXIT_CONFIG
         print(f"Stored a token for {terminal_text(args.scope)} through your Git credential helper")
         return EXIT_OK
     # add
     if (args.token_source is None) == (args.token_env is None):
         print(
-            "build-https add requires exactly one of --token-source or --token-env",
+            "invalid_argument: build-https add requires exactly one of --token-source or --token-env",
             file=sys.stderr,
         )
         return EXIT_CONFIG
@@ -2121,7 +2164,7 @@ def _cmd_config_build_https(args: argparse.Namespace) -> int:
         others = tuple(r for r in cfg.build_https if r.scope != args.scope)
         config.save_config(replace(cfg, build_https=others + (rule,)))
     except (build_ssh.BuildSSHError, build_https.BuildHTTPSError, config.ConfigError) as exc:
-        print(terminal_text(str(exc)), file=sys.stderr)
+        print(format_error_line(exc, "config_invalid"), file=sys.stderr)
         return EXIT_CONFIG
     print(f"Configured build-https scope {terminal_text(args.scope)}")
     return EXIT_OK
@@ -2134,6 +2177,10 @@ def _cmd_recover(args: argparse.Namespace) -> int:
     rollback_id: str | None = getattr(args, "rollback", None)
     dry_run = bool(getattr(args, "dry_run", False))
     json_out = bool(getattr(args, "json", False))
+
+    if rollback_id is not None and (not identifiers.is_valid_identifier(rollback_id) or ".." in rollback_id):
+        print(f"transaction_unknown: no pending transaction {terminal_text(rollback_id)}", file=sys.stderr)
+        return EXIT_USAGE
 
     if dry_run:
         engine = transactions.TransactionEngine(home)
@@ -2188,8 +2235,21 @@ def _cmd_recover(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     try:
+        pending = transactions.TransactionEngine(home).pending_transaction_ids()
+    except transactions.TransactionError as exc:
+        exit_code, default_code = classify_exception(exc)
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
+    if rollback_id not in pending:
+        print(f"transaction_unknown: no pending transaction {terminal_text(rollback_id)}", file=sys.stderr)
+        return EXIT_USAGE
+
+    try:
         with ManagerHomeLock(home) as lock:
             engine = transactions.TransactionEngine(home, pre_write_hook=source_publish.make_publication_hook())
+            if rollback_id not in engine.pending_transaction_ids():
+                print(f"transaction_unknown: no pending transaction {terminal_text(rollback_id)}", file=sys.stderr)
+                return EXIT_USAGE
             outcome = engine.rollback(lock, rollback_id)
     except transactions.TransactionError as exc:
         exit_code, default_code = classify_exception(exc)
@@ -2237,6 +2297,24 @@ def _project_alias_error(alias: str) -> tuple[str, str] | None:
     return None
 
 
+def _derive_safe_project_alias(alias: str) -> str:
+    if not alias:
+        return "repo"
+    if _project_alias_error(alias) is None:
+        return alias
+    trimmed = alias[:123].rstrip(".-")
+    for candidate in (
+        f"{alias}-repo",
+        f"repo-{alias}",
+        f"{trimmed}-repo" if trimmed else "",
+        f"repo-{trimmed}" if trimmed else "",
+        "repo",
+    ):
+        if candidate and _project_alias_error(candidate) is None:
+            return candidate
+    return "repo"
+
+
 def _cmd_project_remove(alias: str) -> int:
     cfg = config.load_config()
     updated = config.remove_project(cfg, alias)
@@ -2259,9 +2337,9 @@ def _cmd_project_add(alias: str, path: Path) -> int:
     try:
         project_root = path.expanduser().resolve(strict=True)
     except (FileNotFoundError, NotADirectoryError) as exc:
-        raise manifest.ManifestError(f"project path does not exist: {path}") from exc
+        raise manifest.ManifestError(f"project path does not exist: {terminal_text(path)}") from exc
     except (OSError, RuntimeError) as exc:
-        raise manifest.ManifestError(f"Cannot access project path {path}: {exc}") from exc
+        raise manifest.ManifestError(f"Cannot access project path {terminal_text(path)}: {terminal_text(exc)}") from exc
     if dispatch.manager_home_inside_root(home, project_root):
         print(
             f"project_path_unsafe: cannot register project {terminal_text(alias)}: the manager home "
@@ -2584,7 +2662,7 @@ def _verify_schema2_project(
     if digest is None:
         raise source_errors.SourceError(
             source_errors.CODE_SELECTION_INVALID,
-            f"Skillfile {loaded.path} schema-2 manifest digest is missing",
+            f"Skillfile {terminal_text(loaded.path)} schema-2 manifest digest is missing",
         )
     has_network_sources = False
     for acquisition in loaded.sources.values():
@@ -2623,7 +2701,7 @@ def _cmd_update(cfg: config.GlobalConfig) -> int:
         plan = source_update.plan_update(cfg)
     except (git_ops.GitError, manifest.ManifestError, hybrid.HybridError, ValueError,
             closure.ClosureError, skillspec.SkillSpecError, source_errors.SourceError, OSError) as exc:
-        print(f"update refused: {installer.failure_text(exc)}", file=sys.stderr)
+        print(f"update refused: {terminal_document(installer.failure_text(exc))}", file=sys.stderr)
         return EXIT_PARTIAL_FAIL
     sources = [item.source for item in plan if item.action not in {"skipped", "refused"}]
     if sources:
@@ -2697,7 +2775,7 @@ def _cmd_global_update(
     for message in result.messages:
         print(message)
     for error in result.errors:
-        print(error, file=sys.stderr)
+        print(terminal_document(error), file=sys.stderr)
     return EXIT_PARTIAL_FAIL if result.failed else EXIT_OK
 
 
@@ -2764,7 +2842,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     for error in errors:
         print(f"audit_refused: {terminal_document(error)}", file=sys.stderr)
     if errors:
-        return EXIT_CONFIG
+        return EXIT_POLICY
     return EXIT_PARTIAL_FAIL if any(report.decision in {Decision.BLOCK, Decision.REQUIRE_PIN} for report in reports) else EXIT_OK
 
 
@@ -2775,7 +2853,7 @@ def _cmd_audit_publish(cfg: config.GlobalConfig, args: argparse.Namespace) -> in
     try:
         record_json = protocol_json.read_bytes(Path(args.publish))
     except OSError as exc:
-        raise OSError(f"cannot read audit record file {args.publish}: {exc}") from exc
+        raise OSError(f"cannot read audit record file {terminal_text(args.publish)}: {terminal_text(exc)}") from exc
     registry_url = config.canonical_registry_url(args.registry, field="--registry")
     status.warn_permissive_posture(cfg)
     try:
@@ -2908,7 +2986,7 @@ def _looks_like_path(value: str) -> bool:
 
 def _missing_current_project_message(command: str, start: Path, cfg: config.GlobalConfig) -> str:
     lines = [
-        f"no Skillfile.json found at or above {start.resolve()}",
+        f"no Skillfile.json found at or above {terminal_text(start.resolve())}",
         "  hint: cd to a project root",
         f"  hint: or run 'csk {command} /abs/path/to/project'",
     ]
@@ -2934,7 +3012,7 @@ def _nearest_parent_manifest(root: Path) -> Path | None:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as exc:
-            raise manifest.ManifestError(f"Cannot inspect {parent} for a parent Skillfile: {exc}") from exc
+            raise manifest.ManifestError(f"Cannot inspect {terminal_text(parent)} for a parent Skillfile: {terminal_text(exc)}") from exc
         return parent
     return None
 
@@ -2996,7 +3074,7 @@ def _render_configured_project_resolution(project: config.ProjectConfig, worktre
     except (FileNotFoundError, NotADirectoryError):
         path_hash = ""
     except OSError as exc:
-        raise manifest.ManifestError(f"Cannot access project path {root}: {exc}") from exc
+        raise manifest.ManifestError(f"Cannot access project path {terminal_text(root)}: {terminal_text(exc)}") from exc
     else:
         path_hash = project_resolver.stable_path_hash(root)
     return "\n".join(

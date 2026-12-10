@@ -22,7 +22,7 @@ from .sources import boundaries, publish
 
 
 def parser() -> argparse.ArgumentParser:
-    from .cli import _CskArgumentParser
+    from .cli import _CskArgumentParser, _attach_non_interactive
 
     result = _CskArgumentParser(prog="csk mcp")
     sub = result.add_subparsers(dest="command", required=True)
@@ -40,30 +40,16 @@ def parser() -> argparse.ArgumentParser:
     migration.add_argument("--server")
     migration.add_argument("--targets")
     migration.add_argument("--project", type=Path, default=Path.cwd())
+    _attach_non_interactive(result, is_root=True)
     return result
 
 
-def _strip_non_interactive(argv: list[str]) -> tuple[list[str], bool]:
-    if "--non-interactive" not in argv:
-        return argv, False
-    cutoff = argv.index("--") if "--" in argv else len(argv)
-    found = False
-    kept: list[str] = []
-    for idx, token in enumerate(argv):
-        if idx < cutoff and token == "--non-interactive":
-            found = True
-            continue
-        kept.append(token)
-    return kept, found
-
-
 def main(argv: list[str], *, non_interactive: bool = False) -> int:
-    cleaned, inline_non_interactive = _strip_non_interactive(list(argv))
     try:
-        args = parser().parse_args(cleaned)
+        args = parser().parse_args(list(argv))
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
-    args.non_interactive = bool(non_interactive or inline_non_interactive)
+    args.non_interactive = bool(non_interactive or getattr(args, "non_interactive", False))
     try:
         with skillfile_deprecations.command_warnings():
             run(args)

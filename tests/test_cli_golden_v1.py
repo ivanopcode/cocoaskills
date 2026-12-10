@@ -465,7 +465,7 @@ def test_cli_v1_golden_byte_identical(
         )
     if slug == "update-help":
         old = b"  0 all repos fetched, 1 one or more fetches failed, 2 config error, 3 lock contention.\n"
-        new = b"  0 all repos fetched, 1 one or more fetches failed, 2 usage error, 3 policy/config error, 4 lock contention.\n"
+        new = b"  0 all repos fetched, 1 one or more fetches failed, 2 usage error, 3 policy/config error, 4 lock contention, 5 state drift.\n"
         assert released.stdout.count(old) == 1
         released = CLIOutput(
             exit_code=released.exit_code, stdout=released.stdout.replace(old, new),

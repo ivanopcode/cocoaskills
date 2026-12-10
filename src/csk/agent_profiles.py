@@ -594,15 +594,20 @@ def _import(home: Path, cfg: config.GlobalConfig, name: str, accept: bool) -> di
 def normalize_compose_args(rest: list[str]) -> list[str]:
     """Accept both ``compose <name> add|remove|list ...`` and ``compose add|remove|list <name> ...``."""
     verbs = {"add", "remove", "list"}
-    if len(rest) >= 2 and not rest[0].startswith("-") and rest[1] in verbs:
-        if rest[0] not in verbs:
-            return [rest[1], rest[0], *rest[2:]]
+    lead = 0
+    while lead < len(rest) and rest[lead] == "--non-interactive":
+        lead += 1
+    prefix = rest[:lead]
+    body = rest[lead:]
+    if len(body) >= 2 and not body[0].startswith("-") and body[1] in verbs:
+        if body[0] not in verbs:
+            return [*prefix, body[1], body[0], *body[2:]]
         # Disambiguate when the profile itself is named add/remove/list:
         # verb-first `list` only accepts `<name>`, whereas verb-first `add`/`remove` require `<name> <source>`.
-        if rest[0] == "list" and len(rest) >= 3:
-            return [rest[1], rest[0], *rest[2:]]
-        if rest[1] == "list" and len(rest) == 2:
-            return [rest[1], rest[0], *rest[2:]]
+        if body[0] == "list" and len(body) >= 3:
+            return [*prefix, body[1], body[0], *body[2:]]
+        if body[1] == "list" and len(body) == 2:
+            return [*prefix, body[1], body[0], *body[2:]]
     return rest
 
 
@@ -772,6 +777,12 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
     from .agent_env import ensure_profile_idle, publish_activation
     from .transactions import TransactionEngine
     name = ident(args.name)
+    # Pre-check read-only before entering ManagerHomeLock so missing profiles never create .lock.
+    try:
+        pre_regs, _, _ = _locations(home)
+    except FileNotFoundError as exc:
+        raise ProfileError("profile_unknown", name) from exc
+    _registration(pre_regs, name)
     with ManagerHomeLock(home) as lock:
         TransactionEngine(home).require_recovered(lock)
         try:

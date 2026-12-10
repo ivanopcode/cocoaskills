@@ -183,6 +183,9 @@ _IO_CODES = frozenset(
         "go_toolchain_missing",
         "toolchain_download_timeout",
         "tool_download_unavailable",
+        "tool_provisioning_pypi_failed",
+        "tool_offline_artifact_missing",
+        "launch_path_unavailable",
         "repository_endpoint_unavailable",
         "source_endpoint_unavailable",
         "source_snapshot_unavailable",
@@ -361,7 +364,15 @@ def classify_exception(exc: BaseException) -> tuple[int, str]:
         mapped = classify_code(exc.code)
         return (mapped if mapped is not None else EXIT_POLICY), exc.code
 
-    if isinstance(exc, (source_transport.TransportError, git_ops.GitError, AuditBackendError)):
+    if isinstance(exc, git_ops.GitError):
+        typed_code = exc.code if isinstance(exc.code, str) and exc.code else None
+        if typed_code is not None:
+            mapped = classify_code(typed_code)
+            if mapped is not None:
+                return mapped, typed_code
+        return EXIT_IO, typed_code or "transport_error"
+
+    if isinstance(exc, (source_transport.TransportError, AuditBackendError)):
         if code is not None:
             mapped = classify_code(code)
             if mapped is not None:

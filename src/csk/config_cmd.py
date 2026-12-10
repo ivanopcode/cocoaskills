@@ -98,9 +98,15 @@ _NULLABLE_KEYS = frozenset({"preferred_locale", "audit.model", "git.https_ca_bun
 _FORBIDDEN_KEY_FRAGMENTS = ("token", "secret", "password", "build_ssh", "build_https")
 
 
-def _check_path_safe(path: Path) -> None:
-    if path.is_symlink() or path.parent.is_symlink():
+def _check_parent_safe(path: Path) -> None:
+    if path.parent.is_symlink():
         raise config.ConfigError("config_path_unsafe")
+
+
+def _check_path_safe(path: Path) -> None:
+    if path.is_symlink():
+        raise config.ConfigError("config_path_unsafe")
+    _check_parent_safe(path)
 
 
 def _read_raw_bytes(path: Path) -> bytes | None:
@@ -227,6 +233,7 @@ def _parse_cli_value(key: str, raw_value: str) -> Any:
 
 def get_value(raw_key: str) -> tuple[str, Any, str]:
     """Read one effective config value and its source without writing to disk."""
+    _check_path_safe(config.config_path())
     key = _canonical_key(raw_key)
     parts = key.split(".")
     if parts[0] not in _TOP_LEVEL_KEYS:
@@ -316,8 +323,8 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
         raise config.ConfigError("environment_knob_locked")
 
     value = _parse_cli_value(key, raw_value)
-    with GlobalLock(path.parent):
-        _check_path_safe(path)
+
+    def _build_scalar_document() -> tuple[bytes | None, int, dict[str, Any]]:
         existing_raw = _read_raw_bytes(path)
         existing = protocol_json.loads(existing_raw) if existing_raw is not None else None
         if existing is None or not isinstance(existing, dict):
@@ -348,6 +355,13 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
                 section[sub_key] = value
         config.parse_config(document, path)
         config.validate_effective_config(document, path, quiet=True)
+        return existing_raw, previous_schema, document
+
+    # Pre-validate in memory before taking GlobalLock so refused calls never create .lock.
+    _build_scalar_document()
+    with GlobalLock(path.parent):
+        _check_path_safe(path)
+        existing_raw, previous_schema, document = _build_scalar_document()
         if existing_raw is not None and previous_schema == 1 and int(document.get("schema_version", 1)) >= 2:
             agent_config._backup(path, existing_raw)
         config._write_json_atomic(path, document)
@@ -373,8 +387,8 @@ def unset_value(raw_key: str) -> str:
         effective = config.load_config(path, quiet=True)
         if knob == "current_profile" and not names and effective.environments.get("require_current_profile"):
             raise config.ConfigError("environment_current_profile_required")
-        with ManagerHomeLock(path.parent):
-            _check_path_safe(path)
+
+        def _build_unset_env_document() -> dict[str, Any]:
             existing = _read_raw_doc(path)
             if existing is None:
                 raise ValueError("config_key_not_found")
@@ -395,6 +409,13 @@ def unset_value(raw_key: str) -> str:
                 del cur[names[-1]]
             config.parse_config(document, path)
             config.validate_effective_config(document, path, quiet=True)
+            return document
+
+        # Pre-check key existence and post-unset validity before taking ManagerHomeLock.
+        _build_unset_env_document()
+        with ManagerHomeLock(path.parent):
+            _check_path_safe(path)
+            document = _build_unset_env_document()
             config._write_json_atomic(path, document)
         return key
 
@@ -415,8 +436,7 @@ def unset_value(raw_key: str) -> str:
     if key in locks or top_key in locks:
         raise config.ConfigError("environment_knob_locked")
 
-    with GlobalLock(path.parent):
-        _check_path_safe(path)
+    def _build_unset_scalar_document() -> dict[str, Any]:
         existing = _read_raw_doc(path)
         if existing is None:
             raise ValueError("config_key_not_found")
@@ -434,12 +454,20 @@ def unset_value(raw_key: str) -> str:
                 del document[top_key]
         config.parse_config(document, path)
         config.validate_effective_config(document, path, quiet=True)
+        return document
+
+    # Pre-check key existence and post-unset validity before taking GlobalLock.
+    _build_unset_scalar_document()
+    with GlobalLock(path.parent):
+        _check_path_safe(path)
+        document = _build_unset_scalar_document()
         config._write_json_atomic(path, document)
     return key
 
 
 def effective_report() -> dict[str, Any]:
     """Build a read-only effective configuration report with per-key provenance."""
+    _check_path_safe(config.config_path())
     cfg = config.load_config(quiet=True)
     values = _effective_mapping(cfg)
     user_doc = _read_raw_doc(cfg.path)

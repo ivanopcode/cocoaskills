@@ -1,6 +1,7 @@
 """Digest approvals for the two project shell fragments, stored in the manager home."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -21,6 +22,14 @@ STATE_FILE = "hook-approvals.json"
 REVISION = "A-warning"
 FILES = ("env.sh", "env.ps1")
 Approver = Literal["manager", "operator"]
+
+
+class HookPolicyError(ValueError):
+    """Policy refusal for unsafe shell fragments or untrusted/corrupt approval state."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -60,16 +69,17 @@ def _linked(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
 
 
-def _linked_home_error(home: Path) -> ValueError:
-    return ValueError(
+def _linked_home_error(home: Path) -> HookPolicyError:
+    return HookPolicyError(
+        "hook_approval_unsafe",
         f"unsafe shell-hook approval directory: {home}. "
-        "Set CSK_CONFIG to the config path in the verified physical manager home."
+        "Set CSK_CONFIG to the config path in the verified physical manager home.",
     )
 
 
 def _state_path(home: Path, project_env: Path | None = None) -> Path:
     if project_env is not None and home.resolve().is_relative_to(project_env.parent.parent):
-        raise ValueError("shell-hook approvals must be stored outside the project")
+        raise HookPolicyError("hook_approval_unsafe", "shell-hook approvals must be stored outside the project")
     try:
         info = home.lstat()
     except FileNotFoundError:
@@ -77,12 +87,13 @@ def _state_path(home: Path, project_env: Path | None = None) -> Path:
     if _linked(info):
         raise _linked_home_error(home)
     if not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f"unsafe shell-hook approval directory: {home}")
+        raise HookPolicyError("hook_approval_unsafe", f"unsafe shell-hook approval directory: {home}")
     if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
-        raise ValueError(
+        raise HookPolicyError(
+            "hook_approval_unsafe",
             f"shell-hook approval directory permits untrusted mutation: {home}. "
             "It must be owned by you and not writable by group or others; for example run "
-            f"chmod go-w {shell_word(os.fspath(home))}"
+            f"chmod go-w {shell_word(os.fspath(home))}",
         )
     return home / STATE_FILE
 
@@ -125,25 +136,42 @@ def _windows_record(home: Path, *, read: bool) -> bytes | None:
                 native._validate_manager_home_security(current, required_access=native._READ_CONTROL, label=STATE_FILE)
                 return data
     except (native._MissingState, native._UntrustedState, native._CorruptState) as exc:
-        raise ValueError(f"cannot establish trusted shell-hook approval state: {exc}") from exc
+        raise HookPolicyError("hook_approval_unsafe", f"cannot establish trusted shell-hook approval state: {exc}") from exc
 
 
 def _read_posix(path: Path, *, protected: bool) -> bytes:
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise HookPolicyError("hook_approval_unsafe", f"unsafe shell-hook directory: {path.parent}") from exc
+        raise
     try:
         if protected:
             parent = os.fstat(directory)
             if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
-                raise ValueError(f"unsafe shell-hook approval directory: {path.parent}")
-        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+                raise HookPolicyError("hook_approval_unsafe", f"unsafe shell-hook approval directory: {path.parent}")
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR):
+                raise HookPolicyError("hook_approval_unsafe", f"unsafe shell-hook input: {path}") from exc
+            raise
+        try:
+            pre_info = os.fstat(fd)
+            if not stat.S_ISREG(pre_info.st_mode):
+                raise HookPolicyError("hook_approval_unsafe", f"shell-hook input must be a regular file: {path}")
+        except BaseException:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f"shell-hook input must be a regular file: {path}")
+                raise HookPolicyError("hook_approval_unsafe", f"shell-hook input must be a regular file: {path}")
             if protected and (info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o022):
-                raise ValueError(f"unsafe shell-hook approval file: {path}")
+                raise HookPolicyError("hook_approval_unsafe", f"unsafe shell-hook approval file: {path}")
             if info.st_size > protocol_json.MAX_INPUT_BYTES:
-                raise ValueError(f"shell-hook input exceeds size limit: {path}")
+                raise HookPolicyError("hook_approval_unsafe", f"shell-hook input exceeds size limit: {path}")
             data = protocol_json._read_bounded(stream, info.st_size)
             after = os.fstat(stream.fileno())
             if (len(data) != info.st_size or after.st_ctime_ns != info.st_ctime_ns
@@ -246,22 +274,25 @@ def records(home: Path) -> dict[str, Record]:
     except FileNotFoundError:
         return {}
     if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise ValueError(f"unsafe shell-hook approval file: {path}")
+        raise HookPolicyError("hook_approval_unsafe", f"unsafe shell-hook approval file: {path}")
     if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
-        raise ValueError(f"shell-hook approval file permits untrusted mutation: {path}")
+        raise HookPolicyError("hook_approval_unsafe", f"shell-hook approval file permits untrusted mutation: {path}")
     if os.name == "nt":
         data = _windows_record(home, read=True)
         assert data is not None
     else:
         data = _read_posix(path, protected=True)
-    raw = protocol_json.loads(data)
+    try:
+        raw = protocol_json.loads(data)
+    except protocol_json.ProtocolJSONError as exc:
+        raise HookPolicyError("hook_registry_invalid", f"invalid shell-hook approval state: {path}") from exc
     if not isinstance(raw, dict) or set(raw) != {"approvals"} or not isinstance(raw["approvals"], list):
-        raise ValueError(f"invalid shell-hook approval state: {path}")
+        raise HookPolicyError("hook_registry_invalid", f"invalid shell-hook approval state: {path}")
     result: dict[str, Record] = {}
     physical_roots: dict[str, Path] = {}
     for item in raw["approvals"]:
         if not isinstance(item, dict) or set(item) != {"path", "sha256", "approved_by", "approved_at"}:
-            raise ValueError(f"invalid shell-hook approval record: {path}")
+            raise HookPolicyError("hook_registry_invalid", f"invalid shell-hook approval record: {path}")
         name, digest, by, at = item["path"], item["sha256"], item["approved_by"], item["approved_at"]
         if (not isinstance(name, str) or not Path(name).is_absolute()
                 or Path(name).name not in FILES or Path(name).parent.name != ".agents"
@@ -269,8 +300,11 @@ def records(home: Path) -> dict[str, Record]:
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or by not in ("manager", "operator") or not isinstance(at, str)
                 or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", at)):
-            raise ValueError(f"invalid shell-hook approval record: {path}")
-        datetime.fromisoformat(at.replace("Z", "+00:00"))
+            raise HookPolicyError("hook_registry_invalid", f"invalid shell-hook approval record: {path}")
+        try:
+            datetime.fromisoformat(at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise HookPolicyError("hook_registry_invalid", f"invalid shell-hook approval record: {path}") from exc
         recorded = Path(name)
         root = recorded.parent.parent
         key = str(root)
@@ -278,7 +312,7 @@ def records(home: Path) -> dict[str, Record]:
             physical_roots[key] = _stored_root(root)
         canonical = str(physical_roots[key] / ".agents" / recorded.name)
         if canonical in result:
-            raise ValueError(f"ambiguous shell-hook approvals for {canonical}")
+            raise HookPolicyError("hook_registry_invalid", f"ambiguous shell-hook approvals for {canonical}")
         result[canonical] = Record(canonical, digest, by, at)
     return result
 
@@ -301,7 +335,7 @@ def set_record(items: dict[str, Record], path: Path, data: bytes, by: Approver) 
 def _candidate_bytes(path: Path) -> bytes:
     info = path.parent.lstat()
     if _linked(info) or not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f"unsafe project shell fragment directory: {path.parent}")
+        raise HookPolicyError("hook_approval_unsafe", f"unsafe project shell fragment directory: {path.parent}")
     if os.name != "nt":
         return _read_posix(path, protected=False)
     from .builds import cache_windows as native
@@ -312,10 +346,10 @@ def _candidate_bytes(path: Path) -> bytes:
                                          missing=FileNotFoundError(path)) as child:
                 native._require_direct_child(parent, child, path.name)
                 if child.standard.directory:
-                    raise ValueError(f"shell-hook input must be a regular file: {path}")
+                    raise HookPolicyError("hook_approval_unsafe", f"shell-hook input must be a regular file: {path}")
                 return native._read_bounded_handle(child, protocol_json.MAX_INPUT_BYTES, "project shell fragment")
     except (native._UntrustedState, native._CorruptState) as exc:
-        raise ValueError(f"cannot establish readable shell fragment: {exc}") from exc
+        raise HookPolicyError("hook_approval_unsafe", f"cannot establish readable shell fragment: {exc}") from exc
 
 
 def inspect_file(home: Path, path: Path) -> Inspection:
