@@ -336,9 +336,13 @@ def _prune_metadata(directory: Path) -> None:
 
 
 def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
-            uncertainties: list[str], *, guard: HomeLockWitness, policy: Policy, now_ns: int,
+            uncertainties: list[str], *, guard: HomeLockWitness | None, policy: Policy, now_ns: int,
             dry_run: bool, failures: list[str] | None = None) -> tuple[Report, bool]:
-    """Caller holds the home lock; read the full inventory before any removal.
+    """Read the full inventory and remove unreachable entries when ``dry_run`` is False.
+
+    Mutating calls require a live ``guard`` witness for the home lock. Read-only
+    ``dry_run=True`` callers may pass ``guard=None`` to plan without creating a
+    lock file.
 
     ``failures`` collects errors raised while reading the store or removing an
     entry. Retention by policy (uncertain references, protected entries) is
@@ -346,7 +350,10 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
     """
     if failures is None:
         failures = []
-    guard.assert_held()
+    if guard is not None:
+        guard.assert_held()
+    elif not dry_run:
+        raise ValueError("snapshot removal requires an active manager home lock")
     root = home / snapshot.CACHE_DIRNAME
     report = Report(dry_run, {
         "keep_last": policy.keep_last,
@@ -405,6 +412,7 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
         report.warnings.append(f"interrupted snapshot removal: {tomb}")
         if certain and not dry_run:
             try:
+                assert guard is not None
                 guard.assert_held()
                 _cleanup_tomb(root, tomb)
             except (OSError, ValueError) as exc:
@@ -425,6 +433,7 @@ def collect(home: Path, refs: set[tuple[str, str]], commits: set[str],
             ok = False
         elif remove and not dry_run:
             try:
+                assert guard is not None
                 guard.assert_held()
                 tomb = _detach(root, item, expected)
                 removed = True

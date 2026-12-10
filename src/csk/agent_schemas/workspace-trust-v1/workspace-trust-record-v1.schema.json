@@ -8,7 +8,7 @@
   "properties": {
     "record": {"const": "workspace-trust-record-v1"},
     "grant_id": {"$ref": "#/$defs/text"},
-    "environment": {"enum": ["claude_code", "codex_cli", "opencode", "pi", "muse"]},
+    "environment": {"enum": ["claude_code", "codex_cli", "opencode", "pi", "muse", "antigravity"]},
     "path": {"$ref": "#/$defs/path"},
     "repository": {"$ref": "#/$defs/repository"},
     "event": {"enum": ["explicit-grant", "implicit-launch", "implicit-bind"]},

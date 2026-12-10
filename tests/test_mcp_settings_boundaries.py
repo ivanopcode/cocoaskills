@@ -47,7 +47,7 @@ def test_local_storage_outside_every_repository(
     approve(monkeypatch)
     monkeypatch.setenv("CSK_CONFIG", str(embedded / "config.json"))
     before = _snapshot(root, home)
-    assert cli.main(target_command(nested)) == 1
+    assert cli.main(target_command(nested)) == cli.EXIT_USAGE
     assert "mcp_local_target_invalid" in capsys.readouterr().err
     assert not embedded.exists()
     assert _snapshot(root, home) == before
@@ -202,7 +202,7 @@ def test_preimages_rechecked_after_recovery(
 
     with monkeypatch.context() as patch:
         patch.setattr(transactions.TransactionEngine, "recover", edit)
-        assert cli.main(target_command(root)) == 1
+        assert cli.main(target_command(root)) == cli.EXIT_USAGE
     assert "mcp_local_target_invalid" in capsys.readouterr().err
     assert _snapshot(root, home) == observed[0]
     assert cli.main(target_command(root)) == 0

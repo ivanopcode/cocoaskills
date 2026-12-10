@@ -128,7 +128,7 @@ def test_approval_lifecycle_and_status(tmp_path, monkeypatch, capsys):
     assert cli.main(["status", "demo", "--check", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)[0]["shell_hook_files"][0]["state"] == "shell_hook_env_changed"
     path.unlink()
-    assert cli.main(["hook", "approve", str(path)]) == 2
+    assert cli.main(["hook", "approve", str(path)]) == cli.EXIT_IO
     assert hook_trust.records(home)[str(hook_trust.canonical_file(path))] == approved.record
     assert cli.main(["status", "demo", "--check"]) == 1
     assert cli.main(["hook", "revoke", str(path)]) == 0
@@ -225,8 +225,8 @@ def test_failed_approval_and_missing_revoke_leave_home_absent(tmp_path, monkeypa
     home = tmp_path / "absent"
     path = tmp_path / "project/.agents/env.ps1"
     monkeypatch.setenv("CSK_CONFIG", str(home / "config.json"))
-    assert cli.main(["hook", "approve", str(path)]) == 2
-    assert "error:" in capsys.readouterr().err
+    assert cli.main(["hook", "approve", str(path)]) == cli.EXIT_IO
+    assert "io_error:" in capsys.readouterr().err
     assert cli.main(["hook", "revoke", str(path)]) == 0
     assert "No approval to revoke" in capsys.readouterr().out
     assert not home.exists()
@@ -256,8 +256,10 @@ def test_unsafe_fragments_or_approval_state(tmp_path, monkeypatch, capsys, kind)
     else:
         state.write_text('{"approvals":[{}]}')
         previous = state.read_bytes()
-    assert cli.main(["hook", "approve", str(path)]) == 2
-    assert "error:" in capsys.readouterr().err
+    expected_rc = cli.EXIT_IO if kind in ("directory", "symlink") else cli.EXIT_USAGE
+    assert cli.main(["hook", "approve", str(path)]) == expected_rc
+    err_out = capsys.readouterr().err
+    assert ("io_error:" if expected_rc == cli.EXIT_IO else "invalid_argument:") in err_out
     assert state.read_bytes() == previous
 
 

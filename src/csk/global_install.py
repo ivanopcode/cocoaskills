@@ -136,9 +136,13 @@ def _collect_retained(
     except FileNotFoundError:
         return RetainedGlobalSkills()
     except OSError as exc:
-        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: {exc}") from exc
+        raise GlobalInstallError(
+            f"Cannot inspect retained global skills at {terminal_text(skills_root)}: {terminal_text(exc)}"
+        ) from exc
     if is_link(root_info) or not stat.S_ISDIR(root_info.st_mode):
-        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: expected a directory")
+        raise GlobalInstallError(
+            f"Cannot inspect retained global skills at {terminal_text(skills_root)}: expected a directory"
+        )
     selected = set(selected_names)
     names: set[str] = set()
     context_names: list[str] = []
@@ -147,16 +151,20 @@ def _collect_retained(
     try:
         children = sorted(skills_root.iterdir())
     except OSError as exc:
-        raise GlobalInstallError(f"Cannot inspect retained global skills at {skills_root}: {exc}") from exc
+        raise GlobalInstallError(
+            f"Cannot inspect retained global skills at {terminal_text(skills_root)}: {terminal_text(exc)}"
+        ) from exc
     for child in children:
         if child.name.startswith(".") or child.name in selected:
             continue
         try:
             child_info = child.lstat()
         except OSError as exc:
-            raise GlobalInstallError(f"Cannot inspect retained global skill at {child}: {exc}") from exc
+            raise GlobalInstallError(
+                f"Cannot inspect retained global skill at {terminal_text(child)}: {terminal_text(exc)}"
+            ) from exc
         if is_link(child_info):
-            raise GlobalInstallError(f"Cannot inspect retained global skill through a link: {child}")
+            raise GlobalInstallError(f"Cannot inspect retained global skill through a link: {terminal_text(child)}")
         if not stat.S_ISDIR(child_info.st_mode):
             continue
         names.add(child.name)
@@ -167,12 +175,18 @@ def _collect_retained(
             except FileNotFoundError:
                 continue
             if not stat.S_ISREG(marker_mode):
-                raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: expected a regular file")
+                raise GlobalInstallError(
+                    f"Cannot read retained global marker {terminal_text(marker_path)}: expected a regular file"
+                )
             marker = install_marker.read_install_marker(protocol_json.read_bytes(marker_path, follow_symlinks=False))
         except (OSError, install_marker.InstallMarkerError) as exc:
-            raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: {exc}") from exc
+            raise GlobalInstallError(
+                f"Cannot read retained global marker {terminal_text(marker_path)}: {terminal_text(exc)}"
+            ) from exc
         if marker.name != child.name:
-            raise GlobalInstallError(f"Cannot read retained global marker {marker_path}: skill name mismatch")
+            raise GlobalInstallError(
+                f"Cannot read retained global marker {terminal_text(marker_path)}: skill name mismatch"
+            )
         # Schema-2 markers carry a typed package instead of a legacy commit
         # and reference no legacy runtime directory; the skill itself stays
         # retained through names.

@@ -246,7 +246,7 @@ def test_compiled_profile_exec(manager, compiled_profile_source, monkeypatch, ca
     command.chmod(0o700)
     command.write_bytes(b"replaced")
     command.chmod(0o500)
-    assert cli.main(["profile", "exec", "sample", "--", "sample-tool", "unsafe"]) == 2
+    assert cli.main(["profile", "exec", "sample", "--", "sample-tool", "unsafe"]) == cli.EXIT_POLICY
     assert "profile_command_root_invalid" in capfd.readouterr().err
 
 

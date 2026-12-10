@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .exit_codes import is_non_interactive
+from .exit_codes import classify_exception, format_error_line, is_non_interactive
 from .terminal import terminal_text
 
 import argparse
@@ -43,11 +43,27 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
-def main(argv: list[str]) -> int:
+def _strip_non_interactive(argv: list[str]) -> tuple[list[str], bool]:
+    if "--non-interactive" not in argv:
+        return argv, False
+    cutoff = argv.index("--") if "--" in argv else len(argv)
+    found = False
+    kept: list[str] = []
+    for idx, token in enumerate(argv):
+        if idx < cutoff and token == "--non-interactive":
+            found = True
+            continue
+        kept.append(token)
+    return kept, found
+
+
+def main(argv: list[str], *, non_interactive: bool = False) -> int:
+    cleaned, inline_non_interactive = _strip_non_interactive(list(argv))
     try:
-        args = parser().parse_args(argv)
+        args = parser().parse_args(cleaned)
     except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else 1
+        return int(exc.code) if isinstance(exc.code, int) else 2
+    args.non_interactive = bool(non_interactive or inline_non_interactive)
     try:
         with skillfile_deprecations.command_warnings():
             run(args)
@@ -60,13 +76,14 @@ def main(argv: list[str]) -> int:
         transactions.TransactionError,
         locking.LockError,
     ) as exc:
-        print(f"error: {terminal_text(exc)}", file=sys.stderr)
-        return 1
+        exit_code, default_code = classify_exception(exc)
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
 
 
-def _approve(subjects: list[o.ConsentSubject]) -> None:
+def _approve(subjects: list[o.ConsentSubject], *, non_interactive: bool = False) -> None:
     for subject in subjects:
-        if is_non_interactive(stdin=sys.stdin, stdout=sys.stdout):
+        if non_interactive or is_non_interactive(stdin=sys.stdin, stdout=sys.stdout):
             raise ValueError(
                 "mcp_plan_unapproved: local: cursor needs its own terminal approval; run csk mcp local-target add cursor"
             )
@@ -157,13 +174,14 @@ def run(args: argparse.Namespace) -> None:
     mcp_command_resolution.validate_host_commands(parsed, cwd=root)
     # A project-wide preference with no current explicit server approves only
     # the local setting; each future server still needs an independent grant.
+    non_interactive = bool(getattr(args, "non_interactive", False))
     if (
         args.command == "local-target"
         and args.action == "add"
         and not subjects
         and (args.server or "*") not in current
     ):
-        if is_non_interactive(stdin=sys.stdin, stdout=sys.stdout):
+        if non_interactive or is_non_interactive(stdin=sys.stdin, stdout=sys.stdout):
             raise ValueError(
                 "mcp_plan_unapproved: new local target needs terminal approval"
             )
@@ -191,7 +209,7 @@ def run(args: argparse.Namespace) -> None:
             for subject in subjects
         }
     )
-    _approve(subjects)
+    _approve(subjects, non_interactive=non_interactive)
     for subject in subjects:
         target = subject.scope.removeprefix("project-local:")
         state[target][subject.name] = o.consent_key(local.consumer(root), subject)

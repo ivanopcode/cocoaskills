@@ -1104,7 +1104,7 @@ def test_boundary_audit_publish_refuses(
             ["audit", "--publish", str(record), "--registry", "https://r.example"]
         )
     assert firings, "broad fault never fired; test is vacuous"
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_IO
     assert "cannot read audit record file" in capsys.readouterr().err
 
 
@@ -2280,8 +2280,8 @@ def test_sweep_audit_publish_each_ordinal_refuses(monkeypatch, tmp_path, capsys)
             1: ("refuse", "cannot read audit record file"),
             2: ("refuse", "cannot read audit record file"),
         },
-        dry=(cli.EXIT_CONFIG, "", "cannot publish audit record"),
-        kp1=(cli.EXIT_CONFIG, "", "cannot publish audit record"),
+        dry=(cli.EXIT_IO, "", "cannot publish audit record"),
+        kp1=(cli.EXIT_IO, "", "cannot publish audit record"),
     )
 
 

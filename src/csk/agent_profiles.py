@@ -348,8 +348,15 @@ def verify_command_root(csk_home: Path, fragment: dict[str, Any], *, profile_dat
         raise ProfileError("profile_command_root_invalid") from exc
 
 
-def _publish(home: Path, cfg: config.GlobalConfig, source: dict[str, Any], alias: str | None,
-             overlays: list[dict[str, Any]] | None, *, held: ManagerHomeLock, extra: dict[Path, bytes] | None = None, imported: bool = False, confirm: bool = False, updating: bool = False) -> str:
+def _resolve_and_finalize_lock(
+    home: Path,
+    cfg: config.GlobalConfig,
+    source: dict[str, Any],
+    overlays: list[dict[str, Any]] | None,
+    *,
+    updating: bool = False,
+) -> tuple[list[Package], dict[str, Any], dict[str, Any] | None]:
+    """Resolve graph, verify registry posture, derive schema-5 skill_plan, and validate lock."""
     try:
         packages, lock = graph(home, source, overlays, cfg)
     except ProfileError as exc:
@@ -366,14 +373,20 @@ def _publish(home: Path, cfg: config.GlobalConfig, source: dict[str, Any], alias
         raise ProfileError("profile_audit_blocked", str(exc)) from exc
     for notice in notices:
         print(notice, file=sys.stderr)
-    from .agent_profiles_skills import derive,hash_value
-    plan, _ = derive(home,packages)
+    from .agent_profiles_skills import derive, hash_value
+    plan, _ = derive(home, packages)
     if plan:
         for m in lock["members"]:
             if m["kind"] == "skill":
-                m.setdefault("directory",".")
+                m.setdefault("directory", ".")
         lock.update(schema_version=5, skill_plan=plan, skill_plan_sha256=hash_value(plan))
     validate_profile_lock(lock)
+    return packages, lock, plan
+
+
+def _publish(home: Path, cfg: config.GlobalConfig, source: dict[str, Any], alias: str | None,
+             overlays: list[dict[str, Any]] | None, *, held: ManagerHomeLock, extra: dict[Path, bytes] | None = None, imported: bool = False, confirm: bool = False, updating: bool = False) -> str:
+    packages, lock, plan = _resolve_and_finalize_lock(home, cfg, source, overlays, updating=updating)
     name = ident(alias or lock["root"])
     from .agent_env_bind import BindingEdits
     if isinstance(extra, BindingEdits) and extra.profile != name:
@@ -581,8 +594,15 @@ def _import(home: Path, cfg: config.GlobalConfig, name: str, accept: bool) -> di
 def normalize_compose_args(rest: list[str]) -> list[str]:
     """Accept both ``compose <name> add|remove|list ...`` and ``compose add|remove|list <name> ...``."""
     verbs = {"add", "remove", "list"}
-    if len(rest) >= 2 and rest[0] not in verbs and not rest[0].startswith("-") and rest[1] in verbs:
-        return [rest[1], rest[0], *rest[2:]]
+    if len(rest) >= 2 and not rest[0].startswith("-") and rest[1] in verbs:
+        if rest[0] not in verbs:
+            return [rest[1], rest[0], *rest[2:]]
+        # Disambiguate when the profile itself is named add/remove/list:
+        # verb-first `list` only accepts `<name>`, whereas verb-first `add`/`remove` require `<name> <source>`.
+        if rest[0] == "list" and len(rest) >= 3:
+            return [rest[1], rest[0], *rest[2:]]
+        if rest[1] == "list" and len(rest) == 2:
+            return [rest[1], rest[0], *rest[2:]]
     return rest
 
 
@@ -652,7 +672,7 @@ def _dry_run_install(home: Path, cfg: config.GlobalConfig, args: argparse.Namesp
     src = declaration(args.source, req)
     overlay_map = dict(cfg.environments.get("overlays", {}))
     overlays = overlay_map.get(args.alias, []) if args.alias else None
-    packages, lock = graph(home, src, overlays, cfg)
+    packages, lock, _ = _resolve_and_finalize_lock(home, cfg, src, overlays, updating=False)
     name = ident(args.alias or lock["root"])
     pin = "sha256:" + _pin(lock)
     try:
@@ -685,17 +705,21 @@ def _dry_run_update(home: Path, cfg: config.GlobalConfig, args: argparse.Namespa
         raise ProfileError("profile_update_invalid")
     knobs = cfg.environments
     overlay_map = dict(knobs.get("overlays", {}))
-    regs, _, _ = _locations(home)
+    try:
+        regs, _, _ = _locations(home)
+    except FileNotFoundError as exc:
+        if args.all:
+            if getattr(args, "json", False):
+                print(json.dumps({"dry_run": True, "action": "update", "profiles": []}, sort_keys=True))
+            else:
+                print("dry-run: no profiles installed")
+            return 0
+        raise ProfileError("profile_unknown", ident(args.name or knobs.get("current_profile"))) from exc
     names = _list(regs) if args.all else [ident(args.name or knobs.get("current_profile"))]
     plans: list[dict[str, Any]] = []
     for name in names:
         r = _registration(regs, name)
-        try:
-            _, lock = graph(home, r["source"], overlay_map.get(name, []), cfg)
-        except ProfileError as exc:
-            if exc.code == "profile_audit_blocked":
-                raise ProfileError("profile_update_blocked", str(exc)) from exc
-            raise
+        _, lock, _ = _resolve_and_finalize_lock(home, cfg, r["source"], overlay_map.get(name, []), updating=True)
         planned = _pin(lock)
         plans.append(
             {
@@ -716,8 +740,11 @@ def _dry_run_update(home: Path, cfg: config.GlobalConfig, args: argparse.Namespa
 
 def _dry_run_remove(home: Path, cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     knobs = cfg.environments
-    regs, _, _ = _locations(home)
     name = ident(args.name)
+    try:
+        regs, _, _ = _locations(home)
+    except FileNotFoundError as exc:
+        raise ProfileError("profile_unknown", name) from exc
     r = _registration(regs, name)
     if name == knobs.get("current_profile") or name in knobs.get("scoped_current", {}).values():
         raise ProfileError("profile_in_use")
@@ -747,7 +774,10 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
     name = ident(args.name)
     with ManagerHomeLock(home) as lock:
         TransactionEngine(home).require_recovered(lock)
-        regs, store, _ = _locations(home)
+        try:
+            regs, store, _ = _locations(home)
+        except FileNotFoundError as exc:
+            raise ProfileError("profile_unknown", name) from exc
         active = _registration(regs, name)
         history = checked_dir(checked_dir(store.parent / "history") / name)
         if args.generation_action == "list":
@@ -775,6 +805,8 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
         if active["lock"] == selected:
             if getattr(args, "json", False):
                 print(json.dumps({"name": name, "pin": "sha256:" + selected, "changed": False}, sort_keys=True))
+            elif getattr(args, "human_output", False):
+                print(f"{terminal_text(name)}: already at sha256:{selected[:12]}")
             return 0
         cfg = _load_config(home)
         overlays = dict(cfg.environments.get("overlays", {}))
@@ -792,6 +824,8 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
                 "previous": "sha256:" + active["lock"],
                 "changed": True,
             }, sort_keys=True))
+        elif getattr(args, "human_output", False):
+            print(f"Rolled back profile {terminal_text(name)} to sha256:{selected[:12]}")
         print("environment_home_stale: refresh materialized scopes with csk env repair or profile use", file=sys.stderr)
         return 0
 
@@ -816,8 +850,19 @@ def command(args: argparse.Namespace) -> int:
             pin=getattr(args, "pin", None),
             generation_action="activate" if getattr(args, "pin", None) else "rollback",
             json=getattr(args, "json", False),
+            human_output=True,
         )
         return _generation(home, gen_args)
+    if op == "compose" and args.action == "list":
+        name = ident(args.name)
+        try:
+            regs, _, _ = _locations(home)
+        except FileNotFoundError as exc:
+            raise ProfileError("profile_unknown", name) from exc
+        _registration(regs, name)
+        rows = list(_load_config(home).environments.get("overlays", {}).get(name, []))
+        print(json.dumps(rows))
+        return 0
     if op in ("install", "import", "update"):
         from .agent_profiles_graph import require_profile_install_posture
         require_profile_install_posture(_load_config(home))
@@ -944,7 +989,15 @@ def command(args: argparse.Namespace) -> int:
             else:
                 print(name)
             return 0
-        regs, _, _ = _locations(home)
+        try:
+            regs, _, _ = _locations(home)
+        except FileNotFoundError as exc:
+            if op == "update" and args.all:
+                if getattr(args, "json", False):
+                    print(json.dumps({"action": "updated", "profiles": []}, sort_keys=True))
+                return 0
+            target_name = getattr(args, "name", None) or knobs.get("current_profile")
+            raise ProfileError("profile_unknown", ident(target_name) if target_name else "") from exc
         if op == "update":
             if args.name and args.all:
                 raise ProfileError("profile_update_invalid")

@@ -1119,7 +1119,7 @@ def test_cli_bootstrap_non_interactive(monkeypatch, tmp_path, capsys):
 
     # Empty skills_root is rejected.
     monkeypatch.setenv("CSK_CONFIG", str(tmp_path / "cfg2" / "config.json"))
-    assert cli.main(["bootstrap", "--non-interactive", "--skills-root", " "]) == cli.EXIT_POLICY
+    assert cli.main(["bootstrap", "--non-interactive", "--skills-root", " "]) == cli.EXIT_USAGE
     assert "skills_root" in capsys.readouterr().err
 
 
@@ -3475,7 +3475,7 @@ def test_cli_status_transport_exhaustion_renders_attempts(
         raise _exhaustion_error()
 
     monkeypatch.setattr(status.source_publish, "evaluate_schema2_installation", faulted)
-    assert cli.main(["status", "app"]) == cli.EXIT_POLICY
+    assert cli.main(["status", "app"]) == cli.EXIT_IO
     assert reached, "the injected fault must reach the real call site"
     err = capsys.readouterr().err
     assert "repository_endpoint_unavailable:" in err, err

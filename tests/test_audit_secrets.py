@@ -658,7 +658,7 @@ def test_publish_http_exception_never_echoes_header(publish_context, monkeypatch
         raise exception("Authorization: " + request.headers["Authorization"])
     monkeypatch.setattr(cli.audit_registry, "http_publish_record", REAL_HTTP_PUBLISH_RECORD)
     monkeypatch.setattr(cli.audit_registry, "_open_registry_request", serialize)
-    assert cli.main(argv) == cli.EXIT_CONFIG
+    assert cli.main(argv) == cli.EXIT_IO
     output = capsys.readouterr()
     assert "cannot publish audit record" in output.err
     assert secret not in output.out + output.err

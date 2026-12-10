@@ -115,8 +115,81 @@ def collect_runtime(
     )
 
 
-def collect_runtime_dry_run(config: GlobalConfig, csk_home: Path) -> GcStats:
+def _plan_local_builds_dry_run(
+    csk_home: Path,
+    referenced_keys: set[str],
+    *,
+    older_than: float,
+    warnings: list[str],
+) -> int:
+    builds_root = csk_home / "builds"
+    try:
+        root_info = builds_root.lstat()
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        warnings.append(f"build cache retained because its boundary could not be inspected: {exc}")
+        return 0
+    if retention.is_link(root_info) or not stat.S_ISDIR(root_info.st_mode):
+        warnings.append(f"build cache retained because it is not a real directory: {builds_root}")
+        return 0
+    referenced = {key.removeprefix("sha256:") for key in referenced_keys}
+    removed = 0
+    for namespace in build_cache.LOCAL_BUILD_CACHE_NAMESPACES:
+        ns_dir = builds_root / namespace
+        try:
+            ns_info = ns_dir.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            warnings.append(f"build driver cache retained at {ns_dir}: {exc}")
+            continue
+        if retention.is_link(ns_info) or not stat.S_ISDIR(ns_info.st_mode):
+            warnings.append(f"build driver cache retained because it is not a real directory: {ns_dir}")
+            continue
+        try:
+            entries = list(ns_dir.iterdir())
+        except OSError as exc:
+            warnings.append(f"build driver cache retained at {ns_dir}: {exc}")
+            continue
+        for entry in entries:
+            if not re.fullmatch(r"[0-9a-f]{64}", entry.name):
+                continue
+            if entry.name in referenced:
+                continue
+            try:
+                info = entry.lstat()
+            except OSError:
+                continue
+            if retention.is_link(info) or not stat.S_ISDIR(info.st_mode):
+                continue
+            if info.st_mtime < older_than:
+                removed += 1
+    return removed
+
+
+def collect_runtime_dry_run(
+    config: GlobalConfig,
+    csk_home: Path,
+    *,
+    now: float | None = None,
+    build_grace_seconds: float = BUILD_GRACE_SECONDS,
+) -> GcStats:
     """Plan garbage collection strictly read-only without creating locks or files."""
+    timestamp = time.time() if now is None else now
+    if (
+        isinstance(timestamp, bool)
+        or not isinstance(timestamp, (int, float))
+        or not math.isfinite(timestamp)
+    ):
+        raise ValueError("GC time must be a finite timestamp")
+    if (
+        isinstance(build_grace_seconds, bool)
+        or not isinstance(build_grace_seconds, (int, float))
+        or not math.isfinite(build_grace_seconds)
+        or build_grace_seconds < 0
+    ):
+        raise ValueError("build GC grace must be a finite non-negative duration")
     stats = GcStats()
     if not os.path.lexists(csk_home):
         return stats
@@ -190,17 +263,34 @@ def collect_runtime_dry_run(config: GlobalConfig, csk_home: Path) -> GcStats:
                 if (skill_dir.name, commit_dir.name) not in references.runtime:
                     stats.runtime_removed += 1
 
-    snapshots_root = csk_home / "cache" / "snapshots"
-    if os.path.lexists(snapshots_root) and not snapshots_root.is_symlink() and snapshots_root.is_dir():
-        for source_dir in snapshots_root.iterdir():
-            if source_dir.is_symlink() or not source_dir.is_dir():
-                continue
-            for commit_dir in source_dir.iterdir():
-                if commit_dir.is_symlink() or not commit_dir.is_dir():
-                    continue
-                if (source_dir.name, commit_dir.name) not in references.snapshots and commit_dir.name not in references.commits:
-                    stats.snapshots_removed += 1
-    stats.snapshot_sweep_complete = True
+    report, stats.snapshot_sweep_complete = retention.collect(
+        csk_home,
+        references.snapshots,
+        references.commits,
+        [],
+        guard=None,
+        policy=retention.Policy(),
+        now_ns=int(timestamp * retention.SECOND),
+        dry_run=True,
+    )
+    stats.snapshots_removed = sum(row["action"] == "remove" for row in report.entries)
+    stats.warnings.extend(report.warnings)
+
+    stats.builds_removed = _plan_local_builds_dry_run(
+        csk_home,
+        references.builds,
+        older_than=float(timestamp - build_grace_seconds),
+        warnings=stats.warnings,
+    )
+    try:
+        (
+            stats.external_builds_removed,
+            stats.external_snapshots_removed,
+        ) = _collect_external_cache(csk_home, references, stats.warnings, dry_run=True)
+    except (ExternalBuildError, OSError, ValueError) as exc:
+        stats.warnings.append(
+            f"external build cache retained because collection could not prove its boundary: {exc}"
+        )
     return stats
 
 
@@ -686,7 +776,11 @@ def _collect_journal_marker_group(
 
 
 def _collect_external_cache(
-    csk_home: Path, references: _References, warnings: list[str] | None = None,
+    csk_home: Path,
+    references: _References,
+    warnings: list[str] | None = None,
+    *,
+    dry_run: bool = False,
 ) -> tuple[int, int]:
     if warnings is None:
         warnings = []
@@ -700,17 +794,24 @@ def _collect_external_cache(
     # external snapshot references.
     DiskProtectedStore(root)._prepare(mutate=False)
     removed_builds = sum(
-        _sweep_external_namespace(root, kind, references.external_builds, warnings)
+        _sweep_external_namespace(root, kind, references.external_builds, warnings, dry_run=dry_run)
         for kind in EXTERNAL_ARTIFACT_NAMESPACES
     )
     removed_snapshots = sum(
-        _sweep_external_namespace(root, kind, references.external_snapshots, warnings)
+        _sweep_external_namespace(root, kind, references.external_snapshots, warnings, dry_run=dry_run)
         for kind in EXTERNAL_SNAPSHOT_NAMESPACES
     )
     return removed_builds, removed_snapshots
 
 
-def _sweep_external_namespace(root: Path, kind: str, live: set[str], warnings: list[str]) -> int:
+def _sweep_external_namespace(
+    root: Path,
+    kind: str,
+    live: set[str],
+    warnings: list[str],
+    *,
+    dry_run: bool = False,
+) -> int:
     """Sweep one external-cache namespace, returning the entries removed."""
 
     parent = root / kind
@@ -727,7 +828,8 @@ def _sweep_external_namespace(root: Path, kind: str, live: set[str], warnings: l
         except (ExternalBuildError, OSError, ValueError) as exc:
             warnings.append(f"external build cache retained entry {entry}: {exc}")
             continue
-        _remove_unreferenced_entry(entry)
+        if not dry_run:
+            _remove_unreferenced_entry(entry)
         count += 1
     return count
 

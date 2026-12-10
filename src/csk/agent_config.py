@@ -47,7 +47,14 @@ def system_locks() -> set[str]:
         raw = protocol_json.loads(protocol_json.read_bytes(config.system_config_path()))
     except FileNotFoundError:
         return set()
-    return set(raw.get("locked", []))
+    except (OSError, protocol_json.ProtocolJSONError) as exc:
+        raise config.ConfigError("system_config_invalid") from exc
+    if not isinstance(raw, dict):
+        raise config.ConfigError("system_config_invalid")
+    locked = raw.get("locked", [])
+    if not isinstance(locked, list) or not all(isinstance(item, str) for item in locked):
+        raise config.ConfigError("system_config_invalid")
+    return set(locked)
 
 
 def _backup(path: Path, raw: bytes) -> None:
@@ -67,17 +74,21 @@ def _backup(path: Path, raw: bytes) -> None:
         os.unlink(filename)
 
 
+def _check_config_path_safe(path: Path) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise config.ConfigError("config_path_unsafe")
+
+
 def plan_knob(name: str, value: Any) -> dict[Path, bytes]:
     """Build a complete edit under the caller's manager lock without writing."""
     path = config.config_path()
+    _check_config_path_safe(path)
     effective = config.load_config(path, quiet=True)
     if "environments." + name in system_locks():
         raise config.ConfigError("environment_knob_locked")
     required = effective.environments.get("require_current_profile")
     if name == "current_profile" and required and value != required:
         raise config.ConfigError("environment_current_profile_required")
-    if path.is_symlink():
-        raise config.ConfigError("config_path_unsafe")
     raw = None
     if not config.config_file_missing(path):
         raw = protocol_json.read_bytes(path, follow_symlinks=False)
@@ -102,6 +113,9 @@ def plan_knob(name: str, value: Any) -> dict[Path, bytes]:
 
 def set_knob(name: str, value: Any, *, locked: bool = False) -> None:
     path = config.config_path()
+    if not locked:
+        # Validate safety, locks, and schema before acquiring ManagerHomeLock so refused calls never create .lock.
+        plan_knob(name, value)
     with nullcontext() if locked else ManagerHomeLock(path.parent):
         changes = plan_knob(name, value)
         for target, content in changes.items():
@@ -172,17 +186,33 @@ def _config_action(args: Any) -> int:
             from .identifiers import is_valid_identifier
             if not all(is_valid_identifier(v) for v in names):
                 raise config.ConfigError("environment_knob_invalid")
-            with ManagerHomeLock(config.config_path().parent):
-                values = deepcopy(config.load_config(quiet=True).environments.get(key, {}))
+            path = config.config_path()
+            _check_config_path_safe(path)
+            if "environments." + key in system_locks():
+                raise config.ConfigError("environment_knob_locked")
+            try:
+                val = protocol_json.loads(args.value)
+            except protocol_json.ProtocolJSONError:
+                val = args.value
+            def _merged_nested() -> dict[str, Any]:
+                user_envs: dict[str, Any] = {}
+                if not config.config_file_missing(path):
+                    loaded = protocol_json.loads(protocol_json.read_bytes(path, follow_symlinks=False))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("environments"), dict):
+                        user_envs = loaded["environments"]
+                raw_knob = user_envs.get(key, {})
+                values = deepcopy(raw_knob) if isinstance(raw_knob, dict) else {}
                 target = values
                 for part in names[:-1]:
-                    target = target.setdefault(part, {})
-                try:
-                    val = protocol_json.loads(args.value)
-                except protocol_json.ProtocolJSONError:
-                    val = args.value
+                    nxt = target.setdefault(part, {})
+                    if not isinstance(nxt, dict):
+                        raise config.ConfigError("environment_knob_invalid")
+                    target = nxt
                 target[names[-1]] = val
-                set_knob(key, values, locked=True)
+                return values
+            plan_knob(key, _merged_nested())
+            with ManagerHomeLock(path.parent):
+                set_knob(key, _merged_nested(), locked=True)
     else:
         print(json.dumps(config.load_config(quiet=True).environments, sort_keys=True))
     return 0

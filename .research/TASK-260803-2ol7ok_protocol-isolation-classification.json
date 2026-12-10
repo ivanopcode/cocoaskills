@@ -7,7 +7,7 @@
     "tests/test_protocol_conformance.py": "1821ddc0a28cad79907569e3334bbda9acce986261d7dcf58c28947f5c339405",
     "tests/protocol_conformance_adapters.py": "544db7677d70969650c07d53259f78db1eddf54fca6ba9eba076cc7ccda34cf7",
     "tests/protocol_lifecycle_observations.py": "9c4d8bc1b09aed7123f464d1c5e5af809fb3b0954d394f020b27fb178f646d59",
-    "tests/conftest.py": "eb1196188f471b0290520c7e7afc67c67af4780fa30c5363157de786c6b977a6",
+    "tests/conftest.py": "003009d96fbe7f2cfef52c8e6936c52154b4b0b5bf6293ccb22d6fb6a7925bf1",
     "tests/child_cli_environment.py": "d160163b0e7104581b0d8ac1d9f5623fe2e54ae322b403753bcce988a2d55e15"
   },
   "audit_revisions": [
@@ -88,7 +88,7 @@
       "file": "tests/protocol_lifecycle_observations.py",
       "previous_sha256": "21e08f59921f199362c4ad13cf03ce6f97c7383a98489aebe142e1dd098bf3bd",
       "sha256": "834dd2c10188b9b515b4fa6c59f8b8a896ab8801cde3807db5959076177c8378",
-      "change": "Forward the selected Go executable through existing lifecycle observation wrappers and BuildPlan fixtures so protocol observations follow the planner\u2019s resolved launcher.",
+      "change": "Forward the selected Go executable through existing lifecycle observation wrappers and BuildPlan fixtures so protocol observations follow the planner’s resolved launcher.",
       "isolation_neutral": true,
       "rationale": "No protocol node was added, removed, renamed, or reparameterized. The change carries the selected executable through existing planner observation seams without changing environment, cwd, temp-root, subprocess, lock, cache, platform, or shared-state behavior; node IDs, footprints, atomic clusters, and shard assignments stay unchanged."
     },
@@ -268,6 +268,14 @@
       "change": "Preserve exactly the hard-link options supplied to the persistent mutation and live cache publication observers.",
       "isolation_neutral": true,
       "rationale": "Both observers record the same source and destination events with their original descriptor-relative paths. Forwarding the caller's options preserves the native operation, including Windows calls that omit follow_symlinks. The same fixtures, watched roots, processes, locks and shard assignments apply."
+    },
+    {
+      "file": "tests/conftest.py",
+      "previous_sha256": "eb1196188f471b0290520c7e7afc67c67af4780fa30c5363157de786c6b977a6",
+      "sha256": "003009d96fbe7f2cfef52c8e6936c52154b4b0b5bf6293ccb22d6fb6a7925bf1",
+      "change": "Clear standard CI and headless environment variables (CI, GITHUB_ACTIONS, GITLAB_CI, BUILDKITE, JENKINS_URL, CSK_HEADLESS) inside the autouse stable_env MonkeyPatch context alongside CSK_CONFIG.",
+      "isolation_neutral": true,
+      "rationale": "Clearing ambient CI/headless environment variables inside the per-test MonkeyPatch context mirrors the existing CSK_CONFIG delenv on the preceding line and restores the environment automatically on teardown. No test node, fixture graph, watched root, lock, process boundary or shard assignment changes."
     }
   ],
   "method": {

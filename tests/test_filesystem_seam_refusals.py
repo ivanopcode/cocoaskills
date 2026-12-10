@@ -884,7 +884,7 @@ def test_audit_publish_read_refuses(monkeypatch, tmp_path, skills_root, csk_home
             ["audit", "--publish", str(record), "--registry", "https://r.example"]
         )
     assert firings == [err]
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_IO
     assert "cannot read audit record file" in capsys.readouterr().err
 
 
@@ -897,7 +897,7 @@ def test_audit_publish_missing_is_structured_refusal(
     code = cli.main(
         ["audit", "--publish", str(record), "--registry", "https://r.example"]
     )
-    assert code == cli.EXIT_CONFIG
+    assert code == cli.EXIT_IO
     assert "cannot read audit record file" in capsys.readouterr().err
 
 

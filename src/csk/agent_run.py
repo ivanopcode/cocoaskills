@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import contextlib
 import json
 import os
@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from typing import Any
+import unicodedata
 
 from . import agent_env, agent_models, config, protocol_json
 from .agent_config import validate_wire
@@ -26,9 +27,10 @@ from .agent_env_adapters import (
     resolve_harness_id,
 )
 from .agent_profiles import load_profile
+from .identifiers import is_valid_identifier
 from .terminal import terminal_text
 
-_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _FORBIDDEN_ENV_PREFIXES = (
     "LD_",
     "DYLD_",
@@ -50,6 +52,8 @@ _FORBIDDEN_ENV_PREFIXES = (
     "XDG_",
     "SSL_",
     "TLS_",
+    "OPENSSL_",
+    "DENO_",
     "CURL_",
     "REQUESTS_",
     "SSH_",
@@ -77,6 +81,7 @@ _FORBIDDEN_ENV_NAMES = frozenset(
     {
         "HOME",
         "PATH",
+        "PWD",
         "SHELL",
         "ENV",
         "BASH_ENV",
@@ -88,6 +93,9 @@ _FORBIDDEN_ENV_NAMES = frozenset(
         "PROMPT_COMMAND",
         "EDITOR",
         "VISUAL",
+        "PAGER",
+        "MANPAGER",
+        "LESSOPEN",
         "FCEDIT",
         "MAIL",
         "MAILPATH",
@@ -109,12 +117,16 @@ _FORBIDDEN_ENV_NAMES = frozenset(
         "TEMP",
         "TMPDIR",
         "GCONV_PATH",
+        "GLIBC_TUNABLES",
         "LOCPATH",
         "HOSTALIASES",
+        "LOCALDOMAIN",
         "RES_OPTIONS",
         "NLSPATH",
         "TZDIR",
         "CLASSPATH",
+        "__PYVENV_LAUNCHER__",
+        "RUSTC_WRAPPER",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -180,7 +192,12 @@ def _is_forbidden_env_name(name: str, *, protected_upper: frozenset[str] = froze
 
 
 def _has_control_chars(value: str) -> bool:
-    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+    return any(
+        ord(ch) < 0x20
+        or 0x7F <= ord(ch) <= 0x9F
+        or unicodedata.category(ch) in {"Cc", "Cs", "Cf"}
+        for ch in value
+    )
 
 
 def _validate_extra_env_mapping(
@@ -240,6 +257,8 @@ def _looks_like_path(value: str) -> bool:
 
 
 def _resolve_launch_cwd(target: str | None, cwd_arg: str | None) -> Path | None:
+    if target is not None and cwd_arg is not None:
+        raise ValueError("usage: positional target cannot be combined with --cwd")
     if cwd_arg is not None:
         candidate = Path(cwd_arg).expanduser()
         if not candidate.is_absolute():
@@ -267,7 +286,9 @@ def _resolve_launch_cwd(target: str | None, cwd_arg: str | None) -> Path | None:
     cfg = config.load_config(quiet=True)
     project = cfg.projects.get(target)
     if project is None:
-        raise ValueError(f"project_unknown: Unknown project alias: {target}")
+        if is_valid_identifier(target):
+            raise ValueError(f"project_unknown: Unknown project alias: {target}")
+        raise ValueError("project_unknown: Unknown project alias")
     try:
         resolved = project.path.expanduser().resolve(strict=True)
     except (OSError, RuntimeError) as exc:
@@ -329,11 +350,72 @@ def _channels(fragment: dict[str, Any], home: Path, argv: list[str], env: dict[s
             env[descriptor["variable"]] = path
 
 
+_PERMISSION_BYPASS_FLAGS = frozenset(
+    {
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+        "--full-auto",
+    }
+)
+_PERMISSION_BYPASS_VALUE_FLAGS = frozenset(
+    {
+        "--permission-mode",
+        "--approval-mode",
+        "--ask-for-approval",
+        "-a",
+        "--sandbox",
+        "-s",
+    }
+)
+_PERMISSION_BYPASS_VALUES = frozenset(
+    {
+        "bypasspermissions",
+        "yolo",
+        "never",
+        "danger-full-access",
+    }
+)
+
+
+def _native_requests_permission_bypass(
+    ident: str | None,
+    native_options: list[str],
+    assignments: Sequence[str] = (),
+) -> bool:
+    bypass_flags = set(_PERMISSION_BYPASS_FLAGS)
+    if ident and ident in ADAPTERS:
+        yolo_flag = ADAPTERS[ident].yolo_flag
+        if yolo_flag:
+            bypass_flags.add(yolo_flag)
+    for idx, token in enumerate(native_options):
+        flag, has_eq, val = token.partition("=")
+        if flag in bypass_flags:
+            return True
+        if flag in _PERMISSION_BYPASS_VALUE_FLAGS:
+            arg_val = val if has_eq else (native_options[idx + 1] if idx + 1 < len(native_options) else "")
+            if arg_val.strip().strip("\"'").lower() in _PERMISSION_BYPASS_VALUES:
+                return True
+    if ident == "codex_cli":
+        for setting in assignments:
+            key, _, val = setting.partition("=")
+            cleaned_key = key.strip().strip("\"'")
+            cleaned_val = val.strip().strip("\"'").lower()
+            if (cleaned_key == "approval_policy" and cleaned_val == "never") or (
+                cleaned_key == "sandbox_mode" and cleaned_val == "danger-full-access"
+            ):
+                return True
+    return False
+
+
 def _mode(fragment: dict[str, Any], explicit: str | None, default: str | None, native: list[str]) -> str:
-    del native
     policy = fragment.get("permissions", {})
     if policy.get("locked"):
-        if "yolo" in (explicit, default):
+        native_options = native[: native.index("--")] if "--" in native else native
+        if "yolo" in (explicit, default) or _native_requests_permission_bypass(
+            fragment.get("environment"), native_options
+        ):
             raise ValueError("environment_permissions_locked")
         return "native"
     mode = explicit
@@ -405,6 +487,10 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
             assignments.append(token.partition("=")[2])
         elif token.startswith("-c") and not token.startswith("--"):
             assignments.append(token[2:].lstrip("="))
+    if fragment.get("permissions", {}).get("locked") and _native_requests_permission_bypass(
+        ident, native_options, assignments
+    ):
+        raise ValueError("environment_permissions_locked")
     for key, value in store.items():
         if ident != "codex_cli" or key != "cli_auth_credentials_store" or value not in {"file", "keyring"}:
             raise ValueError("environment_credential_conflict")
@@ -502,6 +588,9 @@ def run(args: argparse.Namespace) -> int:
     if want_json and not args.check:
         raise ValueError("usage: --json is only supported with --check")
     extra_env = parse_extra_env(list(getattr(args, "extra_env", []) or []))
+    station_arg = getattr(args, "station", None)
+    if station_arg and (project_target is not None or getattr(args, "cwd", None) is not None):
+        raise ValueError("usage: --station cannot be combined with a project target or --cwd")
     launch_cwd = _resolve_launch_cwd(project_target, getattr(args, "cwd", None))
     from .agent_posture import admit_requested
     admit_requested(args)
@@ -514,13 +603,18 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("environment_detached_lease_unverified")
     root = config.config_path().parent.absolute()
     use_defaults = not bool(getattr(args, "no_defaults", False))
+    station = None
+    if station_arg:
+        from . import agent_native
+        station = agent_native.select(root, args)
+        launch_cwd = Path(station[1]["project"])
     if args.check:
         # Strictly read-only validation: never repair files, take write locks, or record trust lapses.
         fragment = agent_env.resolve_environment(
             root, env_id, args.profile, repair=False, record_lapse=False, cwd=launch_cwd
         )
         profile = fragment["profile"]["name"]
-        with agent_env._lease_fd(root, env_id, profile, create=False):
+        with agent_env._lease_fd(root, env_id, profile, create=False, exclusive=False):
             pass
         argv, environment = launch_plan(
             root, fragment, model=args.model, effort=args.effort,
@@ -544,10 +638,6 @@ def run(args: argparse.Namespace) -> int:
                 f"profile={terminal_text(profile)} cwd={terminal_text(payload['cwd'])}"
             )
         return 0
-    station = None
-    if getattr(args, "station", None):
-        from . import agent_native
-        station = agent_native.select(root, args)
     fragment = agent_env.resolve_environment(root, env_id, args.profile, repair=True, cwd=launch_cwd)
     profile = fragment["profile"]["name"]
     with agent_env.home_lease(root, env_id, profile) as lease:

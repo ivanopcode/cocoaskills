@@ -120,10 +120,11 @@ Register-ArgumentCompleter -Native -CommandName csk -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
     $top = @({top})
     $subs = @{{ {sub_map} }}
-    $tokens = $commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }}
-    if ($tokens.Count -le 2) {{
+    $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }})
+    $argIndex = if ([string]::IsNullOrEmpty($wordToComplete)) {{ $tokens.Count }} else {{ $tokens.Count - 1 }}
+    if ($argIndex -le 1) {{
         $candidates = $top
-    }} elseif ($subs.ContainsKey($tokens[1])) {{
+    }} elseif ($argIndex -eq 2 -and $subs.ContainsKey($tokens[1])) {{
         $candidates = $subs[$tokens[1]]
     }} else {{
         $candidates = @()

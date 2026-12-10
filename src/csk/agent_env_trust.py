@@ -89,7 +89,7 @@ def _repository(fd: int, path: Path) -> dict[str, Any] | None:
     return {"root": root, "primary_remote": remote, "root_commit": roots[0]}
 
 
-def _read(root: Path, *, locked: bool = False) -> tuple[Path, list[dict[str, Any]]]:
+def _read(root: Path, *, locked: bool = False, read_only: bool = False) -> tuple[Path, list[dict[str, Any]]]:
     from .transactions import TransactionEngine, TransactionError
     try:
         TransactionEngine(root).check_recovery_for_plan()
@@ -98,7 +98,7 @@ def _read(root: Path, *, locked: bool = False) -> tuple[Path, list[dict[str, Any
     location = root / "environments" / "trust" / "grants.json"
     try:
         _directory(root, location.parent)
-        if not locked:
+        if not locked and not read_only:
             # An absent authority cannot confer a grant. Actual published
             # data (including a binding without grants) requires a consistent
             # view of the ledger, private binding index and profile registration.
@@ -106,6 +106,8 @@ def _read(root: Path, *, locked: bool = False) -> tuple[Path, list[dict[str, Any
                 return location, []
             with ManagerHomeLock(root, timeout=5):
                 return _read(root, locked=True)
+        if read_only and file_metadata(location) is None and file_metadata(location.with_name("bindings.json")) is None:
+            return location, []
         from .agent_env_bind import verify_references
         raw = _bytes(location)
         if raw is None:
@@ -122,7 +124,9 @@ def _read(root: Path, *, locked: bool = False) -> tuple[Path, list[dict[str, Any
                 raise ValueError
         verify_references(root, ledger["grants"])
         return location, ledger["grants"]
-    except (ValueError, OSError, KeyError, TypeError, LockError, config.ConfigError, protocol_json.ProtocolJSONError) as exc:
+    except LockError:
+        raise
+    except (ValueError, OSError, KeyError, TypeError, config.ConfigError, protocol_json.ProtocolJSONError) as exc:
         raise ValueError("workspace_trust_ledger_unreadable") from exc
 
 
@@ -134,7 +138,7 @@ def trust_action(root: Path, args: argparse.Namespace) -> Any:
         raise ValueError("workspace_trust_environment_unsupported")
     _platform(env)
     if args.trust_operation == "list":
-        return [r for r in _read(root)[1] if r["environment"] == env]
+        return [r for r in _read(root, read_only=True)[1] if r["environment"] == env]
     path = Path(args.path)
     if (not path.is_absolute() or path in (Path("/"), Path.home()) or
             any(c in args.path for c in "*?[]\n\r") or any(p in {"..", "..."} for p in path.parts) or str(path) != args.path):
@@ -182,6 +186,9 @@ def trust_action(root: Path, args: argparse.Namespace) -> Any:
                    "state_history": [], "state": {"status": "active", "time": now, "reason": args.reason}}
             if repository:
                 new["repository"] = repository
+            validate_wire("workspace-trust-record-v1", new)
+            from .agent_env_validation import _trust_document
+            _trust_document(new)
             rows.append(new)
         _publish(root, lock, {location: wire({"version": 1, "grants": rows})})
         return rows[-1] if args.trust_operation == "add" else {"revoked": len(matches)}
@@ -195,10 +202,11 @@ def record_launch(root: Path, env_id: str, cwd: Path) -> None:
 
 
 def check_grants(root: Path, env_id: str, cwd: Path, *, lock: ManagerHomeLock | None = None,
-                 record_lapse: bool = True) -> None:
+                 record_lapse: bool = True, read_only: bool | None = None) -> None:
     """A wrong or unreadable repository identity cannot reuse a previous grant."""
     import contextlib
-    path, records = _read(root, locked=lock is not None)
+    effective_read_only = (not record_lapse and lock is None) if read_only is None else read_only
+    path, records = _read(root, locked=lock is not None, read_only=effective_read_only)
     active = [r for r in records if r["environment"] == env_id and r["path"] == str(cwd)
               and r["state"]["status"] == "active"]
     if not active:

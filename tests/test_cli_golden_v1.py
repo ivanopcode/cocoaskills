@@ -448,12 +448,18 @@ def test_cli_v1_golden_byte_identical(
             stderr=released.stderr, version=released.version,
             terminal_width=released.terminal_width,
         )
-    if slug == "install-help":
-        old = b"Apply Skillfile.json using local refs. Missing git URL sources are cloned.\n"
-        new = b"Apply Skillfile.json using local refs (alias for 'csk project install').\n"
-        assert released.stdout.count(old) == 1
+    if slug in {"install-help", "upgrade-help"}:
+        old_exit = b"  0 success, 1 one or more projects/skills failed, 2 config error, 3 lock contention.\n"
+        new_exit = b"  0 success, 1 one or more projects/skills failed, 2 usage/config error, 3 policy/audit refusal, 4 lock contention, 5 state drift.\n"
+        assert released.stdout.count(old_exit) == 1
+        out_bytes = released.stdout.replace(old_exit, new_exit)
+        if slug == "install-help":
+            old = b"Apply Skillfile.json using local refs. Missing git URL sources are cloned.\n"
+            new = b"Apply Skillfile.json using local refs (alias for 'csk project install').\n"
+            assert out_bytes.count(old) == 1
+            out_bytes = out_bytes.replace(old, new)
         released = CLIOutput(
-            exit_code=released.exit_code, stdout=released.stdout.replace(old, new),
+            exit_code=released.exit_code, stdout=out_bytes,
             stderr=released.stderr, version=released.version,
             terminal_width=released.terminal_width,
         )

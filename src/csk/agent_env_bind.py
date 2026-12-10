@@ -123,13 +123,18 @@ def binding(root: Path, source: str, profile: str | None, envs: list[str], bindi
             yield BindingEdits({}, profile, recheck)
             return
         instant = _now()
+        from .agent_config import validate_wire
+        from .agent_env_validation import _trust_document
         for env in envs:
             reference = {"binding_id":ident,"profile":profile,"source_path":source,"trigger":"profile-add"}
-            grants.append({"record":"workspace-trust-record-v1","grant_id":uuid.uuid4().hex,
+            grant = {"record":"workspace-trust-record-v1","grant_id":uuid.uuid4().hex,
                 "environment":env, "path":str(repo_root),"repository":repo,"event":"implicit-bind",
                 "operator":{"uid":str(os.getuid()),"name":pwd.getpwuid(os.getuid()).pw_name},"time":instant,
                 "reason":"Operator installed a local repository source.","binding":reference,
-                "state":{"status":"active","time":instant,"reason":"Bound local profile."},"state_history":[]})
+                "state":{"status":"active","time":instant,"reason":"Bound local profile."},"state_history":[]}
+            validate_wire("workspace-trust-record-v1", grant)
+            _trust_document(grant)
+            grants.append(grant)
         bindings[ident] = expected
         if not all(os.path.samestat(os.fstat(fd),p.lstat()) for fd,p in ((srcfd,src),(rootfd,repo_root))):
             raise ValueError("workspace_trust_repository_unverifiable")

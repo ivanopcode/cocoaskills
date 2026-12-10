@@ -222,7 +222,7 @@ def environment_case(cmd, tmp, patch, cap, field, value):
         if json_output:
             argv += ["--format", "json"]
     elif cmd[0] == "status":
-        argv = [*cmd, value, "--json"]
+        argv = [*cmd, "pi", "--profile", value, "--json"]
     elif cmd[0] == "repair":
         argv = [*cmd, "--harness", "pi", "--profile", "fixture"]
     else:
@@ -249,7 +249,7 @@ def environment_case(cmd, tmp, patch, cap, field, value):
             assert _call(cap, argv).out == terminal_text(tmp / value) + "\n"
     elif cmd[0] == "status":
         rows = _json(cap, argv)
-        assert rows[0]["environment"] == value and rows[0]["current"] is False
+        assert rows[0]["environment"] == "pi" and rows[0]["current"] is False
     elif cmd[0] == "repair":
         def unreadable_repair(actual, env, profile, **kwargs):
             assert (actual, env, profile) == (root, "pi", "fixture")

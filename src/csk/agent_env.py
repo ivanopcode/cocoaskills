@@ -97,7 +97,15 @@ def _state(root: Path, name: str, env_id: str) -> Path:
 
 
 @contextlib.contextmanager
-def _lease_fd(root: Path, env_id: str, profile: str, *, create: bool, external_guard: bool = True) -> Iterator[int]:
+def _lease_fd(
+    root: Path,
+    env_id: str,
+    profile: str,
+    *,
+    create: bool,
+    external_guard: bool = True,
+    exclusive: bool = True,
+) -> Iterator[int]:
     import fcntl
     _names(profile, env_id)
     path = _state(root, profile, env_id) / "lease"
@@ -109,8 +117,9 @@ def _lease_fd(root: Path, env_id: str, profile: str, *, create: bool, external_g
     check_free(root, path.parent)
     if file_metadata(path.parent / "gui-holder") is not None:
         raise ValueError("environment_home_leased")
+    open_mode = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
     try:
-        fd = os.open(path, os.O_NOFOLLOW | os.O_RDWR | os.O_NONBLOCK | (os.O_CREAT if create else 0), 0o600)
+        fd = os.open(path, os.O_NOFOLLOW | open_mode | os.O_NONBLOCK, 0o600)
     except FileNotFoundError:
         if create:
             raise
@@ -120,8 +129,9 @@ def _lease_fd(root: Path, env_id: str, profile: str, *, create: bool, external_g
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             raise ValueError("environment_store_untrusted")
+        lock_mode = fcntl.LOCK_EX if (create or exclusive) else fcntl.LOCK_SH
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, lock_mode | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("environment_home_leased") from exc
         yield fd
@@ -504,6 +514,7 @@ def resolve_environment(csk_home: Path, env_id: str, profile: str | None = None,
         cwd or Path.cwd(),
         lock=locked if isinstance(locked, ManagerHomeLock) else None,
         record_lapse=record_lapse,
+        read_only=not record_lapse and not isinstance(locked, ManagerHomeLock),
     )
     if legacy:
         hint = f"csk env resolve {env_id} --profile {legacy[0]} --repair"
@@ -932,7 +943,7 @@ def _action(args: argparse.Namespace) -> int:
         args.env_id = HARNESS_ALIASES.get(args.env_id, args.env_id)
         print(json.dumps(trust_action(root, args)))
     elif args.env_action == "status":
-        env_id = _select_env_id(args, required=False, strict=False)
+        env_id = _select_env_id(args, required=False, strict=True)
         from . import status
         cfg = config.load_config(quiet=True)
         status.warn_permissive_posture(cfg)
@@ -989,7 +1000,8 @@ def _action(args: argparse.Namespace) -> int:
             for error in errors:
                 print(error, file=sys.stderr)
             if errors:
-                return 1
+                from .exit_codes import EXIT_POLICY
+                return EXIT_POLICY
         if args.check and any(not r["current"] or r.get("login") != "present" for r in rows if r["environment"] in participants):
             return 1
     else:

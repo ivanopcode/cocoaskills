@@ -43,6 +43,7 @@ from . import (
     installer,
     mcp_declarations,
     mcp_command_resolution,
+    mcp_project,
     manifest,
     project_resolver,
     schema_cmd,
@@ -254,6 +255,21 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_PARTIAL_FAIL
 
 
+def _extract_non_interactive_before_ddash(arguments: list[str]) -> tuple[list[str], bool]:
+    """Extract standalone ``--non-interactive`` flags before any ``--`` separator."""
+    if "--non-interactive" not in arguments:
+        return arguments, False
+    cutoff = arguments.index("--") if "--" in arguments else len(arguments)
+    found = False
+    kept: list[str] = []
+    for idx, token in enumerate(arguments):
+        if idx < cutoff and token == "--non-interactive":
+            found = True
+            continue
+        kept.append(token)
+    return kept, found
+
+
 def _main(argv: list[str] | None = None) -> int:
     # This is an implementation-only re-execution boundary.  It is reachable
     # only from the actual installed entry point with the one fixed argument;
@@ -279,17 +295,9 @@ def _main(argv: list[str] | None = None) -> int:
     from . import agent_cli
     if arguments and arguments[0] in agent_cli.STANDALONE_COMMANDS:
         return agent_cli.main(arguments, non_interactive=leading_non_interactive)
-    run_suffix: list[str] = []
-    if arguments and arguments[0] == "run" and "--" in arguments:
-        index = arguments.index("--")
-        arguments, run_suffix = arguments[:index], arguments[index + 1:]
-    if arguments and arguments[0] == "profile" and len(arguments) >= 4 and arguments[1] == "compose":
-        arguments = agent_cli._normalize_argv("profile", arguments)
-    is_check = bool(arguments and arguments[0] == "check")
-    is_dispatch = bool(arguments and arguments[0] == "dispatch")
     if arguments and arguments[0] == "mcp":
         from . import mcp_settings
-        return mcp_settings.main(arguments[1:])
+        return mcp_settings.main(arguments[1:], non_interactive=leading_non_interactive)
     parser: argparse.ArgumentParser
     factory = entry_parser_factories().get(arguments[0] if arguments else "", build_parser)
     parser = factory()
@@ -298,6 +306,16 @@ def _main(argv: list[str] | None = None) -> int:
             and not any(isinstance(action, argparse._SubParsersAction) and arguments[0] in action.choices
                         for action in parser._actions)):
         return _dispatch(argparse.Namespace(command="external", external_argv=arguments))
+    arguments, inline_non_interactive = _extract_non_interactive_before_ddash(arguments)
+    leading_non_interactive = bool(leading_non_interactive or inline_non_interactive)
+    run_suffix: list[str] = []
+    if arguments and arguments[0] == "run" and "--" in arguments:
+        index = arguments.index("--")
+        arguments, run_suffix = arguments[:index], arguments[index + 1:]
+    if arguments and arguments[0] == "profile" and len(arguments) >= 4 and arguments[1] == "compose":
+        arguments = agent_cli._normalize_argv("profile", arguments)
+    is_check = bool(arguments and arguments[0] == "check")
+    is_dispatch = bool(arguments and arguments[0] == "dispatch")
     if is_check or is_dispatch or arguments[:1] == ["hook"]:
         arguments = arguments[1:]
     try:
@@ -960,7 +978,7 @@ def _add_install(
         "  <project>/.agents/skills, <project>/.agents/bin, .agents/env.sh, .agents/env.ps1,\n"
         "  agent adapter directories, ~/.cocoaskills/runtime, ~/.cocoaskills/cache.\n\n"
         "Exit codes:\n"
-        "  0 success, 1 one or more projects/skills failed, 2 config error, 3 lock contention.\n\n"
+        "  0 success, 1 one or more projects/skills failed, 2 usage/config error, 3 policy/audit refusal, 4 lock contention, 5 state drift.\n\n"
         "Examples:\n"
         f"  csk {name}\n"
         f"  csk {name} --all\n"
@@ -1020,7 +1038,7 @@ def _build_check_parser() -> argparse.ArgumentParser:
             "  it two HTTP requests.\n\n"
             "Exit codes:\n"
             "  0 every checked Skillfile is valid, 1 one or more are invalid,\n"
-            "  2 config error, 3 lock contention.\n\n"
+            "  2 usage/config error, 3 policy/schema error, 4 lock contention, 5 state drift.\n\n"
             "Examples:\n"
             "  csk check\n"
             "  csk check --all\n"
@@ -1292,9 +1310,10 @@ def _cmd_hook(args: argparse.Namespace) -> int:
             else:
                 action = "Approved" if args.hook_command == "approve" else "Revoked"
                 print(f"{action} {terminal_text(updated.path)}")
-    except (OSError, ValueError, transactions.TransactionError) as exc:
-        print(f"error: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_CONFIG
+    except (OSError, ValueError, transactions.TransactionError, LockError) as exc:
+        exit_code, default_code = classify_exception(exc)
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
     return EXIT_OK
 
 
@@ -1302,20 +1321,21 @@ def _cmd_cache_prune(args: argparse.Namespace) -> int:
     try:
         keep_last = None if args.keep_last is None else snapshot_retention.keep_count(args.keep_last)
     except ValueError:
-        print("cache prune: --keep-last requires a non-negative whole number", file=sys.stderr)
-        return EXIT_CONFIG
+        print("invalid_argument: cache prune: --keep-last requires a non-negative whole number", file=sys.stderr)
+        return EXIT_USAGE
     try:
         older_than = None if args.older_than is None else snapshot_retention.duration_ns(args.older_than)
     except ValueError:
-        print("cache prune: --older-than requires a non-negative duration or whole days within range", file=sys.stderr)
-        return EXIT_CONFIG
+        print("invalid_argument: cache prune: --older-than requires a non-negative duration or whole days within range", file=sys.stderr)
+        return EXIT_USAGE
     policy = snapshot_retention.Policy(keep_last, older_than)
     cfg = config.load_config()
     try:
         report, ok = gc.prune_snapshots(cfg, policy, dry_run=args.dry_run)
     except (OSError, ValueError, transactions.TransactionError, LockError) as exc:
-        print(f"cache prune: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_PARTIAL_FAIL
+        exit_code, default_code = classify_exception(exc)
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
     if args.json:
         print(json.dumps(asdict(report), ensure_ascii=False))
     else:
@@ -1771,7 +1791,7 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
     cfg = config.default_config(path, explicit_fields=requested_fields)
     if args.skills_root is not None:
         if not args.skills_root.strip():
-            raise config.ConfigError("skills_root must not be empty")
+            raise ValueError("config_value_invalid: skills_root must not be empty")
         cfg = replace(cfg, skills_root=Path(args.skills_root.strip()).expanduser())
     if args.preferred_locale is not None:
         cfg = replace(cfg, preferred_locale=args.preferred_locale)
@@ -1823,6 +1843,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
     alias = project_resolver.clean_alias(raw_alias)
     if not alias:
         raise manifest.ManifestError("--alias must contain at least one alphanumeric character")
+    if args.alias is not None:
+        alias_err = _project_alias_error(alias)
+        if alias_err is not None:
+            code, detail = alias_err
+            raise ValueError(f"{code}: {detail}")
 
     if not _is_inside_git_worktree(root):
         raise manifest.ManifestError("A git repository is required for csk init")
@@ -1851,7 +1876,12 @@ def _cmd_config_show() -> int:
         content = protocol_json.read_bytes(path, follow_symlinks=False).decode("utf-8")
         content = content.replace("\r\n", "\n").replace("\r", "\n")
     except FileNotFoundError:
-        if not config.config_file_missing(path):
+        try:
+            missing = config.config_file_missing(path)
+        except config.ConfigError as exc:
+            print(f"error: {terminal_text(exc)}", file=sys.stderr)
+            return EXIT_CONFIG
+        if not missing:
             raise config.ConfigError(f"Global config changed during read: {path}")
         cfg = config.default_config(path)
         status.warn_permissive_posture(cfg)
@@ -2132,7 +2162,11 @@ def _cmd_recover(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if rollback_id is None:
-        engine = transactions.TransactionEngine(home, pre_write_hook=source_publish.make_publication_hook())
+        engine = transactions.TransactionEngine(
+            home,
+            pre_commit_hook=mcp_project.recheck_commit,
+            pre_write_hook=source_publish.make_publication_hook(),
+        )
         pending = engine.pending_transaction_ids()
         if not pending:
             if json_out:
@@ -2299,22 +2333,25 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     if args.dispatch_command == "recover":
         return _cmd_dispatch_recover(args)
     if args.dispatch_command != "setup":
-        print("error: unknown dispatch command", file=sys.stderr)
-        return EXIT_CONFIG
+        print("invalid_argument: unknown dispatch command", file=sys.stderr)
+        return EXIT_USAGE
     csk_home = config.config_path().parent
     try:
         with GlobalLock(csk_home):
             dispatch.recover_launchers(csk_home)
-    except (dispatch.DispatchPublishError, OSError) as exc:
-        print(f"error: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_CONFIG
+    except (dispatch.DispatchPublishError, OSError, LockError, transactions.TransactionError) as exc:
+        exit_code, default_code = classify_exception(exc)
+        if isinstance(exc, dispatch.DispatchPublishError):
+            exit_code, default_code = EXIT_POLICY, "dispatch_publish_failed"
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
     shims = dispatch.shims_dir(csk_home)
     shell = shell_init.detect_shell() if args.shell == "auto" else args.shell
     try:
         snippet = dispatch.setup_snippet(shims, shell=shell)
     except dispatch.DispatchPublishError as exc:
-        print(f"error: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_CONFIG
+        print(format_error_line(exc, "dispatch_publish_failed"), file=sys.stderr)
+        return EXIT_POLICY
     print(f"Dispatch shims: {terminal_text(shims)}")
     if not args.install:
         print("Append this directory to your PATH (idempotent):")
@@ -2327,15 +2364,18 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     )
     if rc_path is None:
         print(
-            "error: dispatch setup --install needs --rc-path for this shell",
+            "invalid_argument: dispatch setup --install needs --rc-path for this shell",
             file=sys.stderr,
         )
-        return EXIT_CONFIG
+        return EXIT_USAGE
     try:
         changed = dispatch.install_setup_snippet(rc_path, snippet)
     except (dispatch.DispatchPublishError, OSError) as exc:
-        print(f"error: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_CONFIG
+        exit_code, default_code = classify_exception(exc)
+        if isinstance(exc, dispatch.DispatchPublishError):
+            exit_code, default_code = EXIT_POLICY, "dispatch_publish_failed"
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
     if changed:
         print(f"Installed dispatch PATH entry in {terminal_text(rc_path)}")
     else:
@@ -2351,9 +2391,12 @@ def _cmd_dispatch_recover(args: argparse.Namespace) -> int:
             message = dispatch.recover_registry(
                 csk_home, reset=bool(getattr(args, "reset", False))
             )
-    except (dispatch.DispatchPublishError, OSError) as exc:
-        print(f"error: {terminal_text(exc)}", file=sys.stderr)
-        return EXIT_CONFIG
+    except (dispatch.DispatchPublishError, OSError, LockError, transactions.TransactionError) as exc:
+        exit_code, default_code = classify_exception(exc)
+        if isinstance(exc, dispatch.DispatchPublishError):
+            exit_code, default_code = EXIT_POLICY, "dispatch_publish_failed"
+        print(format_error_line(exc, default_code), file=sys.stderr)
+        return exit_code
     print(message)
     return EXIT_OK
 
@@ -2362,8 +2405,8 @@ def _cmd_check(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     """Validate Skillfiles without installing."""
 
     if getattr(args, "network", False) and not getattr(args, "canonical_urls", False):
-        print("error: --network requires --canonical-urls", file=sys.stderr)
-        return EXIT_CONFIG
+        print("invalid_argument: --network requires --canonical-urls", file=sys.stderr)
+        return EXIT_USAGE
     if getattr(args, "canonical_urls", False):
         return _cmd_check_canonical_urls(cfg, args)
     cfg, alias = _cfg_and_alias_for_target(cfg, args)
@@ -2632,7 +2675,7 @@ def _cmd_install(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
             print(row, file=sys.stderr)
         for error in result.errors:
             failed = True
-            print(f"{terminal_text(result.alias)}: {error}", file=sys.stderr)
+            print(f"{terminal_text(result.alias)}: {terminal_document(error)}", file=sys.stderr)
         if args.alias is not None and result.status == "skipped":
             # An explicitly requested project that was refused must not look
             # like a successful install to scripts and CI.
@@ -2677,7 +2720,7 @@ def _cmd_global_install(cfg: config.GlobalConfig, args: argparse.Namespace) -> i
     for message in result.messages:
         print(message)
     for error in result.errors:
-        print(f"global: {error}", file=sys.stderr)
+        print(f"global: {terminal_document(error)}", file=sys.stderr)
     return EXIT_PARTIAL_FAIL if result.failed else EXIT_OK
 
 
@@ -2719,7 +2762,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     else:
         print(audit_pipeline.render_reports(reports))
     for error in errors:
-        print(f"error: {error}", file=sys.stderr)
+        print(f"audit_refused: {terminal_document(error)}", file=sys.stderr)
     if errors:
         return EXIT_CONFIG
     return EXIT_PARTIAL_FAIL if any(report.decision in {Decision.BLOCK, Decision.REQUIRE_PIN} for report in reports) else EXIT_OK
@@ -2732,14 +2775,14 @@ def _cmd_audit_publish(cfg: config.GlobalConfig, args: argparse.Namespace) -> in
     try:
         record_json = protocol_json.read_bytes(Path(args.publish))
     except OSError as exc:
-        raise ValueError(f"cannot read audit record file {args.publish}: {exc}") from exc
+        raise OSError(f"cannot read audit record file {args.publish}: {exc}") from exc
     registry_url = config.canonical_registry_url(args.registry, field="--registry")
     status.warn_permissive_posture(cfg)
     try:
         response = audit_registry.http_publish_record(registry_url, token, record_json)
     except Exception:
         # HTTP exceptions may embed Authorization headers, even for valid tokens.
-        raise ValueError("cannot publish audit record: registry request failed") from None
+        raise OSError("cannot publish audit record: registry request failed") from None
     print(json.dumps(response, sort_keys=True))
     return EXIT_OK
 

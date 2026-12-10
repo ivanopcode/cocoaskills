@@ -38,7 +38,111 @@ HEADLESS_ENV_VARS: tuple[str, ...] = (
     "CSK_HEADLESS",
 )
 
+_NON_HEADLESS_VALUES = frozenset({"", "0", "false", "no", "off"})
+
 _CODE_TOKEN_RE = re.compile(r"^([a-z][a-z0-9_.-]*)(?:$|[:\s])")
+_DOTTED_CODE_PREFIXES = ("audit.", "static.", "skill.", "locale.")
+_SNAKE_CODE_PREFIXES = (
+    "adapter_",
+    "audit_",
+    "build_",
+    "cache_",
+    "claude_env_",
+    "codex_",
+    "composition_",
+    "config_",
+    "context_",
+    "credential_",
+    "defaults_",
+    "dependency_",
+    "dispatch_",
+    "environment_",
+    "generation_",
+    "git_",
+    "gitignore_",
+    "go_",
+    "hook_",
+    "hybrid_",
+    "install_",
+    "invalid_",
+    "io_",
+    "launch_path_",
+    "lock_",
+    "manifest_",
+    "mcp_",
+    "moved_tag",
+    "non_interactive_",
+    "passable_env_",
+    "permission_",
+    "posture_",
+    "profile_",
+    "project_",
+    "repository_",
+    "schema_",
+    "security_",
+    "shell_hook_",
+    "skillfile_",
+    "source_",
+    "startup_verification_",
+    "state_",
+    "station_",
+    "subcommand_",
+    "system_",
+    "tool_",
+    "toolchain_",
+    "transaction_",
+    "transport_",
+    "untrusted_",
+    "workspace_trust_",
+)
+_POLICY_CODE_PREFIXES = (
+    "audit.",
+    "audit_",
+    "static.",
+    "skill.",
+    "locale.",
+    "build_",
+    "cache_",
+    "claude_env_",
+    "codex_",
+    "composition_",
+    "config_backup_",
+    "config_invalid",
+    "config_path_",
+    "context_",
+    "credential_",
+    "defaults_",
+    "dependency_",
+    "dispatch_",
+    "environment_",
+    "generation_",
+    "git_",
+    "gitignore_",
+    "hook_",
+    "hybrid_",
+    "install_",
+    "launch_path_",
+    "manifest_",
+    "mcp_",
+    "moved_tag",
+    "passable_env_",
+    "permission_",
+    "posture_",
+    "profile_",
+    "project_context_",
+    "repository_",
+    "security_",
+    "shell_hook_",
+    "skillfile_",
+    "source_",
+    "startup_verification_",
+    "station_",
+    "subcommand_",
+    "system_",
+    "tool_",
+    "untrusted_",
+    "workspace_trust_",
+)
 
 _LOCK_CODES = frozenset(
     {
@@ -78,6 +182,8 @@ _IO_CODES = frozenset(
         "environment_repair_failed",
         "go_toolchain_missing",
         "toolchain_download_timeout",
+        "tool_download_unavailable",
+        "repository_endpoint_unavailable",
         "source_endpoint_unavailable",
         "source_snapshot_unavailable",
     }
@@ -102,6 +208,7 @@ _USAGE_CODES = frozenset(
         "environment_unsupported",
         "environment_platform_unsupported",
         "environment_login_interactive_required",
+        "environment_login_unsupported",
         "environment_in_place_unsupported",
         "environment_shared_unsupported",
         "environment_isolated_unsupported",
@@ -137,14 +244,33 @@ _USAGE_CODES = frozenset(
         "config_key_not_found",
         "config_value_invalid",
         "schema_unknown",
+        "mcp_local_target_invalid",
+        "transaction_unknown",
     }
 )
 
 
+def _is_machine_code_token(token: str) -> bool:
+    if token == "usage":
+        return True
+    if "." in token:
+        return token.startswith(_DOTTED_CODE_PREFIXES)
+    if "_" in token:
+        if token.startswith(_SNAKE_CODE_PREFIXES):
+            return True
+        # Wire-schema validation codes emitted as `<schema-name>_invalid` (e.g. `manager-config-v2_invalid`).
+        if "-" in token and token.endswith("_invalid"):
+            return True
+    return False
+
+
 def is_headless_env(env: Mapping[str, str] | None = None) -> bool:
-    """Return whether a standard CI or headless environment variable is non-empty."""
+    """Return whether a standard CI or headless environment variable is truthy."""
     values = os.environ if env is None else env
-    return any(bool(values.get(name, "").strip()) for name in HEADLESS_ENV_VARS)
+    return any(
+        values.get(name, "").strip().lower() not in _NON_HEADLESS_VALUES
+        for name in HEADLESS_ENV_VARS
+    )
 
 
 def is_non_interactive(
@@ -164,7 +290,11 @@ def is_non_interactive(
         return True
     in_stream = sys.stdin if stdin is None else stdin
     out_stream = sys.stdout if stdout is None else stdout
-    return not (in_stream.isatty() and out_stream.isatty())
+    if in_stream is None or out_stream is None:
+        return True
+    in_tty = getattr(in_stream, "isatty", None)
+    out_tty = getattr(out_stream, "isatty", None)
+    return not (callable(in_tty) and bool(in_tty()) and callable(out_tty) and bool(out_tty()))
 
 
 def extract_error_code(exc: BaseException) -> str | None:
@@ -178,7 +308,7 @@ def extract_error_code(exc: BaseException) -> str | None:
     match = _CODE_TOKEN_RE.match(text)
     if match:
         token = match.group(1)
-        if "_" in token or "." in token or token == "usage":
+        if _is_machine_code_token(token):
             return token
     return None
 
@@ -191,11 +321,13 @@ def classify_code(code: str | None) -> int | None:
         return EXIT_LOCK
     if code in _DRIFT_CODES:
         return EXIT_DRIFT
-    if code in _IO_CODES:
+    if code in _IO_CODES or code.startswith("build_repository_transport_"):
         return EXIT_IO
     if code in _USAGE_CODES:
         return EXIT_USAGE
-    return EXIT_POLICY
+    if code.startswith(_POLICY_CODE_PREFIXES):
+        return EXIT_POLICY
+    return None
 
 
 def classify_exception(exc: BaseException) -> tuple[int, str]:
@@ -226,7 +358,8 @@ def classify_exception(exc: BaseException) -> tuple[int, str]:
         return EXIT_DRIFT, code or "transaction_recovery_required"
 
     if isinstance(exc, ProfileError):
-        return classify_code(exc.code) or EXIT_POLICY, exc.code
+        mapped = classify_code(exc.code)
+        return (mapped if mapped is not None else EXIT_POLICY), exc.code
 
     if isinstance(exc, (source_transport.TransportError, git_ops.GitError, AuditBackendError)):
         if code is not None:
@@ -305,7 +438,7 @@ def format_error_line(
         match = _CODE_TOKEN_RE.match(raw)
         if match:
             token = match.group(1)
-            if "_" in token or "." in token or token == "usage":
+            if _is_machine_code_token(token):
                 return raw
     code = extract_error_code(exc) or default_code
     if not raw or raw == code:

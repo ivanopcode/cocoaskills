@@ -1,22 +1,58 @@
 name: Colab profile smoke
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/colab-profile.yml"
+      - "pyproject.toml"
+      - "src/csk/agent_contacts.py"
+      - "src/csk/agent_profiles.py"
+      - "src/csk/agent_profiles_*.py"
+      - "src/csk/agent_command_path.py"
+      - "src/csk/agent_tool_catalog.py"
+      - "src/csk/agent_cli.py"
+      - "src/csk/agent_config.py"
+      - "src/csk/cli.py"
+      - "src/csk/config.py"
+      - "src/csk/exit_codes.py"
+      - "src/csk/git_admission.py"
+      - "src/csk/skillspec.py"
+      - "src/csk/terminal.py"
+      - "src/csk/audit/**"
+      - "src/csk/builds/**"
+      - "src/csk/sources/**"
   pull_request:
     paths:
       - ".github/workflows/colab-profile.yml"
+      - "pyproject.toml"
       - "src/csk/agent_contacts.py"
       - "src/csk/agent_profiles.py"
-      - "src/csk/agent_profiles_graph.py"
-      - "src/csk/agent_profiles_commands.py"
+      - "src/csk/agent_profiles_*.py"
+      - "src/csk/agent_command_path.py"
       - "src/csk/agent_tool_catalog.py"
       - "src/csk/agent_cli.py"
+      - "src/csk/agent_config.py"
       - "src/csk/cli.py"
+      - "src/csk/config.py"
+      - "src/csk/exit_codes.py"
+      - "src/csk/git_admission.py"
+      - "src/csk/skillspec.py"
+      - "src/csk/terminal.py"
+      - "src/csk/audit/**"
+      - "src/csk/builds/**"
+      - "src/csk/sources/**"
   workflow_dispatch:
     inputs:
       use_latest_tag:
         description: Install the latest profile tag by URL
         type: boolean
         default: false
+
+concurrency:
+  group: colab-profile-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -48,11 +84,15 @@ jobs:
           export CSK_CONFIG="$RUNNER_TEMP/colab-manager/config.json"
           profile=https://github.com/relux-works/curator-profile-colab-g4.git
           old=9719f52fd65b19c172ae1bc874cc7a20614939ab
-          if output=$(csk profile install "$profile" --as colab-g4-keeper --revision "$old" 2>&1); then
-            echo "Expected the earlier profile to fail the shell installer audit." >&2
+          set +e
+          output=$(csk profile install "$profile" --as colab-g4-keeper --revision "$old" 2>&1)
+          rc=$?
+          set -e
+          echo "$output"
+          if [[ "$rc" -ne 3 ]]; then
+            echo "Expected the earlier profile to fail the shell installer audit with exit code 3, got $rc." >&2
             exit 1
           fi
-          echo "$output"
           grep -F "profile_audit_blocked static.shell.curl-pipe" <<< "$output"
           revision=(--revision d40f2610061ae9c27172af37416f89141acfaced)
           if [[ "$USE_LATEST_TAG" == true ]]; then revision=(); fi

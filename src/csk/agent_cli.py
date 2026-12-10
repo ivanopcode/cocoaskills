@@ -67,7 +67,23 @@ def dispatch_parsed(args: argparse.Namespace) -> int:
     return int(args.agent_handler(args) or 0)
 
 
+def _strip_non_interactive(argv: list[str]) -> tuple[list[str], bool]:
+    if "--non-interactive" not in argv:
+        return argv, False
+    cutoff = argv.index("--") if "--" in argv else len(argv)
+    found = False
+    kept: list[str] = []
+    for idx, token in enumerate(argv):
+        if idx < cutoff and token == "--non-interactive":
+            found = True
+            continue
+        kept.append(token)
+    return kept, found
+
+
 def main(argv: list[str], *, non_interactive: bool = False) -> int:
+    argv, inline_non_interactive = _strip_non_interactive(list(argv))
+    non_interactive = bool(non_interactive or inline_non_interactive)
     name = argv[0]
     parser = command_parser(name)
     suffix: list[str] = []

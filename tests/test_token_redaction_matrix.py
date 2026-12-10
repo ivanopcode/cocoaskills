@@ -241,7 +241,7 @@ def test_ground_truth_c1_long_env_token_never_echoed(redaction_config, publish_r
     padding = 70000 if os.name != "nt" else 30000
     token = "SECRETMARK-C1-long" + "X" * padding
     monkeypatch.setenv("CSK_REGISTRY_TOKEN", token)
-    assert cli.main(_publish_argv(publish_record)) == cli.EXIT_CONFIG
+    assert cli.main(_publish_argv(publish_record)) == cli.EXIT_IO
     output = capsys.readouterr()
     assert "SECRETMARK-C1-long" not in output.out + output.err
     assert "registry request failed" in output.err
@@ -269,7 +269,7 @@ def test_ground_truth_c4_401_response_echo_never_echoes_token(
     try:
         monkeypatch.setenv("CSK_REGISTRY_TOKEN", "SECRETMARK-C4-header")
         argv = _publish_argv(publish_record, f"http://127.0.0.1:{server.server_port}")
-        assert cli.main(argv) == cli.EXIT_CONFIG
+        assert cli.main(argv) == cli.EXIT_IO
     finally:
         server.shutdown()
         thread.join()
@@ -301,7 +301,8 @@ def test_ground_truth_c2_token_file_content_never_echoed(
     path.write_bytes(builder(marker))
     path.chmod(0o600)
     argv = _publish_argv(publish_record) + ["--token-file", str(path)]
-    assert cli.main(argv) == cli.EXIT_CONFIG
+    expected_rc = cli.EXIT_IO if kind == "crlf" else cli.EXIT_CONFIG
+    assert cli.main(argv) == expected_rc
     output = capsys.readouterr()
     assert marker not in output.out + output.err
     assert str(path) not in output.out + output.err
@@ -337,7 +338,8 @@ def test_ground_truth_c2_token_file_shape_refused_without_path(
     else:
         path = Path("/dev/null")
     argv = _publish_argv(publish_record) + ["--token-file", str(path)]
-    assert cli.main(argv) == cli.EXIT_CONFIG
+    expected_rc = cli.EXIT_IO if kind == "crlf" else cli.EXIT_CONFIG
+    assert cli.main(argv) == expected_rc
     output = capsys.readouterr()
     assert str(path) not in output.out + output.err
     assert "SECRETMARK-C2-path" not in output.out + output.err

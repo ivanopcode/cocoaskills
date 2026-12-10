@@ -9,8 +9,18 @@ from typing import Any
 
 from . import build_ssh, config, dispatch, manifest, status, transactions
 from .agent_env_adapters import ADAPTERS, HARNESS_SHORT_NAMES
-from .exit_codes import EXIT_DRIFT, EXIT_OK, EXIT_POLICY
+from .exit_codes import EXIT_DRIFT, EXIT_OK, EXIT_POLICY, classify_exception
 from .terminal import terminal_text
+
+
+def _same_dir(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        try:
+            return left.resolve() == right.resolve()
+        except OSError:
+            return left == right
 
 
 def collect_doctor_report(*, include_all: bool = False) -> tuple[dict[str, Any], int]:
@@ -122,7 +132,7 @@ def collect_doctor_report(*, include_all: bool = False) -> tuple[dict[str, Any],
     # 5. PATH / dispatch shims conflicts (read-only)
     shims_path = dispatch.shims_dir(csk_home)
     path_entries = [Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
-    on_path = any(entry == shims_path for entry in path_entries)
+    on_path = any(_same_dir(entry, shims_path) for entry in path_entries)
     conflicts: list[dict[str, str]] = []
     if shims_path.is_dir() and not shims_path.is_symlink():
         try:
@@ -135,7 +145,7 @@ def collect_doctor_report(*, include_all: bool = False) -> tuple[dict[str, Any],
             shim_names = []
         for shim_name in shim_names:
             first_hit = shutil.which(shim_name)
-            if first_hit is not None and Path(first_hit).parent != shims_path:
+            if first_hit is not None and not _same_dir(Path(first_hit).parent, shims_path):
                 conflicts.append({
                     "command": shim_name,
                     "shadowed_by": first_hit,
@@ -155,11 +165,17 @@ def collect_doctor_report(*, include_all: bool = False) -> tuple[dict[str, Any],
         from . import agent_profiles
         try:
             profile_rows = agent_profiles._profile_status_rows(csk_home, None)
-        except (ValueError, OSError) as exc:
-            has_policy_error = True
+        except (ValueError, OSError, config.ConfigError) as exc:
+            exc_exit, _ = classify_exception(exc)
+            if exc_exit == EXIT_DRIFT:
+                has_drift = True
+                prof_status = "drift"
+            else:
+                has_policy_error = True
+                prof_status = "error"
             checks.append({
                 "name": "profiles",
-                "status": "error",
+                "status": prof_status,
                 "detail": str(exc),
             })
         else:

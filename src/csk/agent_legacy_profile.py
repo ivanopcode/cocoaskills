@@ -71,6 +71,18 @@ def ensure_default(home: Path) -> None:
         return
     protected(home,True)
     protected(home/"global",True)
+    # Read-only pre-check: avoid creating .lock when default already exists or no legacy skills need migration.
+    try:
+        regs,_,_=_locations(home)
+        if _registration(regs,"default") is not None:
+            return
+    except FileNotFoundError:
+        pass
+    except ProfileError as exc:
+        if exc.code!="profile_unknown":
+            raise
+    if not inventory(home):
+        return
     with ManagerHomeLock(home) as held:
         try:
             regs,_,_=_locations(home)

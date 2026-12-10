@@ -181,7 +181,7 @@ def test_pending_dry_run_is_read_only(cfg, suffix, monkeypatch):
     error = r"without --dry-run to complete recovery first"
     with pytest.raises(transactions.TransactionError, match=error):
         _run(cfg, True)
-    assert cli.main(["cache", "prune", "--dry-run", "--json"]) == 1
+    assert cli.main(["cache", "prune", "--dry-run", "--json"]) == cli.EXIT_DRIFT
     assert pending.read_bytes() == b"pending record" and tree.is_dir()
     pending.unlink()
     report, ok = _run(cfg, True)
@@ -552,7 +552,7 @@ def test_prune_argument_redaction_and_positive_dry_run(cfg, monkeypatch, capsys,
         patch.setattr(cli.config, "load_config", lambda: pytest.fail("invalid options reached config"))
         assert cli.main(["cache", "prune", f"{option}={incoming}", "--dry-run"]) == 2
     captured = capsys.readouterr()
-    assert captured.err == f"cache prune: {option} {message}\n" and not captured.out
+    assert captured.err == f"invalid_argument: cache prune: {option} {message}\n" and not captured.out
     assert path.is_dir() and (path / "payload").read_bytes() == b"abc"
     assert cli.main(["cache", "prune", option, valid, "--dry-run", "--json"]) == 0
     row, = json.loads(capsys.readouterr().out)["entries"]

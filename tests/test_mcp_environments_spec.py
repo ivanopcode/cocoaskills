@@ -76,7 +76,7 @@ def test_local_target_is_separate_and_requires_consent(
     ]
     before = _snapshot(root, home)
     headless(monkeypatch)
-    assert cli.main(argv) == 1
+    assert cli.main(argv) == cli.EXIT_POLICY
     assert "mcp_plan_unapproved" in capsys.readouterr().err
     assert _snapshot(root, home) == before
     approve(monkeypatch)
@@ -92,7 +92,7 @@ def test_local_target_is_separate_and_requires_consent(
 def test_local_invalid_target(project_cli, capsys):
     root, home, _ = project_cli
     before = _snapshot(root, home)
-    assert cli.main(["mcp", "local-target", "add", "pi", "--project", str(root)]) == 1
+    assert cli.main(["mcp", "local-target", "add", "pi", "--project", str(root)]) == cli.EXIT_USAGE
     assert "mcp_local_target_invalid" in capsys.readouterr().err
     assert _snapshot(root, home) == before
     assert (
@@ -113,7 +113,7 @@ def test_lossless_migration(project_cli, monkeypatch, capsys, targets, newline):
     argv = ["mcp", "migrate", "--project", str(root)]
     before = _snapshot(root, home)
     if targets == ["cursor"]:
-        assert cli.main(argv) == 1
+        assert cli.main(argv) == cli.EXIT_POLICY
         assert "--targets" in capsys.readouterr().err
         assert _snapshot(root, home) == before
         argv += ["--targets", "claude_code"]
@@ -210,7 +210,7 @@ def test_local_grants_are_independent(project_cli, monkeypatch, capsys):
     before = _snapshot(root, home)
     with monkeypatch.context() as patch:
         headless(patch)
-        assert cli.main(command("add", "other")) == 1
+        assert cli.main(command("add", "other")) == cli.EXIT_POLICY
         assert _snapshot(root, home) == before
     assert cli.main(command("add", "other")) == 0
     assert len(prompts) == 2
@@ -218,7 +218,7 @@ def test_local_grants_are_independent(project_cli, monkeypatch, capsys):
     before = _snapshot(root, home)
     with monkeypatch.context() as patch:
         headless(patch)
-        assert cli.main(command("add", "docs")) == 1
+        assert cli.main(command("add", "docs")) == cli.EXIT_POLICY
         assert _snapshot(root, home) == before
     assert cli.main(command("add", "other")) == 0
     assert len(prompts) == 2
@@ -505,7 +505,7 @@ def test_invalid_local_store(project_cli, capsys, bad):
         path.symlink_to(other)
     before = _snapshot(root, home)
     args = ["mcp", "local-target", "list", "cursor", "--project", str(root)]
-    assert cli.main(args) == 1
+    assert cli.main(args) == cli.EXIT_USAGE
     assert "mcp_local_target_invalid" in capsys.readouterr().err
     assert install() != 0
     text = capsys.readouterr()
@@ -635,7 +635,7 @@ def test_local_consent_discloses_effective_plan(project_cli, monkeypatch, capsys
     ]
     headless(monkeypatch)
     before = _snapshot(root, home)
-    assert cli.main(args) == 1
+    assert cli.main(args) == cli.EXIT_POLICY
     output = capsys.readouterr()
     assert '["example-helper", "--serve"]' in output.out
     assert "agents=cursor; env=TOOL_TOKEN" in output.out
@@ -673,7 +673,7 @@ def test_local_approval_fixture_is_scoped(project_cli, monkeypatch, capsys, refu
                 denied.setattr(mcp_settings, "input", lambda prompt: "no")
             else:
                 denied.setattr(getattr(mcp_settings.sys, refusal), "isatty", lambda: False)
-            assert cli.main(argv) == 1
+            assert cli.main(argv) == cli.EXIT_POLICY
             assert "mcp_plan_unapproved" in capsys.readouterr().err
             assert _snapshot(root, home) == before and prompts == []
         assert cli.main(argv) == 0

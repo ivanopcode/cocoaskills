@@ -8,8 +8,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import agent_contacts, canonical_urls, git_ops, locale, skillspec, whitelist
+from . import agent_contacts, canonical_urls, git_ops, locale, protocol_json, skillspec, whitelist
 from .agent_profiles_store import ProfileError
+from .audit import detectors
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,20 @@ class ValidationIssue:
     code: str
     path: str
     message: str
+
+
+def _has_exact_skill_md(skill_dir: Path) -> bool:
+    candidate = skill_dir / "SKILL.md"
+    try:
+        info = candidate.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        return "SKILL.md" in os.listdir(skill_dir)
+    except OSError:
+        return False
 
 
 def validate_skill(
@@ -30,7 +45,8 @@ def validate_skill(
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     spec: skillspec.SkillSpec | None = None
-    if not (skill_dir / "SKILL.md").is_file():
+    exact_skill_md = _has_exact_skill_md(skill_dir)
+    if not exact_skill_md:
         issues.append(
             ValidationIssue(
                 "error",
@@ -41,8 +57,8 @@ def validate_skill(
         )
 
     try:
-        spec = skillspec.load_skill_spec(skill_dir)
-    except skillspec.SkillSpecError as exc:
+        spec = skillspec.load_skill_spec(skill_dir, profile=check_contacts)
+    except (skillspec.SkillSpecError, ProfileError) as exc:
         issues.append(
             ValidationIssue(
                 "error",
@@ -67,7 +83,7 @@ def validate_skill(
             issues.extend(_dependency_url_issues(skill_dir, spec, network=network))
         issues.extend(_runtime_root_reference_warnings(skill_dir, spec))
         issues.extend(_command_resolution_warnings(skill_dir, spec))
-        if check_contacts and (skill_dir / "SKILL.md").is_file():
+        if check_contacts and (exact_skill_md or (skill_dir / "SKILL.md").is_symlink()):
             issues.extend(_network_contact_issues(skill_dir, spec))
 
     try:
@@ -109,7 +125,7 @@ def format_issue(issue: ValidationIssue) -> str:
 def has_http_repository_urls(skill_dir: Path) -> bool:
     """Return whether the skill manifest declares any valid HTTP(S) repository URL."""
     try:
-        spec = skillspec.load_skill_spec(skill_dir)
+        spec = skillspec.load_skill_spec(skill_dir, profile=True)
     except skillspec.SkillSpecError:
         return False
     for name in sorted(spec.requirements):
@@ -346,43 +362,83 @@ def _is_below_excluded_root(path: Path, skill_dir: Path, exclude_roots: tuple[st
     return False
 
 
-_MANIFEST_FILENAMES = frozenset({
-    skillspec.CANONICAL_MANIFEST,
-    skillspec.LEGACY_MANIFEST,
-    skillspec.RUNTIME_FALLBACK,
-})
-_MAX_CONTACT_SCAN_BYTES = 16 * 1024 * 1024
+_MAX_CONTACT_SCAN_BYTES = detectors.MAX_TEXT_BYTES
 
 
 def _network_contact_issues(skill_dir: Path, spec: skillspec.SkillSpec) -> list[ValidationIssue]:
     files: dict[str, bytes] = {}
     executables: list[str] = []
-    oversized: list[str] = []
+    opaque: list[tuple[str, str]] = []
     for root_str, dirnames, filenames in os.walk(skill_dir, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
         current = Path(root_str)
+        is_root = current == skill_dir
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if is_root and dirname == ".git":
+                continue
+            candidate_dir = current / dirname
+            rel_dir = candidate_dir.relative_to(skill_dir).as_posix()
+            try:
+                dir_info = candidate_dir.lstat()
+            except OSError:
+                opaque.append((rel_dir, "scan skipped: directory read error"))
+                files[rel_dir] = b""
+                continue
+            if stat.S_ISLNK(dir_info.st_mode):
+                opaque.append((rel_dir, "scan skipped: symbolic link"))
+                files[rel_dir] = b""
+                continue
+            if dirname.casefold() == ".git":
+                opaque.append((rel_dir, "scan skipped: nested .git directory"))
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
         for filename in sorted(filenames):
             candidate = current / filename
+            rel = candidate.relative_to(skill_dir).as_posix()
+            if not is_root and filename.casefold() == ".git":
+                opaque.append((rel, "scan skipped: nested .git entry"))
             try:
                 info = candidate.lstat()
             except OSError:
+                opaque.append((rel, "scan skipped: read error"))
+                files[rel] = b""
                 continue
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            if stat.S_ISLNK(info.st_mode):
+                opaque.append((rel, "scan skipped: symbolic link"))
+                files[rel] = b""
                 continue
-            rel = candidate.relative_to(skill_dir).as_posix()
-            if _is_below_excluded_root(candidate, skill_dir, spec.build_roots):
-                continue
-            if rel in _MANIFEST_FILENAMES:
+            if not stat.S_ISREG(info.st_mode):
+                opaque.append((rel, "scan skipped: non-regular file"))
+                files[rel] = b""
                 continue
             if os.name == "posix" and (info.st_mode & 0o111):
                 executables.append(rel)
             if info.st_size > _MAX_CONTACT_SCAN_BYTES:
-                oversized.append(rel)
+                opaque.append((rel, f"Skill file exceeds maximum text scan size ({_MAX_CONTACT_SCAN_BYTES} bytes)."))
+                files[rel] = b""
                 continue
             try:
-                files[rel] = candidate.read_bytes()
+                with candidate.open("rb") as stream:
+                    raw = protocol_json._read_bounded(stream, _MAX_CONTACT_SCAN_BYTES)
             except OSError:
+                opaque.append((rel, "scan skipped: read error"))
+                files[rel] = b""
                 continue
+            if len(raw) > _MAX_CONTACT_SCAN_BYTES:
+                opaque.append((rel, f"Skill file exceeds maximum text scan size ({_MAX_CONTACT_SCAN_BYTES} bytes)."))
+                files[rel] = b""
+                continue
+            if b"\x00" in raw:
+                opaque.append((rel, "scan skipped: NUL byte (binary content)"))
+                files[rel] = b""
+                continue
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                opaque.append((rel, "scan skipped: invalid UTF-8"))
+                files[rel] = b""
+                continue
+            files[rel] = raw
     try:
         blocking, advisory, canary = agent_contacts.classify_skill_contacts(
             files,
@@ -400,13 +456,13 @@ def _network_contact_issues(skill_dir: Path, spec: skillspec.SkillSpec) -> list[
             )
         ]
     issues: list[ValidationIssue] = []
-    for rel in oversized:
+    for rel, reason in opaque:
         issues.append(
             ValidationIssue(
                 "error",
-                "audit.capability.network-file-too-large",
+                "static.opaque.unanalyzable-artifact",
                 rel,
-                f"Skill file exceeds maximum contact scan size ({_MAX_CONTACT_SCAN_BYTES} bytes).",
+                reason,
             )
         )
     if canary:
