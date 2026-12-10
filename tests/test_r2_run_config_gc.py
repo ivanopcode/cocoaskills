@@ -79,7 +79,7 @@ def test_r2_h1_wire_zip_workspace_trust_accepts_antigravity_and_matches_pin(
     assert hashlib.sha256(wire_path.read_bytes()).hexdigest() == pin["wire_sha256"]
     with zipfile.ZipFile(wire_path) as archive:
         zipped_bytes = archive.read("workspace-trust-v1/workspace-trust-record-v1.schema.json")
-    assert zipped_bytes == loose_path.read_bytes()
+    assert zipped_bytes == loose_path.read_bytes().replace(b"\r\n", b"\n")
     schema_obj = json.loads(zipped_bytes)
     assert "antigravity" in schema_obj["properties"]["environment"]["enum"]
 

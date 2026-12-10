@@ -71,6 +71,7 @@ def test_r2_h3_profile_exec_preserves_non_interactive_for_child_tool() -> None:
     assert direct.non_interactive is False
 
 
+@pytest.mark.skipif(os.name != "posix", reason="profiles require POSIX")
 def test_r2_h3_profile_exec_dispatch_passes_non_interactive_to_tool(
     isolated_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
