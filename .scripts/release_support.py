@@ -27,7 +27,7 @@ def cut_changelog_text(text: str, version: str, release_date: str) -> str:
     if version_heading.search(text):
         raise ValueError(f"CHANGELOG.md already contains version {version}")
 
-    unreleased = list(re.finditer(r"(?m)^## \[Unreleased\][ \t]*\r?$", text))
+    unreleased = list(re.finditer(r"(?m)^## \[Unreleased\][ \t]*(?=\r?$)", text))
     if len(unreleased) != 1:
         raise ValueError("CHANGELOG.md must contain exactly one Unreleased heading")
 
@@ -36,7 +36,41 @@ def cut_changelog_text(text: str, version: str, release_date: str) -> str:
     replacement = (
         f"## [Unreleased]{newline}{newline}## [{version}] - {release_date}"
     )
-    return text[: match.start()] + replacement + text[match.end() :]
+    cut = text[: match.start()] + replacement + text[match.end() :]
+    return _cut_compare_links(cut, version, newline)
+
+
+_UNRELEASED_LINK = re.compile(
+    r"(?m)^\[Unreleased\]: (?P<base>https://\S+/compare/)"
+    r"v(?P<previous>[0-9]+\.[0-9]+\.[0-9]+)\.\.\.(?P<branch>[A-Za-z0-9._/-]+)[ \t]*(?=\r?$)"
+)
+
+
+def _cut_compare_links(text: str, version: str, newline: str) -> str:
+    """Point the Unreleased link at the new tag and add the version link.
+
+    A CHANGELOG without an ``[Unreleased]:`` reference keeps its text. An
+    existing reference must compare a stable tag with a branch; anything
+    else is refused so the release cannot publish a stale link.
+    """
+    references = re.findall(r"(?m)^\[Unreleased\]:", text)
+    if not references:
+        return text
+    if len(references) != 1:
+        raise ValueError("CHANGELOG.md must contain at most one Unreleased link")
+    link = _UNRELEASED_LINK.search(text)
+    if link is None:
+        raise ValueError(
+            "CHANGELOG.md Unreleased link must compare vMAJOR.MINOR.PATCH...<branch>"
+        )
+    if re.search(rf"(?m)^\[{re.escape(version)}\]:", text):
+        raise ValueError(f"CHANGELOG.md already contains a link for version {version}")
+    base = link.group("base")
+    lines = (
+        f"[Unreleased]: {base}v{version}...{link.group('branch')}{newline}"
+        f"[{version}]: {base}v{link.group('previous')}...v{version}"
+    )
+    return text[: link.start()] + lines + text[link.end() :]
 
 
 def cut_changelog_file(file_path: Path, version: str, release_date: str) -> None:

@@ -43,6 +43,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `-- --model ...` or attached `-m<val>` flags on provider-backed profiles,
   and hardened `agent_models.check_catalogue()` to parse `-c`/`--config`
   strictly before `--` with a 15-second `codex app-server` RPC timeout.
+- Raised the station Git root check bound from 5 to 30 seconds, so a slow
+  `git` start on a loaded host no longer refuses a valid project with
+  `station_project_check_timeout`.
+- The release CHANGELOG cut now moves the `[Unreleased]` compare link to the
+  new tag and adds the version link, refuses malformed link states, and keeps
+  CRLF line endings. Restored the missing compare links from 0.18.2 to 0.25.0.
+
+### Added
+
+- Added a repository `.gitleaks.toml` that keeps the default gitleaks rules
+  and allowlists only the generated SHA-256 fixture manifests and the
+  synthetic redaction matrix. Synthetic values in test sources carry
+  line-level `gitleaks:allow` markers.
 
 ## [0.25.0] - 2026-12-10
 
@@ -1539,11 +1552,22 @@ Initial public release.
 - `csk status` with stable labels: `up-to-date`, `missing`, `update-available`,
   `content-drift`, `error`.
 
-[Unreleased]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.0...main
+[Unreleased]: https://github.com/ivanopcode/cocoaskills/compare/v0.25.0...main
+[0.25.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.24.1...v0.25.0
+[0.24.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.24.0...v0.24.1
+[0.24.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.2...v0.24.0
+[0.23.2]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.1...v0.23.2
+[0.23.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.21.0...v0.21.1
+[0.21.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.20.1...v0.21.0
+[0.20.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.20.0...v0.20.1
+[0.20.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.19.0...v0.20.0
+[0.19.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.18.3...v0.19.0
+[0.18.3]: https://github.com/ivanopcode/cocoaskills/compare/v0.18.2...v0.18.3
+[0.18.2]: https://github.com/ivanopcode/cocoaskills/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.16.0...v0.17.0

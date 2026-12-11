@@ -152,6 +152,73 @@ def test_cut_changelog_refuses_duplicate_version() -> None:
         )
 
 
+_LINKED_CHANGELOG = (
+    "# Changelog\n\n"
+    "## [Unreleased]\n\n"
+    "- A release note.\n\n"
+    "## [0.18.3] - 2026-09-29\n\n"
+    "- Previous release.\n\n"
+    "[Unreleased]: https://github.com/acme/tool/compare/v0.18.3...main\n"
+    "[0.18.3]: https://github.com/acme/tool/compare/v0.18.2...v0.18.3\n"
+)
+
+
+# Claim: a cut moves the Unreleased link to the new tag and inserts the new
+# version's compare link directly above the previous one; older links stay.
+def test_cut_changelog_updates_compare_links() -> None:
+    changed = release_support.cut_changelog_text(_LINKED_CHANGELOG, "0.18.4", "2026-09-30")
+
+    assert changed.endswith(
+        "[Unreleased]: https://github.com/acme/tool/compare/v0.18.4...main\n"
+        "[0.18.4]: https://github.com/acme/tool/compare/v0.18.3...v0.18.4\n"
+        "[0.18.3]: https://github.com/acme/tool/compare/v0.18.2...v0.18.3\n"
+    )
+    assert "## [Unreleased]\n\n## [0.18.4] - 2026-09-30\n\n- A release note." in changed
+
+
+# Claim: the link rewrite keeps CRLF line endings; no bare LF appears.
+def test_cut_changelog_updates_compare_links_with_crlf() -> None:
+    source = _LINKED_CHANGELOG.replace("\n", "\r\n")
+
+    changed = release_support.cut_changelog_text(source, "0.18.4", "2026-09-30")
+
+    assert "\n" not in changed.replace("\r\n", "")
+    assert changed.endswith(
+        "[Unreleased]: https://github.com/acme/tool/compare/v0.18.4...main\r\n"
+        "[0.18.4]: https://github.com/acme/tool/compare/v0.18.3...v0.18.4\r\n"
+        "[0.18.3]: https://github.com/acme/tool/compare/v0.18.2...v0.18.3\r\n"
+    )
+
+
+# Claim: each malformed link state refuses the cut instead of publishing a
+# stale or duplicated link. The valid fixture above is the positive control.
+@pytest.mark.parametrize(
+    ("links", "message"),
+    [
+        (
+            "[Unreleased]: https://github.com/acme/tool/compare/HEAD~3...main\n",
+            "Unreleased link must compare",
+        ),
+        (
+            "[Unreleased]: https://github.com/acme/tool/compare/v0.18.3...main\n"
+            "[0.18.4]: https://github.com/acme/tool/compare/v0.18.3...v0.18.4\n",
+            "already contains a link for version 0.18.4",
+        ),
+        (
+            "[Unreleased]: https://github.com/acme/tool/compare/v0.18.3...main\n"
+            "[Unreleased]: https://github.com/acme/tool/compare/v0.18.2...main\n",
+            "at most one Unreleased link",
+        ),
+    ],
+    ids=["non-tag-base", "version-link-exists", "two-unreleased-links"],
+)
+def test_cut_changelog_refuses_malformed_compare_links(links: str, message: str) -> None:
+    source = "## [Unreleased]\n\n- Note.\n\n## [0.18.3] - 2026-09-29\n\n" + links
+
+    with pytest.raises(ValueError, match=message):
+        release_support.cut_changelog_text(source, "0.18.4", "2026-09-30")
+
+
 def _write_executable(file_path: Path, content: str) -> None:
     file_path.write_text(content, encoding="utf-8")
     file_path.chmod(0o755)
