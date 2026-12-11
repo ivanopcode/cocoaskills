@@ -50,6 +50,11 @@ def fields(obj: Any, keys: str) -> None:
     require(isinstance(obj, dict) and set(obj) == set(keys.split()), "station_record_invalid")
 
 
+# Upper bound for the Git root check. A cold git start on a loaded host can
+# exceed a few seconds; the bound only stops a hung git.
+PROJECT_CHECK_TIMEOUT_SECONDS = 30
+
+
 def check_project(value: str) -> Path:
     project = Path(value)
     require(project.is_absolute() and project.resolve(strict=True) == project and project.is_dir(),
@@ -63,7 +68,7 @@ def check_project(value: str) -> Path:
         git = subprocess.run([resolve_tool("git", search_path=os.defpath), "-C", str(project), "rev-parse", "--show-toplevel"],
                              env={"PATH": os.defpath, "HOME": os.environ.get("HOME", ""), "GIT_CONFIG_NOSYSTEM": "1",
                                   "GIT_CONFIG_GLOBAL": os.devnull}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, timeout=5)
+                             stderr=subprocess.DEVNULL, timeout=PROJECT_CHECK_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as exc:
         raise StationError("station_project_check_timeout") from exc
     require(git.returncode == 0 and os.fsdecode(git.stdout.rstrip(b"\n")) == str(project),

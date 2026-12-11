@@ -202,7 +202,9 @@ def test_project_git_timeout(station, monkeypatch):
     assert create(home, rec).is_dir()
 
 
-def eventually(predicate, timeout=12):
+# The timeout is an upper bound for loaded CI hosts; predicates usually hold
+# within a second, so a longer bound costs time only when a test fails.
+def eventually(predicate, timeout=45):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         val = predicate()

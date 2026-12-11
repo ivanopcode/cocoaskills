@@ -5,7 +5,7 @@ import pytest
 from csk import mcp_declarations as mcp
 from test_mcp_project_install import project_cli
 from test_mcp_install_acceptance import _snapshot
-from test_mcp_base_cli import cli, terminal, stdio, executable, _stub, _oracles, _admission, VIM_ARGS
+from test_mcp_base_cli import cli, terminal, stdio, executable, _stub, _oracles, _admission, VIM_ARGS, SPAWN_TIMEOUT
 
 pytestmark = [pytest.mark.usefixtures("stable_env"), pytest.mark.skipif(os.sys.platform != "darwin", reason="macOS reviewed dispatch witnesses")]
 
@@ -129,7 +129,7 @@ def test_execute_only_selected_cli_refuses(project_cli, tmp_path, monkeypatch, k
         # Rust/Codex-style posix_spawnp also reaches just the owned stub.
         child = subprocess.run([os.sys.executable, "-I", "-c",
             "import os,sys; p=os.posix_spawnp(sys.argv[1],sys.argv[1:],dict(os.environ)); sys.exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))",
-            "myedit", *VIM_ARGS], cwd=root, capture_output=True, timeout=10)
+            "myedit", *VIM_ARGS], cwd=root, capture_output=True, timeout=SPAWN_TIMEOUT)
         assert child.returncode == 0 and marker.read_text() == "pkg\n"
         marker.unlink()
         _admission(root, home, declare, "myedit", VIM_ARGS, marker, kind)

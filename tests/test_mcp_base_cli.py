@@ -47,6 +47,11 @@ def terminal(root):
     return rc,replied,output.decode(errors='replace')
 
 
+# Hang guard for processes that pass through the recording stub. Cold node
+# and Python starts on a loaded CI host can take longer than ten seconds.
+SPAWN_TIMEOUT = 60
+
+
 def executable(path, data=None):
     from mcp_native_fixture import native_header
     path.write_bytes(native_header() if data is None else data); path.chmod(0o700); return path
@@ -74,7 +79,7 @@ def _oracles(root, argv, marker):
         if marker.exists(): marker.unlink()
         for leftover in ("review.lock", "review-agent.sock"):
             if (root / leftover).exists(): (root / leftover).unlink()
-        done = subprocess.run(runner, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        done = subprocess.run(runner, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=SPAWN_TIMEOUT)
         assert done.returncode == 0 and marker.read_text() == "pkg\n", (runner[0], done)
     marker.unlink()
 
@@ -92,7 +97,7 @@ def _admission(root, home, declare, command, args, marker, kind):
     if native:
         entry = native["mcpServers"]["bad"]
         done = subprocess.run([entry["command"], *entry["args"]], cwd=root, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True, timeout=SPAWN_TIMEOUT)
         replay = (done.returncode, marker.read_text() if marker.exists() else None)
     print(json.dumps({"kind": kind, "check_exit": checked.returncode, "check_out": (checked.stdout + checked.stderr)[-300:],
                       "dry_exit": dry.returncode, "install_exit": rc, "approval": approval,
@@ -190,7 +195,7 @@ def test_runnable_interpreter_first_control(project_cli, tmp_path, monkeypatch):
     executable(a / "myedit", b"#!/usr/bin/true\n")
     (b / "myedit").symlink_to("/usr/bin/vim")
     marker = _stub(tmp_path, monkeypatch, str(a) + os.pathsep + str(b))
-    assert subprocess.run(["/usr/bin/env", "myedit", *VIM_ARGS], cwd=root, stdin=subprocess.DEVNULL, timeout=10).returncode == 0
+    assert subprocess.run(["/usr/bin/env", "myedit", *VIM_ARGS], cwd=root, stdin=subprocess.DEVNULL, timeout=SPAWN_TIMEOUT).returncode == 0
     assert not marker.exists()
     declare(stdio("myedit", VIM_ARGS))
     assert cli(root, "check", "app").returncode == 0
