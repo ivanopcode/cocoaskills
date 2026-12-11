@@ -65,17 +65,25 @@ def provider_files(profile_data: dict[str, Any], env_id: str, seed_files: dict[s
     filename = PROVIDER_FILES[env_id]
     seed = seed_files.get(filename, b"")
     if env_id == "codex_cli":
-        base = tomllib.loads(seed.decode())
-        existing = base.get("model_providers", {})
-        if not isinstance(existing, dict) or group.keys() & existing.keys():
+        base = tomllib.loads(seed.decode("utf-8")) if seed else {}
+        existing = base.get("model_providers")
+        if existing is not None and not isinstance(existing, dict):
             raise ValueError("profile_provider_collision")
-        tables = []
+        merged_providers: dict[str, Any] = dict(existing or {})
+        if group.keys() & merged_providers.keys():
+            raise ValueError("profile_provider_collision")
         for ident, entry in sorted(group.items()):
-            tables.extend(["", f"[model_providers.{ident}]", f"name = {json.dumps(ident)}",
-                           f"base_url = {json.dumps(entry['endpoint'])}", f"env_key = {json.dumps(entry['env_name'])}",
-                           'wire_api = "responses"'])
-        result = seed + ("\n".join(tables) + "\n").encode()
-        tomllib.loads(result.decode())
+            merged_providers[ident] = {
+                "name": ident,
+                "base_url": entry["endpoint"],
+                "env_key": entry["env_name"],
+                "wire_api": "responses",
+            }
+        merged = dict(base)
+        merged["model_providers"] = merged_providers
+        from .agent_env_seeds import dumps_toml
+        result = dumps_toml(merged).encode("utf-8")
+        tomllib.loads(result.decode("utf-8"))
         return {filename: result}
     native = json.loads(seed) if seed else {}
     if not isinstance(native, dict):
@@ -120,6 +128,7 @@ def provider_selection(env_id: str, model: str | None, group: dict[str, Any]) ->
 
 
 def _option(argv: list[str], names: tuple[str, ...]) -> str | None:
+    short_flags = tuple(n for n in names if len(n) == 2 and n.startswith("-") and not n.startswith("--"))
     value = None
     for index, arg in enumerate(argv):
         if arg == "--":
@@ -128,9 +137,40 @@ def _option(argv: list[str], names: tuple[str, ...]) -> str | None:
             if index + 1 == len(argv):
                 raise ValueError("environment_model_check_failed")
             value = argv[index + 1]
-        elif any(arg.startswith(n+"=") for n in names):
+        elif any(arg.startswith(n + "=") for n in names):
             value = arg.split("=", 1)[1]
+        elif short_flags and len(arg) > 2 and not arg.startswith("--") and arg.startswith(short_flags):
+            value = arg[2:]
     return value
+
+
+def _codex_model_provider_setting(argv: list[str]) -> str | None:
+    """Extract the last ``-c``/``--config`` ``model_provider=...`` setting before ``--``."""
+    setting: str | None = None
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    index = 0
+    while index < len(options):
+        token = options[index]
+        candidate: str | None = None
+        if token in {"-c", "--config"}:
+            if index + 1 < len(options):
+                candidate = options[index + 1]
+                index += 2
+            else:
+                index += 1
+        elif token.startswith("--config="):
+            candidate = token.partition("=")[2]
+            index += 1
+        elif len(token) > 2 and token.startswith("-c") and not token.startswith("--"):
+            candidate = token[2:].lstrip("=")
+            index += 1
+        else:
+            index += 1
+        if candidate is not None:
+            key, sep, _ = candidate.partition("=")
+            if sep and key.strip().strip("\"'") == "model_provider":
+                setting = candidate
+    return setting
 
 
 def _codex_catalogue(wire: Any, model: str) -> bool:
@@ -159,7 +199,14 @@ def _codex_catalogue(wire: Any, model: str) -> bool:
     raise ValueError("environment_model_check_failed")
 
 
-def check_catalogue(env_id: str, argv: list[str], environ: dict[str, str], fragment: dict[str, Any]) -> bool:
+def check_catalogue(
+    env_id: str,
+    argv: list[str],
+    environ: dict[str, str],
+    fragment: dict[str, Any],
+    *,
+    provider: str | None = None,
+) -> bool:
     import os
     import selectors
     import signal
@@ -173,23 +220,26 @@ def check_catalogue(env_id: str, argv: list[str], environ: dict[str, str], fragm
     if not model or not args:
         return False
     if env_id == "pi":
-        provider = _option(argv[1:], ("--provider",))
-        if provider:
-            model = provider + "/" + model
+        pi_provider = _option(argv[1:], ("--provider",))
+        if pi_provider:
+            model = pi_provider + "/" + model
     if env_id == "antigravity":
         args = ["--gemini_dir", fragment["home"]["path"], *args]
     if env_id == "codex_cli":
-        # Reuse only the native provider selector; user-supplied execution flags never enter a probe.
-        setting = next((a for a in reversed(argv) if a.startswith("model_provider=")), None)
-        if setting is not None:
-            args = ["-c", setting, *args]
+        # Reuse only the native provider selector parsed from -c/--config before `--`.
+        if provider is not None:
+            args = ["-c", "model_provider=" + json.dumps(provider), *args]
+        else:
+            setting = _codex_model_provider_setting(argv[1:])
+            if setting is not None:
+                args = ["-c", setting, *args]
     try:
         proc = subprocess.Popen([argv[0], *args], env=environ, start_new_session=True, stdin=subprocess.PIPE if env_id == "codex_cli" else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
             if env_id == "codex_cli":
                 wire = Wire(proc)
-                wire.timeout = 3
+                wire.timeout = 15
                 valid = _codex_catalogue(wire, model)
             else:
                 assert proc.stdout is not None

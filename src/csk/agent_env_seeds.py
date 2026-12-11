@@ -14,6 +14,19 @@ from . import protocol_json
 from .agent_env_adapters import file_metadata, wire
 
 
+_TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+_ENV_VAR_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
+_ENV_VAR_REF_RE = re.compile(
+    r"(?:\$\{[A-Z_][A-Z0-9_]*\}|\$[A-Z_][A-Z0-9_]*|\{env:[A-Z_][A-Z0-9_]*\})"
+)
+
+
+def _toml_key(key: str) -> str:
+    if _TOML_BARE_KEY_RE.fullmatch(key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
 def _toml(value: Any) -> str:
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
@@ -24,24 +37,66 @@ def _toml(value: Any) -> str:
     if isinstance(value, float):
         if math.isnan(value):
             return "nan"
+        if math.isinf(value):
+            return "-inf" if value < 0 else "inf"
         return repr(value)
     if isinstance(value, (datetime.date, datetime.time)):
         return value.isoformat()
     if isinstance(value, list):
         return "[" + ", ".join(_toml(v) for v in value) + "]"
     if isinstance(value, dict):
-        return "{" + ", ".join(_toml(k) + " = " + _toml(v) for k, v in sorted(value.items())) + "}"
+        if not value:
+            return "{}"
+        return "{ " + ", ".join(_toml_key(k) + " = " + _toml(v) for k, v in sorted(value.items())) + " }"
     raise ValueError("environment_seed_unreadable")
+
+
+def _emit_toml_table(lines: list[str], prefix: tuple[str, ...], table: dict[str, Any]) -> None:
+    scalars: list[tuple[str, Any]] = []
+    subtables: list[tuple[str, dict[str, Any]]] = []
+    for key, child in sorted(table.items()):
+        if not isinstance(key, str):
+            raise ValueError("environment_seed_unreadable")
+        if isinstance(child, dict):
+            subtables.append((key, child))
+        else:
+            scalars.append((key, child))
+    if prefix and (scalars or not subtables):
+        if lines:
+            lines.append("")
+        header = ".".join(_toml_key(part) for part in prefix)
+        lines.append(f"[{header}]")
+    for key, child in scalars:
+        lines.append(f"{_toml_key(key)} = {_toml(child)}")
+    for key, child in subtables:
+        _emit_toml_table(lines, (*prefix, key), child)
+
+
+def dumps_toml(data: dict[str, Any]) -> str:
+    """Serialize a TOML 1.0 document with standard ``[table]`` / ``[table.subtable]`` headers."""
+    lines: list[str] = []
+    _emit_toml_table(lines, (), data)
+    return ("\n".join(lines) + "\n") if lines else ""
 
 
 def _no_literal_credentials(value: Any) -> None:
     if isinstance(value, dict):
         for key, child in value.items():
             compact = re.sub(r"[^a-z0-9]", "", key.lower())
+            if compact == "envhttpheaders":
+                if not isinstance(child, dict) or not all(
+                    isinstance(hk, str)
+                    and hk
+                    and isinstance(hv, str)
+                    and _ENV_VAR_NAME_RE.fullmatch(hv) is not None
+                    for hk, hv in child.items()
+                ):
+                    raise ValueError("environment_seed_credential_unsupported")
+                continue
             if compact in {"httpheaders", "headers", "authorization", "bearertoken", "experimentalbearertoken"} and child:
                 raise ValueError("environment_seed_credential_unsupported")
             if (compact.endswith(("apikey", "accesstoken", "refreshtoken", "password", "clientsecret", "authorization"))
-                    and isinstance(child, str) and not re.fullmatch(r"\$\{[A-Z_][A-Z0-9_]*\}", child)):
+                    and isinstance(child, str) and _ENV_VAR_REF_RE.fullmatch(child) is None):
                 raise ValueError("environment_seed_credential_unsupported")
             _no_literal_credentials(child)
     elif isinstance(value, list):
@@ -66,8 +121,8 @@ def codex_seed(path: Path) -> tuple[bytes | None, list[str]]:
     data.pop("projects", None)
     _no_literal_credentials(data)
     if altered:
-        raw = ("".join(_toml(k) + " = " + _toml(v) + "\n" for k, v in sorted(data.items()))).encode()
-        tomllib.loads(raw.decode())
+        raw = dumps_toml(data).encode("utf-8")
+        tomllib.loads(raw.decode("utf-8"))
     return raw, names
 
 

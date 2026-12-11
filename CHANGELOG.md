@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Blocked dangerous native override arguments in `csk run` (`agent_run.py`):
+  - Codex `-p`/`--profile` and `-c`/`--config` overrides for `profiles.*`,
+    `mcp_servers.*`, `projects.*`, `model_providers.*`, `openai_base_url`,
+    `chatgpt_base_url`, and `oss_provider` are refused before launch.
+  - Codex `-c model_provider=...` is refused when the profile declares
+    providers, permissions are locked, or `security_posture` is `hardened`.
+  - Managed system-prompt overrides (`model_instructions_file` for Codex,
+    `--system-prompt` / `--system-prompt-file` for Claude, and
+    `--system-prompt` / `--append-system-prompt` for Pi) are refused while
+    `--system-prompt` is active.
+- Added targeted child-environment scrubbing in `csk run`:
+  - Cross-harness home/config selectors (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+    `PI_CODING_AGENT_DIR`, `OPENCODE_CONFIG*`, `TBH_CREDENTIAL_BACKEND`,
+    `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`) and `CSK_*` variables are removed from
+    child environments unless explicitly admitted.
+  - In `isolated` homes or profiles with declared providers, ambient auth and
+    `*_BASE_URL` variables for the target harness are scrubbed unless admitted
+    via `providers[*].env_name`, `mcp.env_names`, or `passable_env_names`.
+
+### Fixed
+
+- Replaced inline-table dumping in `codex_seed()` with a standard TOML 1.0
+  table serializer and switched `agent_models.provider_files()` to structural
+  `model_providers` merging, preventing `TOMLDecodeError` when seeding a
+  `~/.codex/config.toml` that contains both stripped sections
+  (`projects`/`mcp_servers`) and `[model_providers.*]`.
+- Allowed validated `env_http_headers` tables (mapping header names to
+  `^[A-Z_][A-Z0-9_]*$` environment variable names) and native `$VAR` /
+  `{env:VAR}` references in `_no_literal_credentials()` while keeping literal
+  `http_headers` and `experimental_bearer_token` blocked.
+- Preserved Codex `-c model_provider=...` binding when passing native
+  `-- --model ...` or attached `-m<val>` flags on provider-backed profiles,
+  and hardened `agent_models.check_catalogue()` to parse `-c`/`--config`
+  strictly before `--` with a 15-second `codex app-server` RPC timeout.
+
+## [0.25.0] - 2026-12-10
+
 ### Added
 
 - Unified root CLI surface and stabilized v0.25.0 command grammar:

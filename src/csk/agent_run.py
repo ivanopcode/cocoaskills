@@ -460,14 +460,289 @@ def _native_requests_permission_bypass(
                 return True
     if ident == "codex_cli":
         for setting in assignments:
-            key, _, val = setting.partition("=")
-            cleaned_key = key.strip().strip("\"'")
-            cleaned_val = val.strip().strip("\"'").lower()
+            parts = _assignment_key_parts(setting)
+            cleaned_key = parts[0] if len(parts) == 1 else ""
+            cleaned_val = setting.partition("=")[2].strip().strip("\"'").lower()
             if (cleaned_key == "approval_policy" and cleaned_val == "never") or (
                 cleaned_key == "sandbox_mode" and cleaned_val == "danger-full-access"
             ):
                 return True
     return False
+
+
+_HARNESS_SELECTOR_ENV_VARS = frozenset(
+    {
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "PI_CODING_AGENT_DIR",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_CONTENT",
+        "TBH_CREDENTIAL_BACKEND",
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    }
+)
+_AMBIENT_AUTH_ENV_VARS: dict[str, frozenset[str]] = {
+    "claude_code": frozenset(
+        {
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+        }
+    ),
+    "codex_cli": frozenset(
+        {
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT_ID",
+        }
+    ),
+    "muse": frozenset(
+        {
+            "MUSE_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "GEMINI_API_KEY",
+            "GEMINI_API_BASE",
+        }
+    ),
+    "antigravity": frozenset(
+        {
+            "GEMINI_API_KEY",
+            "GEMINI_API_BASE",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+        }
+    ),
+    "pi": frozenset(
+        {
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "GEMINI_API_KEY",
+            "GEMINI_API_BASE",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_BASE_URL",
+        }
+    ),
+    "opencode": frozenset(
+        {
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "GEMINI_API_KEY",
+            "GEMINI_API_BASE",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_BASE_URL",
+        }
+    ),
+}
+_CODEX_ALWAYS_BLOCKED_CONFIG_KEYS = frozenset({"mcp_servers", "projects"})
+_CODEX_ENDPOINT_OVERRIDE_KEYS = frozenset(
+    {
+        "model_providers",
+        "openai_base_url",
+        "chatgpt_base_url",
+        "oss_provider",
+    }
+)
+
+
+def _scrub_child_env(
+    raw_env: Mapping[str, str],
+    ident: str,
+    *,
+    isolation: str,
+    has_providers: bool,
+    admitted: frozenset[str],
+) -> dict[str, str]:
+    """Scrub cross-harness selectors, ``CSK_*``, and ambient auth in isolated/provider runs."""
+    scrub_auth = isolation == "isolated" or has_providers
+    ambient_for_ident = _AMBIENT_AUTH_ENV_VARS.get(ident, frozenset())
+    cleaned: dict[str, str] = {}
+    for key, value in raw_env.items():
+        if key in admitted:
+            cleaned[key] = value
+            continue
+        if key in _HARNESS_SELECTOR_ENV_VARS or key.startswith("CSK_"):
+            continue
+        if scrub_auth and key in ambient_for_ident:
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _assignment_key_parts(setting: str) -> tuple[str, ...]:
+    """Parse a Codex ``-c`` dotted/quoted key path into lowercase segments."""
+    raw_key = setting.partition("=")[0].strip()
+    if not raw_key:
+        return ()
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(raw_key):
+        ch = raw_key[i]
+        if quote is not None:
+            if ch == "\\" and quote == '"' and i + 1 < len(raw_key):
+                buf.append(raw_key[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in {'"', "'"}:
+            quote = ch
+        elif ch == ".":
+            parts.append("".join(buf).strip().lower())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf).strip().lower())
+    return tuple(p for p in parts if p)
+
+
+def _extract_codex_assignments(native_options: list[str]) -> list[str]:
+    assignments: list[str] = []
+    i = 0
+    while i < len(native_options):
+        token = native_options[i]
+        if token in {"-c", "--config"} and i + 1 < len(native_options):
+            assignments.append(native_options[i + 1])
+            i += 2
+        elif token.startswith("--config="):
+            assignments.append(token.partition("=")[2])
+            i += 1
+        elif len(token) > 2 and token.startswith("-c") and not token.startswith("--"):
+            assignments.append(token[2:].lstrip("="))
+            i += 1
+        else:
+            i += 1
+    return assignments
+
+
+def _codex_has_profile_flag(native_options: list[str]) -> bool:
+    i = 0
+    while i < len(native_options):
+        token = native_options[i]
+        if token in {"-c", "--config", "-m", "--model"}:
+            i += 2
+            continue
+        if (
+            token in {"-p", "--profile"}
+            or token.startswith("--profile=")
+            or (len(token) > 2 and token.startswith("-p") and not token.startswith("--"))
+        ):
+            return True
+        i += 1
+    return False
+
+
+def _parse_native_model(native_options: list[str]) -> tuple[bool, str | None]:
+    found = False
+    value: str | None = None
+    i = 0
+    while i < len(native_options):
+        token = native_options[i]
+        if token in {"-c", "--config"}:
+            i += 2
+            continue
+        if token in {"--model", "-m"}:
+            found = True
+            if i + 1 < len(native_options):
+                value = native_options[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif token.startswith(("--model=", "-m=")):
+            found = True
+            value = token.split("=", 1)[1]
+            i += 1
+        elif len(token) > 2 and token.startswith("-m") and not token.startswith("--"):
+            found = True
+            value = token[2:]
+            i += 1
+        else:
+            i += 1
+    return found, value
+
+
+def _rewrite_native_model(native: list[str], old_val: str, new_val: str) -> None:
+    limit = native.index("--") if "--" in native else len(native)
+    i = 0
+    while i < limit:
+        token = native[i]
+        if token in {"-c", "--config"}:
+            i += 2
+            continue
+        if token in {"--model", "-m"} and i + 1 < limit:
+            if native[i + 1] == old_val:
+                native[i + 1] = new_val
+            i += 2
+        elif token.startswith(("--model=", "-m=")):
+            flag, _, val = token.partition("=")
+            if val == old_val:
+                native[i] = f"{flag}={new_val}"
+            i += 1
+        elif len(token) > 2 and token.startswith("-m") and not token.startswith("--"):
+            if token[2:] == old_val:
+                native[i] = f"-m{new_val}"
+            i += 1
+        else:
+            i += 1
+
+
+def _check_native_overrides(
+    ident: str,
+    fragment: dict[str, Any],
+    native_options: list[str],
+    assignments: list[str],
+    *,
+    system_prompt: bool,
+    has_providers: bool,
+    hardened: bool,
+) -> None:
+    locked_perms = bool(fragment.get("permissions", {}).get("locked"))
+    managed_prompt = system_prompt and "system_prompt" in fragment
+    if ident == "codex_cli":
+        if _codex_has_profile_flag(native_options):
+            raise ValueError("environment_permissions_locked" if locked_perms else "environment_native_flag_forbidden")
+        for setting in assignments:
+            parts = _assignment_key_parts(setting)
+            if not parts:
+                continue
+            head = parts[0]
+            if head in _CODEX_ALWAYS_BLOCKED_CONFIG_KEYS:
+                raise ValueError("environment_native_config_forbidden")
+            if head == "profiles":
+                raise ValueError(
+                    "environment_permissions_locked" if locked_perms else "environment_native_config_forbidden"
+                )
+            if head == "model_instructions_file" and managed_prompt:
+                raise ValueError("environment_launch_channel_conflict")
+            if head in _CODEX_ENDPOINT_OVERRIDE_KEYS:
+                raise ValueError("environment_provider_override_forbidden")
+            if head == "model_provider" and (has_providers or hardened or locked_perms):
+                raise ValueError("environment_provider_override_forbidden")
+    elif ident == "claude_code" and managed_prompt:
+        for token in native_options:
+            flag = token.partition("=")[0]
+            if flag in {"--system-prompt", "--system-prompt-file"}:
+                raise ValueError("environment_launch_channel_conflict")
+    elif ident == "pi" and managed_prompt:
+        for token in native_options:
+            flag = token.partition("=")[0]
+            if flag in {"--system-prompt", "--append-system-prompt"}:
+                raise ValueError("environment_launch_channel_conflict")
 
 
 def _mode(fragment: dict[str, Any], explicit: str | None, default: str | None, native: list[str]) -> str:
@@ -525,7 +800,34 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
     if executable is None:
         raise ValueError("environment_executable_missing")
     argv = [str(Path(executable).absolute())]
-    env = dict(os.environ)
+    cfg_path = config.config_path()
+    target_cfg_path = (
+        cfg_path
+        if cfg_path.parent == csk_home
+        else (csk_home / "config.json" if (csk_home / "config.json").exists() else cfg_path)
+    )
+    machine_cfg = config.load_config(target_cfg_path, quiet=True)
+    knobs = machine_cfg.agent_policy()
+    groups = settings.get("providers", {}).get(ident, {})
+    admitted_env: set[str] = set()
+    passable = knobs.get("passable_env_names", [])
+    if isinstance(passable, (list, tuple, set, frozenset)):
+        admitted_env.update(item for item in passable if isinstance(item, str))
+    admitted_env.update(entry["env_name"] for entry in groups.values())
+    mcp_frag = fragment.get("mcp")
+    if isinstance(mcp_frag, dict):
+        admitted_env.update(item for item in mcp_frag.get("env_names", ()) if isinstance(item, str))
+    mac_claude = ident == "claude_code" and sys.platform == "darwin"
+    isolation = knobs.get("isolation", {}).get(profile, {}).get(
+        ident, "isolated" if mac_claude else "shared"
+    )
+    env = _scrub_child_env(
+        os.environ,
+        ident,
+        isolation=isolation,
+        has_providers=bool(groups),
+        admitted=frozenset(admitted_env),
+    )
     env.update(fragment["env"])
     env["PATH"] = final_path
     if ident == "antigravity":
@@ -540,30 +842,31 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
         raise ValueError("environment_fragment_unsupported")
     store = codex_overrides(fragment)
     native_options = native[:native.index("--")] if "--" in native else native
-    assignments = []
-    for i, token in enumerate(native_options):
-        if token in {"-c", "--config"} and i + 1 < len(native_options):
-            assignments.append(native_options[i + 1])
-        elif token.startswith("--config="):
-            assignments.append(token.partition("=")[2])
-        elif token.startswith("-c") and not token.startswith("--"):
-            assignments.append(token[2:].lstrip("="))
+    assignments = _extract_codex_assignments(native_options)
     if fragment.get("permissions", {}).get("locked") and _native_requests_permission_bypass(
         ident, native_options, assignments
     ):
         raise ValueError("environment_permissions_locked")
+    _check_native_overrides(
+        ident,
+        fragment,
+        native_options,
+        assignments,
+        system_prompt=system_prompt,
+        has_providers=bool(groups),
+        hardened=(machine_cfg.security_posture == "hardened"),
+    )
     for key, value in store.items():
         if ident != "codex_cli" or key != "cli_auth_credentials_store" or value not in {"file", "keyring"}:
             raise ValueError("environment_credential_conflict")
-        if any(setting.partition("=")[0].strip().strip("\"'") == key for setting in assignments):
+        if any(_assignment_key_parts(setting) == (key,) for setting in assignments):
             raise ValueError("environment_credential_conflict")
         argv.extend(["-c", key + "=" + json.dumps(value)])
     if ident == "antigravity" and any(arg.split("=", 1)[0].lstrip("-") in {"gemini-dir", "gemini_dir"} for arg in native):
         raise ValueError("environment_fragment_home_invalid")
     _channels(fragment, home, argv, env, prompt=system_prompt, mcp=mcp)
-    groups = settings.get("providers", {}).get(ident, {})
     if groups:
-        agent_models.admit_provider_names(settings, ident, config.load_config(quiet=True).agent_policy())
+        agent_models.admit_provider_names(settings, ident, knobs)
     for entry in groups.values():
         if not env.get(entry["env_name"]):
             raise ValueError("profile_provider_variable_missing")
@@ -579,7 +882,7 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
         validated_extra = _validate_extra_env_mapping(extra_env, protected_keys=protected_runtime)
         env.update(validated_extra)
     selected = model or choice.get("model")
-    native_model = any(v in ("--model", "-m") or v.startswith(("--model=", "-m=")) for v in native_options)
+    native_model, native_model_value = _parse_native_model(native_options)
     if selected and not native_model:
         provider, bare = agent_models.provider_selection(ident, selected, groups)
         if provider and bare is not None:
@@ -602,9 +905,27 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
             argv.extend(["-c", "model_provider=" + json.dumps(parts[0]), "--model", parts[1]])
         else:
             argv.extend([ADAPTERS[ident].model_flag, selected])
+    elif ident == "codex_cli" and groups and protocol_selection is None:
+        resolved_provider: str | None = None
+        if native_model and native_model_value:
+            n_provider, n_bare = agent_models.provider_selection(ident, native_model_value, groups)
+            if n_provider is not None:
+                resolved_provider = n_provider
+                if n_bare is not None and native_model_value == f"{n_provider}/{n_bare}":
+                    _rewrite_native_model(native, native_model_value, n_bare)
+        if resolved_provider is None and choice.get("model"):
+            try:
+                c_provider, _ = agent_models.provider_selection(ident, choice.get("model"), groups)
+            except ValueError:
+                c_provider = None
+            resolved_provider = c_provider
+        if resolved_provider is None and len(groups) == 1:
+            resolved_provider = next(iter(groups))
+        if resolved_provider is not None:
+            argv.extend(["-c", "model_provider=" + json.dumps(resolved_provider)])
     effort_flag = ADAPTERS[ident].effort_flag
     if ident == "codex_cli":
-        native_effort = any(item.partition("=")[0].strip() == "model_reasoning_effort" for item in assignments)
+        native_effort = any(_assignment_key_parts(item) == ("model_reasoning_effort",) for item in assignments)
     else:
         effort_names = {effort_flag, "--effort"} if ident == "muse" else {effort_flag}
         native_effort = any(arg.partition("=")[0] in effort_names for arg in native_options)
