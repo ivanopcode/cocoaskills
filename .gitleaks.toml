@@ -1,0 +1,23 @@
+# Secret scanning configuration for gitleaks.
+#
+# The default rule set stays active. The allowlists below name individual
+# test data files whose content is secret-shaped by design. Synthetic values
+# inside test sources carry a `gitleaks:allow` comment on the same line
+# instead of a path entry, so a real secret elsewhere in those files is still
+# reported.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Generated SHA-256 manifests of test fixtures"
+paths = [
+  '''(^|/)tests/fixtures/agent_vectors/PIN\.json$''',
+  '''(^|/)tests/fixtures/agent_config/SHA256\.json$''',
+]
+
+[[allowlists]]
+description = "Synthetic secret-shaped canaries for the token redaction matrix"
+paths = [
+  '''(^|/)tests/fixtures/c1-redaction-matrix\.json$''',
+]

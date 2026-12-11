@@ -218,7 +218,7 @@ def publish_record(tmp_path):
 def test_ground_truth_c1_invalid_env_token_shaped(redaction_config, publish_record, monkeypatch, capsys):
     # Row C1.invalid: an env token outside the ASCII grammar is refused
     # before any request, without echoing the value.
-    token = "SECRETMARK-C1-invalid bad"
+    token = "SECRETMARK-C1-invalid bad"  # gitleaks:allow
     monkeypatch.setenv("CSK_REGISTRY_TOKEN", token)
     assert cli.main(_publish_argv(publish_record)) == cli.EXIT_CONFIG
     output = capsys.readouterr()
@@ -239,7 +239,7 @@ def test_ground_truth_c1_long_env_token_never_echoed(redaction_config, publish_r
     # single environment variable at 32767 characters, so the padding is
     # sized per platform; the A/B row used 70k on POSIX.
     padding = 70000 if os.name != "nt" else 30000
-    token = "SECRETMARK-C1-long" + "X" * padding
+    token = "SECRETMARK-C1-long" + "X" * padding  # gitleaks:allow
     monkeypatch.setenv("CSK_REGISTRY_TOKEN", token)
     assert cli.main(_publish_argv(publish_record)) == cli.EXIT_IO
     output = capsys.readouterr()
@@ -267,7 +267,7 @@ def test_ground_truth_c4_401_response_echo_never_echoes_token(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        monkeypatch.setenv("CSK_REGISTRY_TOKEN", "SECRETMARK-C4-header")
+        monkeypatch.setenv("CSK_REGISTRY_TOKEN", "SECRETMARK-C4-header")  # gitleaks:allow
         argv = _publish_argv(publish_record, f"http://127.0.0.1:{server.server_port}")
         assert cli.main(argv) == cli.EXIT_IO
     finally:

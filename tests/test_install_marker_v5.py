@@ -49,8 +49,8 @@ LOCK_OTHER = "sha256:" + "1" * 64
 CONTEXT = "sha256:" + "c" * 64
 CONTEXT_OTHER = "sha256:" + "d" * 64
 CONTENT = "sha256:" + "a" * 64
-KEY = "0123456789abcdef"
-KEY_OTHER = "fedcba9876543210"
+KEY = "0123456789abcdef"  # gitleaks:allow
+KEY_OTHER = "fedcba9876543210"  # gitleaks:allow
 
 
 def _commit(hex_value: str = SHA1) -> source_package.LockedCommit:

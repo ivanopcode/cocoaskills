@@ -2437,7 +2437,7 @@ def test_cli_valid_token_shaped_username_never_renders(
     plans; the username still never renders on any surface it reaches.
     """
 
-    token = "ghp_ABCD1234EFGH5678"
+    token = "ghp_ABCD1234EFGH5678"  # gitleaks:allow
     url = f"{token}@github.com:o/r.git"
     project = make_project(tmp_path)
     _write_secret_skillfile(project, url)

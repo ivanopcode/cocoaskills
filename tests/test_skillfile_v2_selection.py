@@ -1661,7 +1661,7 @@ def test_frontmatter_scalar_description_only_accepted(
 def test_frontmatter_scalar_refused_table(
     tmp_path: Path, entry: str, field: str, case_id: str, raw: str
 ) -> None:
-    """Tokenizer refuse table: null/bool/numeric/indicator/quote gaps refuse."""
+    """Tokenizer refuse table: null/bool/numeric/indicator/quote gaps refuse."""  # gitleaks:allow
 
     _ = case_id
     root = tmp_path / "src"

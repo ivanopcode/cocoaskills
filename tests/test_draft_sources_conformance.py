@@ -3640,8 +3640,8 @@ _MARKER_V5_LOCK_OTHER = "sha256:" + "1" * 64
 _MARKER_V5_CONTEXT = "sha256:" + "c" * 64
 _MARKER_V5_CONTEXT_OTHER = "sha256:" + "d" * 64
 _MARKER_V5_CONTENT = "sha256:" + "a" * 64
-_MARKER_V5_KEY = "0123456789abcdef"
-_MARKER_V5_KEY_OTHER = "fedcba9876543210"
+_MARKER_V5_KEY = "0123456789abcdef"  # gitleaks:allow
+_MARKER_V5_KEY_OTHER = "fedcba9876543210"  # gitleaks:allow
 
 
 def _marker_v5_plan(kit: dict[str, Any], **changes: Any) -> Any:

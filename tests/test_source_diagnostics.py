@@ -675,7 +675,7 @@ def _generated_corpus(
     password = _generated_secret(rng, 24)
     token = _generated_secret(rng, 32)
     key_material = (
-        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"  # gitleaks:allow
         + _generated_secret(rng, 48)
         + "\n-----END OPENSSH PRIVATE KEY-----"
     )

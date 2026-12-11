@@ -3516,7 +3516,7 @@ def _serve_locked_git_member(
             stored = consumers.open_for_install(home, member.name, key)
         else:
             stored = consumers.open_for_install(
-                home, member.name, key, allow_missing=True
+                home, member.name, key, allow_missing=True  # gitleaks:allow
             )
     except SourceError as exc:
         raise SourceError(
@@ -3632,7 +3632,7 @@ def _capture_locked_member(
             stored = consumers.open_for_install(home, member.name, key)
         else:
             stored = consumers.open_for_install(
-                home, member.name, key, allow_missing=True
+                home, member.name, key, allow_missing=True  # gitleaks:allow
             )
     except SourceError as exc:
         raise SourceError(

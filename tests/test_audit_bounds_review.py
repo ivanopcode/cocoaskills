@@ -31,7 +31,7 @@ def old_scrub(text):
 @pytest.mark.parametrize('dash_count', range(1, 13))
 @pytest.mark.parametrize('nested', [False, True])
 def test_overlapping_pem(dash_count, nested):
-    prefix = '-----BEGIN PRIVATE KEY-----SYNTHSECRET' if nested else ''
+    prefix = '-----BEGIN PRIVATE KEY-----SYNTHSECRET' if nested else ''  # gitleaks:allow
     text = prefix + '-----' + ('BEGIN' if nested else 'END') + ' PRIVATE KEY' + '-' * dash_count
     text += 'END PRIVATE KEY-----' if nested else 'BEGIN PRIVATE KEY-----SYNTHSECRET-----END PRIVATE KEY-----'
     assert redaction.scrub_text(text) == old_scrub(text)
@@ -48,7 +48,7 @@ def test_generated_redaction_non_disclosure():
     atoms += ['-' * n for n in range(1, 13)]
     cases = [''.join(rng.choices(atoms, k=rng.randrange(2, 30))) for _ in range(10000)]
     cases += [a + '-' * n + b for n in range(1, 13)
-              for a in ['-----END PRIVATE KEY', '-----BEGIN PRIVATE KEY-----SYNTHSECRET-----BEGIN PRIVATE KEY']
+              for a in ['-----END PRIVATE KEY', '-----BEGIN PRIVATE KEY-----SYNTHSECRET-----BEGIN PRIVATE KEY']  # gitleaks:allow
               for b in ['BEGIN PRIVATE KEY-----SYNTHSECRET-----END PRIVATE KEY-----', 'END PRIVATE KEY-----']]
     for text in cases:
         old, new = old_scrub(text), redaction.scrub_text(text)
