@@ -118,6 +118,15 @@ jobs:
       - name: Install with pipx
         if: matrix.channel == 'pipx'
         run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # Hosted Linux images point PIPX_HOME at the shared, group-writable
+            # /opt/pipx, and current pipx refuses to install there. Use a home
+            # that only the runner account can change.
+            umask 077
+            pipx_root="$HOME/.csk-smoke-pipx"
+            export PIPX_HOME="$pipx_root/home" PIPX_BIN_DIR="$pipx_root/bin"
+            mkdir -p "$PIPX_HOME" "$PIPX_BIN_DIR"
+          fi
           python -m pip install --upgrade pip pipx
           for attempt in 1 2 3 4 5; do
             if python -m pipx install "cocoaskills==$CSK_VERSION"; then
