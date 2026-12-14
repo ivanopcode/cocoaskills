@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Native Go builds on macOS and Windows no longer refuse with
+  `build_execution_worker_identity_invalid`. In 0.26.0 the go-v1 worker loaded
+  `httpx`, `httpcore`, `h11`, `certifi` and `truststore` through `csk.cli`,
+  outside its trusted code base of the standard library and the csk package.
+  The gateway, catalog and model fetcher modules now import these packages
+  only where they are used, and a regression test keeps the worker entry
+  modules free of third-party imports.
 - Raised the station Git root check bound from 5 to 30 seconds, so a slow
   `git` start on a loaded host no longer refuses a valid project with
   `station_project_check_timeout`.

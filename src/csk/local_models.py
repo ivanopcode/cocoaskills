@@ -72,7 +72,6 @@ import unicodedata
 import urllib.parse
 import uuid
 
-import httpx
 
 from . import (
     agent_process_lease,
@@ -2321,6 +2320,7 @@ class LocalModelProxyServer:
                 self._loop = None
 
     async def _serve(self) -> None:
+        import httpx
         stop_event = asyncio.Event()
         self._stop_event = stop_event
         server: gateway_proxy.ReverseProxyServer | None = None

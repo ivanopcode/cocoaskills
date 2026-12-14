@@ -19,13 +19,12 @@ import ssl
 import stat
 import sys
 import tempfile
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 import unicodedata
 import urllib.parse
 
-import certifi
-import httpx
-import truststore
+if TYPE_CHECKING:
+    import httpx
 
 from . import agent_config, config, git_trust, identifiers, launch_defaults, transactions
 from .agent_env_adapters import ADAPTERS, resolve_harness_id
@@ -308,6 +307,7 @@ def build_httpx_proxy(
     ssl_ctx: ssl.SSLContext,
 ) -> str | httpx.Proxy | None:
     """Wrap ``https://`` upstream proxy URLs in ``httpx.Proxy(..., ssl_context=ssl_ctx)``."""
+    import httpx
     if not proxy_url:
         return None
     if proxy_url.lower().startswith("https://"):
@@ -2374,6 +2374,7 @@ def _collect_os_root_pem_bytes() -> bytes:
     or ``ssl.create_default_context()``) so an untrusted process environment variable
     cannot poison the synthesized combined CA bundle.
     """
+    import certifi
     if sys.platform == "win32":
         enum_certs = getattr(ssl, "enum_certificates", None)
         if callable(enum_certs):
@@ -2434,6 +2435,7 @@ def build_gateway_ssl_context(
 
     Suitable for both ``httpx.AsyncClient(verify=ctx)`` and ``asyncio.open_connection(ssl=ctx)``.
     """
+    import truststore
     corp_pem: bytes | None = None
     if ca_bundle_path is not None:
         _, corp_pem = validate_ca_bundle_path(ca_bundle_path)

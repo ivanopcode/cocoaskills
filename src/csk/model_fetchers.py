@@ -41,6 +41,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -58,12 +59,13 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import unicodedata
 import urllib.parse
 
-import httpcore
-import httpx
+if TYPE_CHECKING:
+    import httpcore
+    import httpx
 
 from . import config, gateway_config, gateway_connect, identifiers, transactions
 from .gateway_keychain import jcs_canonicalize
@@ -1509,91 +1511,114 @@ def _prepare_staged_target(staging_dir: Path, rel_path: str) -> Path:
     return target
 
 
-class _PinnedIpNetworkBackend(httpcore.SyncBackend):
-    """Custom ``httpcore`` network backend dialing ONLY vetted public IP addresses.
+@functools.lru_cache(maxsize=1)
+def _pinned_ip_classes() -> tuple[type[Any], type[Any]]:
+    """Return the pinned-IP network backend and transport classes.
 
-    Preserves the original hostname for TLS SNI certificate validation and HTTP
-    ``Host`` headers while preventing DNS-rebinding SSRF between
-    ``validate_remote_url()`` and TCP connect.
+    Both classes subclass httpcore and httpx types. Defining them on first use
+    keeps those third-party packages out of every process that only imports
+    csk, such as the go-v1 build worker, whose trusted code base admits the
+    standard library and the csk package alone.
     """
+    import httpcore
+    import httpx
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._pinned: dict[tuple[str, int], tuple[str, ...]] = {}
+    class _PinnedIpNetworkBackend(httpcore.SyncBackend):
+        """Custom ``httpcore`` network backend dialing ONLY vetted public IP addresses.
 
-    def set_hop(self, host: str, port: int, resolved_ips: Sequence[str]) -> None:
-        norm_host = host.lower().rstrip(".")
-        self._pinned = {(norm_host, port): tuple(resolved_ips)}
+        Preserves the original hostname for TLS SNI certificate validation and HTTP
+        ``Host`` headers while preventing DNS-rebinding SSRF between
+        ``validate_remote_url()`` and TCP connect.
+        """
 
-    def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options: Iterable[Any] | None = None,
-    ) -> httpcore.NetworkStream:
-        norm_host = host.lower().rstrip(".")
-        ips = self._pinned.get((norm_host, port))
-        if not ips:
-            raise ModelFetcherError(
-                "model_fetcher_ssrf_blocked",
-                f"refusing unvetted TCP connection to {host!r}:{port}",
-            )
-        last_exc: Exception | None = None
-        for ip_str in ips:
-            if gateway_connect.is_ssrf_blocked_ip(ip_str):
+        def __init__(self) -> None:
+            super().__init__()
+            self._pinned: dict[tuple[str, int], tuple[str, ...]] = {}
+
+        def set_hop(self, host: str, port: int, resolved_ips: Sequence[str]) -> None:
+            norm_host = host.lower().rstrip(".")
+            self._pinned = {(norm_host, port): tuple(resolved_ips)}
+
+        def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Iterable[Any] | None = None,
+        ) -> httpcore.NetworkStream:
+            norm_host = host.lower().rstrip(".")
+            ips = self._pinned.get((norm_host, port))
+            if not ips:
                 raise ModelFetcherError(
                     "model_fetcher_ssrf_blocked",
-                    f"refusing TCP connection to blocked IP {ip_str!r} for {host!r}",
+                    f"refusing unvetted TCP connection to {host!r}:{port}",
                 )
-            try:
-                stream = super().connect_tcp(
-                    ip_str,
-                    port,
-                    timeout=timeout,
-                    local_address=local_address,
-                    socket_options=socket_options,
-                )
-            except Exception as exc:
-                last_exc = exc
-                continue
-            server_addr = stream.get_extra_info("server_addr")
-            peer_ip: str | None = None
-            if isinstance(server_addr, tuple) and server_addr and isinstance(server_addr[0], str):
-                peer_ip = server_addr[0].split("%", 1)[0]
-            if peer_ip is None or gateway_connect.is_ssrf_blocked_ip(peer_ip):
+            last_exc: Exception | None = None
+            for ip_str in ips:
+                if gateway_connect.is_ssrf_blocked_ip(ip_str):
+                    raise ModelFetcherError(
+                        "model_fetcher_ssrf_blocked",
+                        f"refusing TCP connection to blocked IP {ip_str!r} for {host!r}",
+                    )
                 try:
-                    stream.close()
-                except Exception:
-                    pass
-                raise ModelFetcherError(
-                    "model_fetcher_ssrf_blocked",
-                    f"connected peer address {server_addr!r} for {host!r} is blocked by anti-SSRF policy",
-                )
-            return stream
-        if last_exc is not None:
-            raise last_exc
-        raise ModelFetcherError(
-            "model_fetcher_network_error",
-            f"unable to connect to any vetted IP for {host!r}:{port}",
-        )
+                    stream = super().connect_tcp(
+                        ip_str,
+                        port,
+                        timeout=timeout,
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+                server_addr = stream.get_extra_info("server_addr")
+                peer_ip: str | None = None
+                if isinstance(server_addr, tuple) and server_addr and isinstance(server_addr[0], str):
+                    peer_ip = server_addr[0].split("%", 1)[0]
+                if peer_ip is None or gateway_connect.is_ssrf_blocked_ip(peer_ip):
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                    raise ModelFetcherError(
+                        "model_fetcher_ssrf_blocked",
+                        f"connected peer address {server_addr!r} for {host!r} is blocked by anti-SSRF policy",
+                    )
+                return stream
+            if last_exc is not None:
+                raise last_exc
+            raise ModelFetcherError(
+                "model_fetcher_network_error",
+                f"unable to connect to any vetted IP for {host!r}:{port}",
+            )
 
 
-class _PinnedIpHTTPTransport(httpx.HTTPTransport):
-    """``httpx.HTTPTransport`` backed by ``_PinnedIpNetworkBackend`` (zero keepalive reuse)."""
+    class _PinnedIpHTTPTransport(httpx.HTTPTransport):
+        """``httpx.HTTPTransport`` backed by ``_PinnedIpNetworkBackend`` (zero keepalive reuse)."""
 
-    def __init__(self, *, verify: Any, network_backend: httpcore.NetworkBackend) -> None:
-        super().__init__(verify=verify, trust_env=False, http1=True, http2=False)
-        ssl_context = httpx.create_ssl_context(verify=verify, trust_env=False)
-        self._pool.close()
-        self._pool = httpcore.ConnectionPool(
-            ssl_context=ssl_context,
-            max_keepalive_connections=0,
-            http1=True,
-            http2=False,
-            network_backend=network_backend,
-        )
+        def __init__(self, *, verify: Any, network_backend: httpcore.NetworkBackend) -> None:
+            super().__init__(verify=verify, trust_env=False, http1=True, http2=False)
+            ssl_context = httpx.create_ssl_context(verify=verify, trust_env=False)
+            self._pool.close()
+            self._pool = httpcore.ConnectionPool(
+                ssl_context=ssl_context,
+                max_keepalive_connections=0,
+                http1=True,
+                http2=False,
+                network_backend=network_backend,
+            )
+
+    return _PinnedIpNetworkBackend, _PinnedIpHTTPTransport
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve the historical pinned-IP class names on first access."""
+    if name == "_PinnedIpNetworkBackend":
+        return _pinned_ip_classes()[0]
+    if name == "_PinnedIpHTTPTransport":
+        return _pinned_ip_classes()[1]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _verify_response_server_addr(response: httpx.Response) -> None:
@@ -1623,6 +1648,7 @@ def _stream_http_file(
     strip_auth_on_cross_origin: bool = True,
 ) -> None:
     """Download one HTTPS file with pinned-IP dialing, manual redirect checks, anti-SSRF, and Range resume."""
+    import httpx
     parsed_initial, initial_ips = validate_remote_url(initial_url, policy=policy, dns_resolver=dns_resolver)
     initial_origin = _url_origin(parsed_initial)
 
@@ -1638,13 +1664,14 @@ def _stream_http_file(
         except OSError:
             resume_offset = 0
 
-    pinned_backend: _PinnedIpNetworkBackend | None = None
+    pinned_backend: Any = None
     active_transport: httpx.BaseTransport
     if transport is None:
         ssl_ctx = gateway_config.build_gateway_ssl_context(ca_bundle_path=policy.ca_bundle_path)
-        pinned_backend = _PinnedIpNetworkBackend()
+        backend_class, transport_class = _pinned_ip_classes()
+        pinned_backend = backend_class()
         pinned_backend.set_hop(initial_origin[1], initial_origin[2], initial_ips)
-        active_transport = _PinnedIpHTTPTransport(verify=ssl_ctx, network_backend=pinned_backend)
+        active_transport = transport_class(verify=ssl_ctx, network_backend=pinned_backend)
     else:
         active_transport = transport
 

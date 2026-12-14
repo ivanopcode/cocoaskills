@@ -25,11 +25,12 @@ import re
 import secrets
 import ssl
 import stat
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 import urllib.parse
 
-import h11
-import httpx
+if TYPE_CHECKING:
+    import h11
+    import httpx
 
 from . import gateway_auth, gateway_config, gateway_keychain
 
@@ -106,6 +107,7 @@ def build_upstream_async_client(
     - ``https://`` upstream proxies keep the gateway ``ssl_context`` (truststore +
       ``ca_bundle_path``) for the proxy TLS handshake as well.
     """
+    import httpx
     if transport is not None:
         return httpx.AsyncClient(
             trust_env=False,
@@ -1054,6 +1056,7 @@ class ReverseProxyServer:
                 task.cancel()
 
     async def start(self) -> None:
+        import httpx
         if self._server is not None:
             return
         timeout = httpx.Timeout(
@@ -1428,6 +1431,7 @@ class ReverseProxyServer:
         conn: h11.Connection,
         reader: asyncio.StreamReader,
     ) -> AsyncIterator[bytes]:
+        import h11
         while True:
             event = conn.next_event()
             if isinstance(event, h11.Data):
@@ -1532,6 +1536,8 @@ class ReverseProxyServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        import h11
+        import httpx
         try:
             # Stage 1: bounded 64 KiB raw pre-scan BEFORE h11.
             header_block, full_buf = await self._read_bounded_request_head(reader)

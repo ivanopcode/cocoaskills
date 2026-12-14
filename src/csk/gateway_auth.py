@@ -33,9 +33,10 @@ import stat
 import sys
 import threading
 import time
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from . import identifiers, locking, protocol_json
 from .gateway_config import (
@@ -444,6 +445,7 @@ def _build_gateway_async_client(
     proxy_url: str | None = None,
     timeout_seconds: float = 15.0,
 ) -> httpx.AsyncClient:
+    import httpx
     ssl_ctx = build_gateway_ssl_context(gateway.ca_bundle_path)
     effective_proxy = proxy_url if proxy_url is not None else gateway.upstream_proxy
     proxy_arg = build_httpx_proxy(effective_proxy, ssl_ctx)
@@ -506,6 +508,7 @@ async def verify_health_probe(
     Redirects are strictly disabled (3xx with ``Location`` raises ``gateway_redirect_refused``).
     Uses ``truststore`` + ``ca_bundle_path`` when creating its own ``httpx.AsyncClient``.
     """
+    import httpx
     probe = gateway.health_probe
     if probe is None:
         return HealthProbeResult(ok=True, skipped=True, detail="no health_probe configured")
@@ -587,6 +590,7 @@ async def _resolve_oauth_endpoints(
     client: httpx.AsyncClient,
 ) -> tuple[str, str]:
     """Resolve ``(device_authorization_endpoint, token_endpoint)`` from config or OIDC discovery."""
+    import httpx
     dev_ep = gateway.auth.device_authorization_endpoint
     tok_ep = gateway.auth.token_endpoint
     if dev_ep and tok_ep:
@@ -699,6 +703,7 @@ async def login_device_flow(
     flow. When committing under ``GatewayLock``, if any concurrent logout or newer login
     advanced ``.epoch``, the commit is REFUSED with ``gateway_epoch_changed``.
     """
+    import httpx
     if gateway.auth.mode != "oauth_device":
         raise GatewayAuthError(
             "gateway_config_invalid",
@@ -1482,6 +1487,7 @@ class GatewayTokenManager:
         current_epoch: GatewayEpochState,
     ) -> str:
         """Perform IdP refresh HTTP I/O OUTSIDE ``GatewayLock``, then re-acquire lock to commit."""
+        import httpx
         assert disk_secret.refresh_token is not None
         captured_login_gen = current_epoch.login_generation
         captured_refresh_token = disk_secret.refresh_token
