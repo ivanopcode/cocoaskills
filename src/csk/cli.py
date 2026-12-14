@@ -25,6 +25,7 @@ from . import (
     audit_registry,
     build_https,
     build_ssh,
+    catalog,
     config,
     closure,
     completion,
@@ -33,6 +34,7 @@ from . import (
     dev_substitutions,
     dispatch,
     doctor,
+    gateway_cli,
     gc,
     git_admission,
     git_ops,
@@ -42,6 +44,7 @@ from . import (
     hook_trust,
     identifiers,
     installer,
+    local_models,
     mcp_declarations,
     mcp_command_resolution,
     mcp_project,
@@ -94,12 +97,14 @@ _RESERVED_PROJECT_ALIASES = frozenset(
         "audit",
         "bootstrap",
         "cache",
+        "catalog",
         "check",
         "completion",
         "config",
         "dispatch",
         "doctor",
         "env",
+        "gateway",
         "gc",
         "global",
         "hook",
@@ -108,6 +113,7 @@ _RESERVED_PROJECT_ALIASES = frozenset(
         "init",
         "install",
         "list",
+        "local-model",
         "mail-mcp",
         "mcp",
         "profile",
@@ -149,6 +155,7 @@ _STATIC_USAGE_MESSAGES = frozenset(
         _TOKEN_REFUSED_HTTPS_MESSAGE,
         _TOKEN_SOURCE_MESSAGE,
         _TOKEN_ENV_MESSAGE,
+        gateway_cli.GATEWAY_SECRET_FLAG_REFUSED_MESSAGE,
     }
 )
 
@@ -287,6 +294,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return _main(argv)
         except Exception as exc:
+            from .gateway_connect import ConnectRelayError
+            from .gateway_proxy import GatewayProxyError
+            from .gateway_sidecar import GatewaySidecarError
+
+            if isinstance(exc, (GatewaySidecarError, ConnectRelayError, GatewayProxyError)):
+                exit_code, default_code = classify_exception(exc)
+                print(format_error_line(exc, default_code), file=sys.stderr)
+                return exit_code
             # Report before redirect_stdout/stderr restore the original streams.
             # Source-controlled newlines belong to exception data, not layout.
             print(exception_text(exc), file=sys.stderr)
@@ -377,6 +392,10 @@ def _main(argv: list[str] | None = None) -> int:
     if not args.command:
         parser.print_help()
         return EXIT_OK
+    from .gateway_connect import ConnectRelayError
+    from .gateway_proxy import GatewayProxyError
+    from .gateway_sidecar import GatewaySidecarError
+
     try:
         from .skillfile_deprecations import command_warnings
         with command_warnings():
@@ -398,6 +417,9 @@ def _main(argv: list[str] | None = None) -> int:
         AuditBackendError,
         git_ops.GitError,
         transactions.TransactionError,
+        GatewaySidecarError,
+        ConnectRelayError,
+        GatewayProxyError,
         FileNotFoundError,
         OSError,
         ValueError,
@@ -433,11 +455,14 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     del draft
     epilog = (
         "Primary commands:\n"
-        "  csk project <cmd>      init, add, install, update, status, remove, trust, resolve\n"
+        "  csk project <cmd>      init, add, set, install, update, status, remove, trust, resolve\n"
         "  csk profile <cmd>      install, update, rollback, list, status, remove, exec, compose\n"
         "  csk config <cmd>       get, set, unset, effective, show, build-ssh, build-https\n"
         "  csk env <cmd>          status, materialize, repair\n"
         "  csk run [target]       launch a managed harness (--harness claude|codex|...)\n"
+        "  csk gateway <cmd>      add, list, show, alias, sync, remove, login, logout, status\n"
+        "  csk catalog <cmd>      add, list, show, update, remove\n"
+        "  csk local-model <cmd>  search, recommend, install, add, list, show, start, stop, status, remove\n"
         "  csk skill check <dir>  validate one skill directory\n"
         "  csk audit [target]     run deterministic security audit\n"
         "  csk doctor             read-only machine health summary\n"
@@ -539,6 +564,9 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     register_profile(sub)
     register_env(sub)
     register_run(sub)
+    gateway_cli.register_gateway(sub)
+    catalog.register_catalog(sub)
+    local_models.register_local_model(sub)
     sub.add_parser(
         "agents",
         help="Show overview of managed agent commands (compatibility alias).",
@@ -559,7 +587,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     add_parser.add_argument("name")
     add_parser.add_argument("--git", help="git clone URL")
     add_parser.add_argument("--source", help="local source directory under skills_root")
-    add_refs = add_parser.add_mutually_exclusive_group(required=True)
+    add_refs = add_parser.add_mutually_exclusive_group(required=False)
     add_refs.add_argument("--tag")
     add_refs.add_argument("--branch")
     add_refs.add_argument("--revision")
@@ -576,7 +604,7 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
     hybrid_add = hybrid_sub.add_parser("add", help="add or replace a hybrid skill declaration")
     hybrid_add.add_argument("name")
     hybrid_add.add_argument("--git", help="git clone URL")
-    hybrid_refs = hybrid_add.add_mutually_exclusive_group(required=True)
+    hybrid_refs = hybrid_add.add_mutually_exclusive_group(required=False)
     hybrid_refs.add_argument("--tag")
     hybrid_refs.add_argument("--branch")
     hybrid_refs.add_argument("--revision")
@@ -636,6 +664,32 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
         help="Remove a registered project from global config without deleting checkout files.",
     )
     project_remove.add_argument("alias", help="registered project alias")
+    project_set = project_sub.add_parser(
+        "set",
+        help="Update machine-local profile, harness, or model-route bindings for a registered project.",
+    )
+    project_set.add_argument("alias", help="registered project alias")
+    project_set.add_argument(
+        "--profile",
+        default=None,
+        help="default profile name for this project, or 'inherit' to clear",
+    )
+    project_set.add_argument(
+        "--harness",
+        default=None,
+        help="default harness for this project, or 'inherit' to clear",
+    )
+    project_route = project_set.add_mutually_exclusive_group()
+    project_route.add_argument(
+        "--gateway",
+        default=None,
+        help="gateway name, 'direct', or 'inherit' to clear",
+    )
+    project_route.add_argument(
+        "--backend",
+        default=None,
+        help="local model backend 'local:<id>', or 'inherit' to clear",
+    )
     project_trust = project_sub.add_parser(
         "trust",
         help="Manage workspace trust grants for project paths.",
@@ -985,6 +1039,25 @@ def _add_skill(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
         ),
     )
     check.add_argument("--json", action="store_true", dest="json_output", help="print machine-readable issues")
+    skill_add = skill_sub.add_parser(
+        "add",
+        help="Add a skill declaration (supporting <catalog>/<skill> short names).",
+    )
+    skill_add.add_argument("name", help="skill name or <catalog>/<skill> short name")
+    skill_add.add_argument("--git", help="git clone URL")
+    skill_add.add_argument("--source", help="local source directory under skills_root")
+    skill_refs = skill_add.add_mutually_exclusive_group(required=False)
+    skill_refs.add_argument("--tag")
+    skill_refs.add_argument("--branch")
+    skill_refs.add_argument("--revision")
+    skill_scope = skill_add.add_mutually_exclusive_group(required=False)
+    skill_scope.add_argument("--project", help="project alias, '.', or path (default: current project)")
+    skill_scope.add_argument(
+        "--global",
+        dest="global_scope",
+        action="store_true",
+        help="add to ~/.cocoaskills/global/Skillfile.json instead of the current project",
+    )
 
 
 def _add_install(
@@ -1220,7 +1293,7 @@ def _add_global(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     add.add_argument("name")
     add.add_argument("--git", help="git clone URL")
     add.add_argument("--source", help="local source directory name under skills_root")
-    refs = add.add_mutually_exclusive_group(required=True)
+    refs = add.add_mutually_exclusive_group(required=False)
     refs.add_argument("--tag")
     refs.add_argument("--branch")
     refs.add_argument("--revision")
@@ -1383,6 +1456,12 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command in {"agents", "profile", "env", "run"}:
         from . import agent_cli
         return agent_cli.dispatch_parsed(args)
+    if args.command == "gateway":
+        return gateway_cli.dispatch_gateway(args)
+    if args.command == "catalog":
+        return catalog.dispatch_catalog(args)
+    if args.command == "local-model":
+        return local_models.dispatch_local_model(args)
     if args.command == "doctor":
         report, exit_code = doctor.collect_doctor_report(include_all=bool(getattr(args, "all", False)))
         if getattr(args, "json", False):
@@ -1473,6 +1552,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _cmd_project_add(args.alias, Path(args.path))
     if args.command == "project" and args.project_command == "remove":
         return _cmd_project_remove(args.alias)
+    if args.command == "project" and args.project_command == "set":
+        return _cmd_project_set(args)
     if args.command == "project" and args.project_command == "trust":
         from . import agent_env
         args.env_action = "trust"
@@ -1504,6 +1585,40 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _cmd_audit(args)
     if args.command == "skill" and args.skill_command == "check":
         return _cmd_skill_check(args)
+    if args.command == "skill" and args.skill_command == "add":
+        cfg = config.load_config()
+        skill_name, ref_kind, ref, git_url, source_dir = _resolve_skill_add_inputs(cfg, args, allow_source=True)
+        if getattr(args, "global_scope", False):
+            csk_home = cfg.path.parent
+            with GlobalLock(csk_home):
+                config.ensure_config_file(cfg)
+                global_install.add_decl(
+                    csk_home,
+                    name=skill_name,
+                    ref_kind=ref_kind,
+                    ref=ref,
+                    git=git_url,
+                    source=source_dir,
+                    default_agents=cfg.default_agents,
+                )
+            print(f"Added global skill {terminal_text(skill_name)}: {terminal_text(ref_kind)} {terminal_text(ref)}")
+            return EXIT_OK
+        project_root = _resolve_project_root(cfg, getattr(args, "project", None))
+        with ProjectLock(cfg.path.parent, project_root):
+            manifest.add_skill_decl(
+                project_root,
+                name=skill_name,
+                ref_kind=ref_kind,
+                ref=ref,
+                git=git_url,
+                source=source_dir,
+            )
+            print(
+                f"Added skill {terminal_text(skill_name)}: {terminal_text(ref_kind)} {terminal_text(ref)} "
+                f"({terminal_text(project_root / 'Skillfile.json')})"
+            )
+        print("Run 'csk install' to apply.")
+        return EXIT_OK
 
     cfg = config.load_config()
     if args.command in {"install", "update", "upgrade"}:
@@ -1564,16 +1679,18 @@ def _dispatch(args: argparse.Namespace) -> int:
         apply_command = "install"
         with ProjectLock(cfg.path.parent, project_root):
             if args.command == "add":
-                ref_kind, ref = _global_ref_from_args(args)
+                skill_name, ref_kind, ref, git_url, source_dir = _resolve_skill_add_inputs(
+                    cfg, args, allow_source=True
+                )
                 manifest.add_skill_decl(
                     project_root,
-                    name=args.name,
+                    name=skill_name,
                     ref_kind=ref_kind,
                     ref=ref,
-                    git=args.git,
-                    source=args.source,
+                    git=git_url,
+                    source=source_dir,
                 )
-                print(f"Added skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)} ({terminal_text(project_root / 'Skillfile.json')})")
+                print(f"Added skill {terminal_text(skill_name)}: {terminal_text(ref_kind)} {terminal_text(ref)} ({terminal_text(project_root / 'Skillfile.json')})")
             else:
                 updated_manifest = manifest.remove_skill_decl(project_root, args.name)
                 if updated_manifest.schema_version in (2, 3):
@@ -1663,19 +1780,21 @@ def _dispatch_global(args: argparse.Namespace) -> int:
         print(f"Initialized global CocoaSkills at {terminal_text(path.parent)}")
         return EXIT_OK
     if args.global_command == "add":
-        ref_kind, ref = _global_ref_from_args(args)
+        skill_name, ref_kind, ref, git_url, source_dir = _resolve_skill_add_inputs(
+            cfg, args, allow_source=True
+        )
         with GlobalLock(csk_home):
             config.ensure_config_file(cfg)
             global_install.add_decl(
                 csk_home,
-                name=args.name,
+                name=skill_name,
                 ref_kind=ref_kind,
                 ref=ref,
-                git=args.git,
-                source=args.source,
+                git=git_url,
+                source=source_dir,
                 default_agents=cfg.default_agents,
             )
-        print(f"Added global skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)}")
+        print(f"Added global skill {terminal_text(skill_name)}: {terminal_text(ref_kind)} {terminal_text(ref)}")
         return EXIT_OK
     if args.global_command == "remove":
         with GlobalLock(csk_home):
@@ -1731,24 +1850,72 @@ def _global_ref_from_args(args: argparse.Namespace) -> tuple[str, str]:
         value = getattr(args, ref_kind, None)
         if value:
             return ref_kind, value
-    raise ValueError("global add requires one of --tag, --branch, or --revision")
+    raise ValueError("usage: one of --tag, --branch, or --revision is required")
+
+
+def _optional_ref_from_args(args: argparse.Namespace) -> tuple[str, str] | None:
+    for ref_kind in ("tag", "branch", "revision"):
+        value = getattr(args, ref_kind, None)
+        if value:
+            return ref_kind, value
+    return None
+
+
+def _resolve_skill_add_inputs(
+    cfg: config.GlobalConfig,
+    args: argparse.Namespace,
+    *,
+    allow_source: bool,
+) -> tuple[str, str, str, str | None, str | None]:
+    raw_name = args.name
+    raw_git = getattr(args, "git", None)
+    raw_source = getattr(args, "source", None) if allow_source else None
+    if catalog.looks_like_catalog_ref(raw_name, cfg):
+        if raw_git is not None or raw_source is not None:
+            raise ValueError(
+                "invalid_argument: cannot combine a <catalog>/<entry> skill reference with --git or --source"
+            )
+        resolved = catalog.resolve_catalog_entry(cfg, cfg.path.parent, raw_name, kind="skill")
+        entry = resolved.entry
+        assert isinstance(entry, catalog.CatalogSkillEntry)
+        if entry.directory is not None and entry.directory != ".":
+            raise catalog.CatalogError(
+                "catalog_entry_unsupported",
+                f"catalog skill {resolved.ref!r} declares subdirectory {entry.directory!r}, "
+                "which Skillfile schema 1 add commands cannot preserve; reference it via a profile or Skillfile v2+",
+            )
+        override_ref = _optional_ref_from_args(args)
+        if override_ref is not None:
+            ref_kind, ref_val = override_ref
+        else:
+            ref_kind, ref_val = entry.default_ref()
+        if not allow_source and entry.git is None:
+            raise ValueError(
+                f"invalid_argument: catalog skill {resolved.ref!r} has no git URL for hybrid add"
+            )
+        return entry.name, ref_kind, ref_val, entry.git, (entry.source if allow_source else None)
+
+    ref_kind, ref_val = _global_ref_from_args(args)
+    return raw_name, ref_kind, ref_val, raw_git, raw_source
 
 
 def _cmd_hybrid(cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     csk_home = cfg.path.parent
     if args.hybrid_command == "add":
-        ref_kind, ref = _global_ref_from_args(args)
+        skill_name, ref_kind, ref, git_url, _ = _resolve_skill_add_inputs(
+            cfg, args, allow_source=False
+        )
         with GlobalLock(csk_home):
             config.ensure_config_file(cfg)
             hybrid.add_hybrid_decl(
                 csk_home,
-                name=args.name,
+                name=skill_name,
                 ref_kind=ref_kind,
                 ref=ref,
-                git=args.git,
+                git=git_url,
                 targets=list(args.target),
             )
-        print(f"Added hybrid skill {terminal_text(args.name)}: {terminal_text(ref_kind)} {terminal_text(ref)} -> {terminal_text(', '.join(args.target))}")
+        print(f"Added hybrid skill {terminal_text(skill_name)}: {terminal_text(ref_kind)} {terminal_text(ref)} -> {terminal_text(', '.join(args.target))}")
         print("Apply with 'csk install' in a targeted project.")
         return EXIT_OK
     if args.hybrid_command == "remove":
@@ -2321,6 +2488,107 @@ def _cmd_project_remove(alias: str) -> int:
     with GlobalLock(cfg.path.parent):
         config.save_config(updated)
     print(f"Removed project {terminal_text(alias)}")
+    return EXIT_OK
+
+
+def _cmd_project_set(args: argparse.Namespace) -> int:
+    from copy import deepcopy
+    from . import agent_config, launch_defaults
+
+    alias: str = args.alias
+    profile_arg: str | None = args.profile
+    harness_arg: str | None = args.harness
+    gateway_arg: str | None = args.gateway
+    backend_arg: str | None = args.backend
+    if profile_arg is None and harness_arg is None and gateway_arg is None and backend_arg is None:
+        raise ValueError(
+            "usage: project set requires at least one of --profile, --harness, --gateway, or --backend"
+        )
+
+    new_profile: str | None = None
+    if profile_arg is not None and profile_arg != "inherit":
+        if not identifiers.is_valid_identifier(profile_arg):
+            raise ValueError("project_binding_invalid: --profile must be a portable identifier or 'inherit'")
+        new_profile = profile_arg
+
+    new_harness: str | None = None
+    if harness_arg is not None and harness_arg != "inherit":
+        new_harness = launch_defaults.normalize_harness_id(harness_arg)
+
+    new_gateway: str | None = None
+    if gateway_arg is not None and gateway_arg != "inherit":
+        if gateway_arg != "direct" and not identifiers.is_valid_identifier(gateway_arg):
+            raise ValueError("project_binding_invalid: --gateway must be a portable identifier, 'direct', or 'inherit'")
+        new_gateway = gateway_arg
+
+    new_backend: str | None = None
+    if backend_arg is not None and backend_arg != "inherit":
+        if (
+            not backend_arg.startswith("local:")
+            or not identifiers.is_valid_identifier(backend_arg.removeprefix("local:"))
+        ):
+            raise ValueError("project_binding_invalid: --backend must match 'local:<id>' or 'inherit'")
+        new_backend = backend_arg
+
+    path = config.config_path()
+    config_cmd._check_path_safe(path)
+
+    def _build_project_set_doc() -> tuple[bytes, int, dict[str, Any]]:
+        existing_raw = config_cmd._read_raw_bytes(path)
+        if existing_raw is None:
+            raise ValueError(f"project_unknown: Unknown project alias: {terminal_text(alias)}")
+        existing = protocol_json.loads(existing_raw)
+        if not isinstance(existing, dict):
+            raise config.ConfigError(f"Global config must be a JSON object: {terminal_text(path)}")
+        document = deepcopy(existing)
+        projects_raw = document.get("projects")
+        if not isinstance(projects_raw, dict) or alias not in projects_raw:
+            raise ValueError(f"project_unknown: Unknown project alias: {terminal_text(alias)}")
+        entry = projects_raw[alias]
+        if not isinstance(entry, dict):
+            raise config.ConfigError(f"Project {terminal_text(alias)!r} config must be an object")
+        previous_schema = int(document.get("schema_version", 1))
+        if profile_arg is not None:
+            if new_profile is None:
+                entry.pop("default_profile", None)
+            else:
+                entry["default_profile"] = new_profile
+        if harness_arg is not None:
+            if new_harness is None:
+                entry.pop("default_harness", None)
+            else:
+                entry["default_harness"] = new_harness
+        if gateway_arg is not None:
+            if new_gateway is None:
+                entry.pop("gateway", None)
+            else:
+                entry["gateway"] = new_gateway
+                entry.pop("backend", None)
+        if backend_arg is not None:
+            if new_backend is None:
+                entry.pop("backend", None)
+            else:
+                entry["backend"] = new_backend
+                entry.pop("gateway", None)
+        has_v10_binding = any(
+            k in entry for k in ("default_profile", "default_harness", "gateway", "backend")
+        )
+        if has_v10_binding:
+            document["schema_version"] = max(previous_schema, 10)
+        config.parse_config(document, path)
+        config.validate_effective_config(document, path, quiet=True)
+        return existing_raw, previous_schema, document
+
+    # Pre-validate before taking GlobalLock so refused calls create no .lock.
+    _build_project_set_doc()
+    with GlobalLock(path.parent):
+        config_cmd._check_path_safe(path)
+        existing_raw, previous_schema, document = _build_project_set_doc()
+        new_schema = int(document.get("schema_version", 1))
+        if new_schema > previous_schema:
+            agent_config._backup(path, existing_raw, previous_schema=previous_schema)
+        config._write_json_atomic(path, document)
+    print(f"Updated project {terminal_text(alias)}")
     return EXIT_OK
 
 

@@ -10,7 +10,7 @@ import pytest
 from csk import cli, snapshot_retention
 from csk.terminal import TerminalWriter, shell_word, terminal_document, terminal_text
 from test_terminal_build_ssh import doctor_operation, FIELDS, VALUES
-from terminal_agent_env_support import ENV_COVERAGE
+from terminal_agent_env_support import ENV_COVERAGE, custody_case
 from terminal_agent_profiles_support import PROFILE_COVERAGE
 from terminal_station_support import STATION_COVERAGE
 
@@ -219,6 +219,12 @@ def _v0250_cli_operation(cmd, tmp_path, monkeypatch, capsys, field, value):
             captured = capsys.readouterr()
             assert terminal_text(value) in captured.err and not captured.out
             return terminal_document(captured.err) == captured.err
+        if op == "set":
+            assert cli.main(["project", "set", value, "--profile", "dev"]) == 2
+            captured = capsys.readouterr()
+            assert terminal_text(value) in captured.err and not captured.out
+            assert "\nremediation: FORGED" not in captured.err
+            return terminal_document(captured.err) == captured.err
         target = tmp_path / ("proj-" + value)
         argv = ["project", op] if op == "update" else ["project", op, str(target)]
         if op == "update":
@@ -232,6 +238,157 @@ def _v0250_cli_operation(cmd, tmp_path, monkeypatch, capsys, field, value):
         assert terminal_document(captured.out + captured.err) == captured.out + captured.err
         assert "\nremediation: FORGED" not in captured.out + captured.err
         return code in (0, 1, 2, 3, 5)
+    if cmd[0] == "gateway":
+        op = cmd[1]
+        if op == "add":
+            argv = ["gateway", "add", value, "--url", "https://gateway.corp.example", "--auth-mode", "none"]
+        elif op == "list":
+            (home / "config.json").write_text(json.dumps({
+                "schema_version": 10,
+                "skills_root": str(tmp_path / "skills"),
+                "projects": {},
+                "network": {
+                    "gateways": {
+                        "corp": {
+                            "url": "https://gateway.corp.example",
+                            "auth": {"mode": "none"},
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            epoch_dir = home / "state" / "gateways"
+            epoch_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (epoch_dir / "corp.epoch").write_text(json.dumps({
+                "schema_version": 1,
+                "gateway_id": "corp",
+                "slot_key": "a" * 64,
+                "epoch": 1,
+                "login_generation": 1,
+                "revoked": False,
+                "updated_at": "2026-12-11T00:00:00Z",
+                "logged_in_at": "2026-12-11T00:00:00Z",
+                "expires_at": None,
+                "storage_tier": "tier-" + value,
+            }), encoding="utf-8")
+            (epoch_dir / "corp.epoch").chmod(0o600)
+            argv = ["gateway", "list"]
+        elif op == "alias":
+            argv = ["gateway", "alias", value, "corp"]
+        elif op in {"show", "sync", "remove", "login", "logout", "status"}:
+            argv = ["gateway", op, value]
+        else:
+            return False
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert terminal_document(combined) == combined
+        assert "\nremediation: FORGED" not in combined
+        return code in (0, 2, 3)
+    if cmd[0] == "catalog":
+        op = cmd[1]
+        if op == "add":
+            argv = ["catalog", "add", value, str(tmp_path / "missing-catalog-repo")]
+        elif op == "list":
+            (home / "config.json").write_text(json.dumps({
+                "schema_version": 10,
+                "skills_root": str(tmp_path / "skills"),
+                "projects": {},
+                "catalogs": {
+                    "corp": {
+                        "url": "https://git.corp.example/catalog.git",
+                        "allow_gateway_templates": False,
+                        "commit": "a" * 40,
+                    }
+                },
+            }), encoding="utf-8")
+            cdir = home / "catalogs" / "corp"
+            cdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (cdir / "catalog.json").write_text(json.dumps({
+                "schema_version": 1,
+                "id": "corp",
+                "description": "Catalog " + value,
+                "profiles": {},
+            }), encoding="utf-8")
+            (cdir / "catalog.json").chmod(0o600)
+            argv = ["catalog", "list"]
+        elif op in {"show", "update", "remove"}:
+            argv = ["catalog", op, value]
+        else:
+            return False
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert terminal_document(combined) == combined
+        assert "\nremediation: FORGED" not in combined
+        return code in (0, 1, 2, 3)
+    if cmd[0] == "local-model":
+        op = cmd[1]
+        if op == "search":
+            (home / "config.json").write_text(json.dumps({
+                "schema_version": 10,
+                "skills_root": str(tmp_path / "skills"),
+                "projects": {},
+                "catalogs": {
+                    "corp": {
+                        "url": "https://git.corp.example/catalog.git",
+                        "allow_gateway_templates": False,
+                        "commit": "a" * 40,
+                    }
+                },
+            }), encoding="utf-8")
+            cdir = home / "catalogs" / "corp"
+            cdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (cdir / "catalog.json").write_text(json.dumps({
+                "schema_version": 1,
+                "id": "corp",
+                "models": {
+                    "qwen-coder": {
+                        "family": "qwen",
+                        "description": "Model " + value,
+                        "engines": ["llama.cpp"],
+                    }
+                },
+            }), encoding="utf-8")
+            (cdir / "catalog.json").chmod(0o600)
+            argv = ["local-model", "search", "qwen"]
+        elif op == "recommend":
+            argv = ["local-model", "recommend", "corp/" + value]
+        elif op == "install":
+            argv = ["local-model", "install", "corp/" + value]
+        elif op == "add":
+            argv = ["local-model", "add", value, "--engine", "llama.cpp", "--attached-url", "http://127.0.0.1:18080"]
+        elif op == "list":
+            lm_path = home / "local-models.json"
+            lm_path.write_text(json.dumps({
+                "schema_version": 1,
+                "models": {
+                    "m-" + value: {
+                        "engine": "llama.cpp",
+                        "lifecycle": "attached",
+                        "attached_endpoint": "http://127.0.0.1:18080",
+                    }
+                },
+            }), encoding="utf-8")
+            lm_path.chmod(0o600)
+            argv = ["local-model", "list"]
+        elif op in {"show", "start", "stop", "status", "remove"}:
+            argv = ["local-model", op, value]
+        else:
+            return False
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert terminal_document(combined) == combined
+        assert "\nremediation: FORGED" not in combined
+        return code in (0, 1, 2, 3)
+    if cmd == ("skill", "add"):
+        argv = ["skill", "add", value, "--git", "https://git.corp.example/skill.git", "--tag", "v1.0.0"]
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert terminal_document(combined) == combined
+        assert "\nremediation: FORGED" not in combined
+        return code in (0, 2, 3)
     return False
 
 
@@ -243,8 +400,13 @@ _V0250_COMMANDS = {
     ("schema", "list"): (_partial(_v0250_cli_operation, ("schema", "list")), ("schema",)),
     ("schema", "show"): (_partial(_v0250_cli_operation, ("schema", "show")), ("schema",)),
     **{("config", op): (_partial(_v0250_cli_operation, ("config", op)), ("key",)) for op in ("get", "set", "unset", "effective")},
-    **{("project", op): (_partial(_v0250_cli_operation, ("project", op)), ("target",)) for op in ("init", "install", "update", "status", "remove")},
+    **{("project", op): (_partial(_v0250_cli_operation, ("project", op)), ("target",)) for op in ("init", "install", "update", "status", "remove", "set")},
     **{("project", "trust", op): (_partial(_v0250_cli_operation, ("project", "trust", op)), ("policy",)) for op in ("add", "list", "remove", "unbind")},
+    **{("gateway", op): (_partial(_v0250_cli_operation, ("gateway", op)), ("gateway",)) for op in ("add", "alias", "list", "login", "logout", "remove", "show", "status", "sync")},
+    **{("env", "login", alias): (_partial(custody_case, ("login", alias)), ("selector",)) for alias in ("agy", "claude", "claude-code", "codex", "codex-cli")},
+    **{("catalog", op): (_partial(_v0250_cli_operation, ("catalog", op)), ("catalog",)) for op in ("add", "list", "remove", "show", "update")},
+    **{("local-model", op): (_partial(_v0250_cli_operation, ("local-model", op)), ("local-model",)) for op in ("add", "install", "list", "recommend", "remove", "search", "show", "start", "status", "stop")},
+    ("skill", "add"): (_partial(_v0250_cli_operation, ("skill", "add")), ("skill",)),
 }
 
 OPERATIONAL_COVERAGE = {

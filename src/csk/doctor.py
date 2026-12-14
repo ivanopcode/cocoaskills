@@ -212,6 +212,143 @@ def collect_doctor_report(*, include_all: bool = False) -> tuple[dict[str, Any],
             "summary": build_ssh.doctor(cfg.build_ssh, None, config_status=None) if include_all else None,
         })
 
+    legacy_claude_env = cfg.extensions.get("claude_env") if cfg is not None else None
+    if isinstance(legacy_claude_env, dict) and legacy_claude_env:
+        checks.append({
+            "name": "legacy_claude_env",
+            "status": "warn",
+            "keys": sorted(legacy_claude_env),
+            "detail": (
+                "deprecated extensions.claude_env is configured; migrate to launch-defaults.json "
+                "(csk config set defaults.launch.claude.env.<KEY> <VAL>)"
+            ),
+        })
+
+    # 8. Configured network gateways (strictly offline, read-only: 0 network, 0 writes)
+    if cfg is not None and (
+        include_all
+        or cfg.network.gateways
+        or cfg.network.gateway is not None
+        or cfg.network.route in {"gateway", "proxy"}
+    ):
+        from . import gateway_config, gateway_keychain
+
+        store = gateway_keychain.GatewayCredentialStore(csk_home, posture=cfg.security_posture)
+        gw_rows: list[dict[str, Any]] = []
+        gw_errors: list[str] = []
+        gw_warnings: list[str] = []
+
+        for gw_id, raw_gw in sorted(cfg.network.gateways.items()):
+            try:
+                prof = gateway_config.parse_gateway_profile(gw_id, raw_gw, posture=cfg.security_posture)
+            except gateway_config.GatewayConfigError as exc:
+                gw_errors.append(f"{gw_id}: {exc}")
+                gw_rows.append({
+                    "id": gw_id,
+                    "config_valid": False,
+                    "config_error": str(exc),
+                })
+                continue
+            meta = store.inspect_metadata_offline(prof, check_backend=False)
+            row: dict[str, Any] = {
+                "id": prof.id,
+                "url": prof.url,
+                "auth_mode": prof.auth.mode,
+                "config_valid": True,
+                "config_error": None,
+                **meta.to_dict(),
+            }
+            if not meta.healthy:
+                gw_errors.append(f"{prof.id}: {meta.issue or 'custody_unhealthy'}")
+            elif prof.auth.mode != "none":
+                if meta.revoked:
+                    gw_warnings.append(f"{prof.id}: revoked (epoch {meta.epoch})")
+                elif not meta.authenticated:
+                    gw_warnings.append(f"{prof.id}: not authenticated")
+                elif meta.expired:
+                    gw_warnings.append(f"{prof.id}: access token expired")
+                elif meta.storage_tier == "tier1_file":
+                    gw_warnings.append(f"{prof.id}: using Tier 1 file credential fallback")
+            gw_rows.append(row)
+
+        if not gw_errors:
+            try:
+                gateway_config.validate_gateway_layer(
+                    cfg.network.gateways,
+                    cfg.network.gateway_aliases,
+                    posture=cfg.security_posture,
+                )
+                gateway_config.resolve_network_route(cfg)
+            except gateway_config.GatewayConfigError as exc:
+                gw_errors.append(str(exc))
+
+        if gw_errors:
+            has_policy_error = True
+            gw_status = "error"
+            gw_detail: str | None = "; ".join(gw_errors)
+        elif gw_warnings:
+            gw_status = "warn"
+            gw_detail = "; ".join(gw_warnings)
+        else:
+            gw_status = "ok"
+            gw_detail = None
+
+        checks.append({
+            "name": "gateways",
+            "status": gw_status,
+            "route": cfg.network.route,
+            "default_gateway": cfg.network.gateway,
+            "gateways": gw_rows,
+            **({"detail": gw_detail} if gw_detail else {}),
+        })
+
+    # 9. Registered catalogs & offline gateway-template drift (0 network, 0 writes)
+    if cfg is not None and (include_all or cfg.catalogs):
+        from . import catalog as catalog_mod
+
+        try:
+            cat_check = catalog_mod.collect_catalog_doctor_summary(cfg, csk_home)
+        except (catalog_mod.CatalogError, OSError, ValueError) as exc:
+            has_policy_error = True
+            checks.append({
+                "name": "catalogs",
+                "status": "error",
+                "count": len(cfg.catalogs),
+                "catalogs": [],
+                "drifted_gateways": [],
+                "detail": str(exc),
+            })
+        else:
+            if cat_check["status"] == "error":
+                has_policy_error = True
+            elif cat_check["status"] == "drift":
+                has_drift = True
+            checks.append(cat_check)
+
+    # 10. Local models registry & offline health (0 network, 0 writes, 0 spawns)
+    if cfg is not None:
+        from . import local_models as local_models_mod
+
+        if include_all or local_models_mod.has_configured_local_models_offline(csk_home, cfg):
+            try:
+                lm_check = local_models_mod.collect_local_models_doctor_summary(cfg, csk_home)
+            except (local_models_mod.LocalModelError, OSError, ValueError) as exc:
+                has_policy_error = True
+                checks.append({
+                    "name": "local_models",
+                    "status": "error",
+                    "allow_local_models": False,
+                    "sensitive_egress": bool(cfg.network.sensitive_egress),
+                    "containment": local_models_mod.TIER1_CONTAINMENT_LABEL,
+                    "count": 0,
+                    "models": [],
+                    "detail": str(exc),
+                })
+            else:
+                if lm_check["status"] == "error":
+                    has_policy_error = True
+                checks.append(lm_check)
+
     exit_code = EXIT_POLICY if has_policy_error else (EXIT_DRIFT if has_drift else EXIT_OK)
     report = {
         "ok": exit_code == EXIT_OK,
@@ -273,4 +410,63 @@ def render_doctor_text(report: dict[str, Any]) -> str:
             if check.get("summary"):
                 for row in str(check["summary"]).splitlines():
                     lines.append("  " + terminal_text(row))
+        elif name == "legacy_claude_env":
+            lines.append(f"[{level}] legacy_claude_env: {terminal_text(detail or '')}")
+        elif name == "gateways":
+            gw_items = check.get("gateways", [])
+            suffix = f" ({terminal_text(detail)})" if detail else ""
+            lines.append(f"[{level}] gateways: {len(gw_items)} configured{suffix}")
+            for item in gw_items:
+                if not item.get("config_valid"):
+                    lines.append(
+                        f"  {terminal_text(item['id'])}: invalid ({terminal_text(item.get('config_error') or '')})"
+                    )
+                else:
+                    state = (
+                        "revoked"
+                        if item.get("revoked")
+                        else (
+                            "expired"
+                            if (item.get("authenticated") and item.get("expired"))
+                            else ("authenticated" if item.get("authenticated") else "unauthenticated")
+                        )
+                    )
+                    lines.append(
+                        f"  {terminal_text(item['id'])}: {state} "
+                        f"(epoch={item.get('epoch', 0)}, tier={terminal_text(item.get('storage_tier', 'unknown'))})"
+                    )
+        elif name == "catalogs":
+            cat_items = check.get("catalogs", [])
+            drifted_gws = check.get("drifted_gateways", [])
+            suffix = f" ({terminal_text(detail)})" if detail else ""
+            lines.append(f"[{level}] catalogs: {len(cat_items)} configured{suffix}")
+            for item in cat_items:
+                tpl_flag = "templates=on" if item.get("allow_gateway_templates") else "templates=off"
+                snap_flag = "ok" if item.get("snapshot_present") else "missing"
+                drift_part = f", drift={item['drifted_gateways']}" if item.get("drifted_gateways") else ""
+                lines.append(
+                    f"  {terminal_text(item['name'])}: snapshot={snap_flag}, {tpl_flag}{drift_part}"
+                )
+            for drift_item in drifted_gws:
+                lines.append(
+                    f"  drift: gateway {terminal_text(drift_item['gateway_id'])} "
+                    f"({terminal_text(drift_item.get('template_ref', ''))})"
+                )
+        elif name == "local_models":
+            lm_items = check.get("models", [])
+            allow_flag = "enabled" if check.get("allow_local_models") else "disabled"
+            containment = str(check.get("containment") or "")
+            suffix = f" ({terminal_text(detail)})" if detail else ""
+            lines.append(
+                f"[{level}] local_models: {len(lm_items)} configured, "
+                f"allow_local_models={allow_flag}, containment={terminal_text(containment)}{suffix}"
+            )
+            for item in lm_items:
+                pinned_part = ", admin_pinned" if item.get("admin_pinned") else ""
+                issue_part = f", issue={terminal_text(item['issue'])}" if item.get("issue") else ""
+                lines.append(
+                    f"  {terminal_text(item['id'])}: engine={terminal_text(item['engine'])}, "
+                    f"lifecycle={terminal_text(item['lifecycle'])}, state={terminal_text(item['state'])}, "
+                    f"holders={item.get('live_holders', 0)}{pinned_part}{issue_part}"
+                )
     return "\n".join(lines)

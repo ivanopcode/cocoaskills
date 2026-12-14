@@ -58,21 +58,25 @@ def _has_certificate(path: Path) -> bool:
         return True
 
 
-def verify_windows(path: Path) -> WindowsVerification:
+def verify_windows(path: Path, *, check_cached_revocation: bool = False) -> WindowsVerification:
     """Use Authenticode's verified primary leaf CN, exact ordinal comparison.
 
-    No UI or network retrieval; no additional revocation checks. This checks the
-    OS trust/signature policy at this instant, not online revocation freshness.
-    Always CLOSE provider state, including failed verification/extraction.
+    No UI or network retrieval. By default, no additional revocation checks are
+    requested; pass ``check_cached_revocation=True`` to verify the full chain
+    against locally cached CRLs (``WTD_REVOKE_WHOLECHAIN`` + cache-only flags,
+    still zero network I/O). Always CLOSE provider state, including failed
+    verification/extraction.
     """
     try:
         signed = _has_certificate(path)
+        if check_cached_revocation:
+            return _verify(path, signed, True)
         return _verify(path, signed)
     except (OSError, ValueError, AttributeError):
         return WindowsVerification("invalid")
 
 
-def _verify(path: Path, signed: bool) -> WindowsVerification:
+def _verify(path: Path, signed: bool, check_cached_revocation: bool = False) -> WindowsVerification:
     # Explicit 32-bit Windows scalar types also keep layout tests portable.
     DWORD, LONG, PTR = ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p
 
@@ -115,7 +119,12 @@ def _verify(path: Path, signed: bool) -> WindowsVerification:
     data = TrustData()
     data.size, data.ui, data.choice = ctypes.sizeof(TrustData), 2, 1
     data.file, data.action = ctypes.pointer(info), 1  # FILE / VERIFY
-    data.flags = 0x1000 | 0x10 | 0x2000  # cache only, no extra revocation, reject MD2/MD4
+    if check_cached_revocation:
+        data.revocation = 1  # WTD_REVOKE_WHOLECHAIN (cache-only CRL check, zero network I/O)
+        data.flags = 0x1000 | 0x2000  # cache only, reject MD2/MD4
+    else:
+        data.revocation = 0  # WTD_REVOKE_NONE
+        data.flags = 0x1000 | 0x10 | 0x2000  # cache only, no extra revocation, reject MD2/MD4
     try:
         result = verify(PTR(-1), ctypes.byref(action), ctypes.byref(data)) & 0xffffffff
         if result:

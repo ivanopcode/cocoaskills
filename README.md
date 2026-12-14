@@ -484,6 +484,32 @@ csk run [project|path] --harness claude|codex|antigravity|opencode|pi|muse \
 </details>
 
 <details>
+<summary>Шлюзы, каталоги и локальные модели (`csk gateway`, `csk catalog`, `csk local-model`)</summary>
+
+```bash
+csk gateway add <name> --url <https-url> [...]      # Регистрирует шлюз без секретов в argv
+csk gateway list / show <name> / status [--online]  # Читает конфигурацию и статус custody
+csk gateway login [name] / logout [name]            # OAuth Device Flow в Keychain / .epoch tombstone
+csk gateway alias <alias> <target> / sync / remove  # Алиасы, синхронизация по digest и удаление
+
+csk catalog add <name> <url> [--ref REF] [--no-gateway-templates]
+csk catalog list / show <target> / update [name] / remove <name>
+
+csk project set <alias> [--profile P|inherit] [--harness H|inherit] \
+    [--gateway GW|direct|inherit | --backend local:ID|inherit]
+csk env login --browser-proxy --gateway <GW> [--profile P] <harness>
+
+csk local-model search [query] / recommend <catalog>/<model>
+csk local-model install <catalog>/<model> [--quant Q] [--preset P] [--engine E] [--as ID]
+csk local-model add <id> --engine <E> [...] / list / show <id>
+csk local-model start <id> / stop <id> [--force] / status [id] / remove <id> [--purge-blobs]
+```
+
+Подробная архитектура, MDM-политика и пошаговые сценарии описаны в [`docs/network-gateway-and-models.md`](docs/network-gateway-and-models.md).
+
+</details>
+
+<details>
 <summary>Конфигурация и диагностика (`csk config`, `csk doctor`, `csk gc`, `csk recover`)</summary>
 
 ```bash
@@ -697,6 +723,7 @@ a configuration it cannot load. `--all-os` includes every supported OS. See
 Документация и справочные материалы CocoaSkills:
 
 - [`docs/cli.md`](docs/cli.md): справочник команд `csk`, флагов и кодов завершения.
+- [`docs/network-gateway-and-models.md`](docs/network-gateway-and-models.md): руководство по сетевым шлюзам, каталогам, локальным моделям, `launch-defaults.json` v2 и Desktop GUI.
 - [`docs/reference.md`](docs/reference.md): справочник по матрице установки, зависимостям скиллов, манифестам и аудиту безопасности.
 - [`docs/ssh-key-setup.md`](docs/ssh-key-setup.md): первоначальная настройка SSH, варианты для разных платформ и границы проверок.
 - [`docs/external-build-repositories.md`](docs/external-build-repositories.md): устройство внешних репозиториев сборки, брокеров кредов SSH/HTTPS и моделей доступа.
@@ -773,3 +800,65 @@ See [the architecture](docs/agents/ARCHITECTURE.md), [turn interfaces](docs/agen
 ### File-queue station mail
 
 A local filesystem producer can wake a hosted station by depositing a mode-0600 JSON envelope under its private station directory at `incoming/<id>.json`. Write and flush a hidden temporary file, then rename it to the ready name. The host watches for the rename and ingests it into the durable station queue. Paused stations retain the input until resumed. MCP and native hooks can also pull these envelopes. See [Directory mailbox](docs/agents/handoff/P2-file-spool.md) for the schema, limits, retries and operator diagnostics.
+
+### Network gateways, catalogs, local models, launch defaults, and Desktop GUI
+
+CocoaSkills routes managed sessions across six harnesses (`claude`, `codex`, `opencode`, `pi`, `muse`, `agy`) through either an authenticated corporate gateway or a local inference engine without leaving persistent background daemons behind after interactive runs.
+
+- **Managed network gateways (`csk gateway`):** Each session binds an ephemeral loopback HTTP/1.1 reverse proxy (`127.0.0.1:0` with `h11>=0.16`, constant-time `X-Csk-Cap`, full-segment `provider_prefixes`, and streaming token redaction) and an optional phase-split CONNECT relay (`:p2` for runtime CLI tunneling with broker zone verification and TLS SNI checks; `:p2b` for bounded-TTL child-PID-verified Chromium login via `csk env login --browser-proxy`). OAuth tokens stay in the OS Keychain under canonical JCS slot keys paired with `0600` `.epoch` revocation tombstones. Active gateway sessions support `claude`, `codex`, qualified `opencode` `1.18.30`, and `pi`; `muse` fails closed (`gateway_harness_unsupported`) and `agy` is dialect-gated (`gateway_dialect_unsupported`).
+- **Git catalogs and slot binding (`csk catalog`):** Catalog repositories expose root `catalog.json` over zero-hook Git admission and supply `<catalog>/<entry>` references for profiles, overlays, skills, models, and narrow gateway templates. Profile `gateway_slot` resolution checks live System Policy and `allowed_gateway_origins[]` before receipts, `--bind-gateway`, aliases, or digest-confirmed templates. `csk catalog update` detects drift without mutating admitted gateways; updates apply explicitly through `csk gateway sync`.
+- **Hardware-aware local models (`csk local-model`):** Offline hardware probing ranks catalog model quantizations and closed launch presets (`low_mem`, `medium_ctx`, `max_context`) with zero telemetry. Confined fetchers (`https`, `huggingface`, `local_file`, and opt-in hardened `bittorrent` via `aria2c`) verify SHA-256 and `curator-model-bundle-sha256/2` digests into `~/.cocoaskills/models/blobs/sha256/`. Closed engine compilation runs `llama.cpp`, `strata`, `mlx-lm`, `vllm`, or `ollama` (with `llama-server` on a short-path `0700` UDS plus `--api-key-file`, `--offline`, `--no-webui`, and `--no-slots`, fronted by `X-Csk-Cap`) and shares VRAM across sessions via `managed_shared` holder leases. Local runs emit the Tier 1 label `"no cloud model fallback (cooperative)"` and default to disabled under `sensitive_egress` or locked gateway policies.
+- **Interactive launch defaults v2 (`~/.cocoaskills/launch-defaults.json`):** Single-file operator defaults for global, profile, and project scopes apply strictly in interactive operator TTY sessions and never in `--non-interactive`, CI, headless, or station runs. Destructive permission bypass (`CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1`) requires an explicit `allow_destructive_bypass` capability in addition to `yolo` permissions and interactive operator launch.
+- **Managed Desktop GUI hosts (`claude-desktop`, `codex-desktop`, `opencode-desktop`):** GUI stations wire the fenced gateway sidecar with OS-API loopback peer-UID verification (`tier1-cooperative-loopback-uid`), dedicated `gui_connect_allowed_hosts[]`, direct-spawn singleton checks, verified `0700` `userData`, loopback-callback-safe proxy bypass, Codex `CODEX_ELECTRON_USER_DATA_PATH` and post-update relaunch detection, OpenCode utility-process checks, and Linux `~/.pki/nssdb` CA setup guidance.
+
+#### Example 1: Corporate gateway, profile overlays, and multi-terminal workflow
+
+Register the corporate catalog, authenticate with the gateway, compose a team overlay, bind project defaults, and run parallel terminals:
+
+```bash
+csk catalog add corp https://git.corp.example/ai/catalog.git
+csk gateway login corp-gw
+csk profile install corp/backend-base --as backend-work --bind-gateway primary=corp-gw
+csk profile compose backend-work add corp/security-overlay --weight 20
+csk project add api ~/work/api
+csk project set api --profile backend-work --harness claude --gateway corp-gw
+csk run api --check
+
+# Terminal 1 (project defaults) and Terminal 2 (Codex CLI on the same repo and gateway)
+cd ~/work/api && csk run .
+cd ~/work/api && csk run . --harness codex
+```
+
+Each terminal creates its own ephemeral `:p1` and `:p2` listeners while sharing the OS Keychain custody slot.
+
+#### Example 2: Hardware-aware local model catalog and VRAM sharing
+
+Rank model variants offline, install verified weights into the CAS store, start a shared `llama.cpp` server on a short-path `0700` UDS, and share VRAM across harnesses:
+
+```bash
+csk local-model recommend corp/qwen-coder-32b
+csk local-model install corp/qwen-coder-32b --quant q4_k_m --preset medium_ctx \
+    --fetcher https --engine llama.cpp --lifecycle managed_shared --as coder-local
+csk local-model start coder-local
+csk run api --harness claude --backend local:coder-local
+csk run api --harness codex --backend local:coder-local
+csk local-model status coder-local
+```
+
+Both harnesses attach to the same loaded weights through per-session `X-Csk-Cap` loopback guards while `csk local-model stop` protects live holder leases until sessions exit.
+
+#### Example 3: Interactive launch defaults v2 and explicit destructive bypass
+
+Set personal interactive defaults without weakening System Policy locks or affecting headless runs:
+
+```bash
+csk config set defaults.harness claude
+csk config set defaults.launch.claude.env.BASH_MAX_OUTPUT_LENGTH 32768
+csk config set defaults.launch.claude.args '["--verbose"]'
+csk config set environments.profiles.sandbox.launch_defaults.claude.permissions yolo
+csk config set permissions.allow_destructive_bypass true
+csk config set environments.profiles.sandbox.launch_defaults.claude.allow_destructive_bypass true
+csk run --profile sandbox --check
+```
+
+Interactive TTY launches apply `~/.cocoaskills/launch-defaults.json`; `--no-defaults`, `--non-interactive`, CI, and stations ignore it. See [`docs/network-gateway-and-models.md`](docs/network-gateway-and-models.md) for the complete architecture, CLI reference, zero-touch MDM `/etc/cocoaskills/config.json` policy, Desktop GUI setup, and troubleshooting guide.

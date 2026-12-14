@@ -9,13 +9,14 @@ import os
 from pathlib import Path
 import secrets
 import shlex
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 
-from . import protocol_json
-from . import agent_env, protocol_json
+from . import agent_env, model_backend, protocol_json, transactions
 from .locking import ManagerHomeLock
 from .station_control import module_argv
 from .station_store import (Record, StationError, bounded, database, enqueue, exclusive, load, log, name,
@@ -30,6 +31,87 @@ def groups() -> Record:
             for event in EVENTS}
 
 
+def _find_claude_settings_args(argv: list[str]) -> list[str]:
+    options, _ = model_backend.split_harness_options("claude_code", argv[1:])
+    limit = 1 + len(options)
+    found: list[str] = []
+    i = 1
+    while i < limit:
+        token = argv[i]
+        if token == "--settings":
+            require(i + 1 < limit, "station_hook_settings_conflict")
+            found.append(argv[i + 1])
+            i += 2
+        elif token.startswith("--settings="):
+            found.append(token.partition("=")[2])
+            i += 1
+        else:
+            i += 1
+    return found
+
+
+def _merge_claude_unified_settings(settings_arg: str, rules: Record) -> None:
+    """Atomically compose station hooks into a managed ``0600`` Claude ``--settings`` file."""
+    require(bool(settings_arg) and not settings_arg.lstrip().startswith("{"), "station_hook_settings_conflict")
+    settings_path = Path(settings_arg)
+    require(settings_path.is_absolute(), "station_hook_settings_conflict")
+    try:
+        parent_info = settings_path.parent.lstat()
+        file_info = settings_path.lstat()
+    except OSError as exc:
+        raise StationError("station_hook_settings_conflict") from exc
+    require(
+        not stat.S_ISLNK(parent_info.st_mode)
+        and stat.S_ISDIR(parent_info.st_mode)
+        and not stat.S_ISLNK(file_info.st_mode)
+        and stat.S_ISREG(file_info.st_mode)
+        and file_info.st_nlink == 1,
+        "station_hook_settings_conflict",
+    )
+    if sys.platform != "win32":
+        euid = os.geteuid()
+        require(
+            parent_info.st_uid == euid
+            and (parent_info.st_mode & 0o022) == 0
+            and file_info.st_uid == euid
+            and (file_info.st_mode & 0o077) == 0,
+            "station_hook_settings_conflict",
+        )
+    try:
+        raw = protocol_json.read_bytes(settings_path, follow_symlinks=False)
+        contents = protocol_json.loads(raw)
+    except (OSError, protocol_json.ProtocolJSONError) as exc:
+        raise StationError("station_hook_settings_invalid") from exc
+    require(isinstance(contents, dict), "station_hook_settings_invalid")
+    hooks = contents.setdefault("hooks", {})
+    require(isinstance(hooks, dict), "station_hook_settings_invalid")
+    for event, group in rules.items():
+        active = hooks.setdefault(event, [])
+        require(isinstance(active, list), "station_hook_settings_invalid")
+        if group[0] not in active:
+            active.extend(group)
+    payload = protocol_json.canonical_bytes(contents) + b"\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".claude-settings-", suffix=".tmp", dir=settings_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        if sys.platform != "win32":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, settings_path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+    try:
+        transactions._sync_directory(settings_path.parent)
+    except OSError:
+        pass
+
+
 def install(path: Path, rec: Record, fragment: Record, argv: list[str], env: dict[str,str]) -> None:
     kind = rec["agent"]["env_id"]
     if kind not in SUPPORTED or rec["mail"]["plugin"] == "none":
@@ -39,8 +121,12 @@ def install(path: Path, rec: Record, fragment: Record, argv: list[str], env: dic
     require(fragment["env"].get(variable) == str(home), "station_hook_home_mismatch")
     rules = groups()
     if kind=="claude_code":
-        require(not any(v == "--settings" or v.startswith("--settings=") for v in argv), "station_hook_settings_conflict")
-        argv[1:1] = ["--settings",json.dumps({"hooks":rules},separators=(",",":"))]
+        existing_settings = _find_claude_settings_args(argv)
+        if not existing_settings:
+            argv[1:1] = ["--settings",json.dumps({"hooks":rules},separators=(",",":"))]
+        else:
+            require(len(existing_settings) == 1, "station_hook_settings_conflict")
+            _merge_claude_unified_settings(existing_settings[0], rules)
     else:
         dst = home / "hooks.json"
         with ManagerHomeLock(path.parent.parent) as lock:
@@ -141,18 +227,28 @@ def callback(path: Path, rec: Record, event: str, hook: Record, epoch: str) -> R
 
 
 def notify(rec: Record, count: int) -> bool:
-    if sys.platform=="darwin":
-        cmd = ["/usr/bin/osascript","-e",
-               f'display notification "{count} station mailbox entries" with title "CocoaSkills station {name(rec["id"])}"']
-    elif sys.platform=="linux" and Path("/usr/bin/notify-send").is_file():
-        cmd = ["/usr/bin/notify-send","CocoaSkills station "+name(rec["id"]), f"{count} station mailbox entries"]
-    else:
+    cmd: list[str] | None = None
+    if sys.platform == "darwin":
+        cmd = [
+            "/usr/bin/osascript",
+            "-e",
+            f'display notification "{count} station mailbox entries" with title "CocoaSkills station {name(rec["id"])}"',
+        ]
+    elif sys.platform == "linux" and Path("/usr/bin/notify-send").is_file():
+        cmd = ["/usr/bin/notify-send", "CocoaSkills station " + name(rec["id"]), f"{count} station mailbox entries"]
+    if cmd is None:
         return False
     try:
-        result = subprocess.run(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                                timeout=3,check=False)
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
         return result.returncode == 0
-    except (OSError,subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError):
         return False
 
 

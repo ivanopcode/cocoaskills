@@ -2,19 +2,42 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import tomllib
 from typing import Any
 import unicodedata
+import uuid
 
-from . import agent_env, agent_models, config, protocol_json
+from . import (
+    agent_config,
+    agent_env,
+    agent_models,
+    config,
+    gateway_auth,
+    gateway_config,
+    gateway_connect,
+    gateway_keychain,
+    gateway_proxy,
+    gateway_sidecar,
+    launch_defaults,
+    local_models,
+    model_backend,
+    protocol_json,
+)
 from .agent_config import validate_wire
 from .agent_env_adapters import (
     ADAPTERS,
@@ -27,6 +50,7 @@ from .agent_env_adapters import (
     resolve_harness_id,
 )
 from .agent_profiles import load_profile
+from .agent_profiles_store import ProfileError
 from .identifiers import is_valid_identifier
 from .terminal import terminal_text
 
@@ -72,6 +96,7 @@ _FORBIDDEN_ENV_PREFIXES = (
     "MUSE_",
     "AGY_",
     "TBH_",
+    "LLAMA_",
     "AWS_",
     "AZURE_",
     "GCP_",
@@ -178,12 +203,32 @@ _FORBIDDEN_ENV_NAMES = frozenset(
         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     }
 )
-_FORBIDDEN_ENV_SUFFIXES = (
+# CA trust-store names that must never be injected or admitted; kept aligned with launch_defaults.
+_CA_TRUST_ENV_SUFFIXES: tuple[str, ...] = (
+    "_CA_BUNDLE",
+    "_CA_CERT",
+    "_CA_CERTS",
+    "_CERT_FILE",
+    "_CERT_DIR",
+)
+_CA_TRUST_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "CA_BUNDLE",
+        "AWS_CA_BUNDLE",
+        "GIT_SSL_CAPATH",
+        "PIP_CERT",
+        "CARGO_HTTP_CAINFO",
+    }
+)
+# Host session-bus / runtime-dir handles are never operator-injectable either.
+_FORBIDDEN_ENV_NAMES = _FORBIDDEN_ENV_NAMES | _CA_TRUST_ENV_NAMES | {"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"}
+_FORBIDDEN_ENV_SUFFIXES: tuple[str, ...] = (
     "_KEY",
     "_KEYS",
     "_BASE_URL",
     "_ENDPOINT",
     "_PROXY",
+    *_CA_TRUST_ENV_SUFFIXES,
 )
 _FORBIDDEN_SECRET_SUBSTRINGS = (
     "APIKEY",
@@ -247,10 +292,345 @@ def _has_control_chars(value: str) -> bool:
     )
 
 
+ENV_RESERVED_NAME = "env_reserved_name"
+
+PROXY_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "FTP_PROXY",
+        "ftp_proxy",
+        "SOCKS_PROXY",
+        "socks_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    }
+)
+_PROXY_ENV_VARS_UPPER: frozenset[str] = frozenset(
+    {*(k.upper() for k in PROXY_ENV_VARS), "SOCKS5_PROXY", "PROXY"}
+)
+_LOADER_ENV_PREFIXES: tuple[str, ...] = ("LD_", "DYLD_")
+_LOADER_ENV_NAMES: frozenset[str] = frozenset({"GLIBC_TUNABLES", "GCONV_PATH"})
+_AMBIENT_ESCALATION_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS",
+        "CLAUDE_CODE_DANGEROUSLY_SKIP_PERMISSIONS",
+        "CLAUDE_CODE_ALLOW_DANGEROUSLY_SKIP_PERMISSIONS",
+        "CLAUDE_DANGEROUSLY_SKIP_PERMISSIONS",
+    }
+)
+_GATEWAY_SCRUB_PREFIXES: tuple[str, ...] = (
+    "ANTHROPIC_",
+    "OPENAI_",
+    "OPENCODE_",
+    "LLAMA_ARG_",
+    "DYLD_",
+    "LD_",
+    "CSK_",
+    "SSL_",
+    "TLS_",
+    "OPENSSL_",
+    "GEMINI_",
+    "OPENROUTER_",
+    "CLAUDE_CODE_USE_",
+    "CLAUDE_CODE_SKIP_",
+)
+_GATEWAY_CA_AND_ROUTE_NAMES: frozenset[str] = frozenset(
+    {
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "NODE_USE_ENV_PROXY",
+        "CODEX_CA_CERTIFICATE",
+        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        "BUN_TLS_REJECT_UNAUTHORIZED",
+        "DENO_CERT",
+        "DENO_TLS_CA_STORE",
+        "OPENSSL_CONF",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_NO_VERIFY",
+        "LLAMA_API_KEY",
+        "OLLAMA_HOST",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "CODEX_API_KEY",
+        "MUSE_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+        "CLAUDE_CODE_GZIP_REQUEST_BODIES",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "BASE_URL",
+        "ENDPOINT",
+        *_CA_TRUST_ENV_NAMES,
+    }
+)
+_GATEWAY_ROUTE_SUFFIXES: tuple[str, ...] = (
+    "_BASE_URL",
+    "_ENDPOINT",
+    "_PROXY",
+    *_CA_TRUST_ENV_SUFFIXES,
+)
+_GATEWAY_AMBIENT_ALLOWLIST_EXACT: frozenset[str] = frozenset(
+    {
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "COLORTERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TERM_SESSION_ID",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "PATH",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "SSH_TTY",
+        "COLUMNS",
+        "LINES",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "COLORFGBG",
+        "WT_SESSION",
+        "COMSPEC",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "PROGRAMDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+        "BASH_MAX_OUTPUT_LENGTH",
+    }
+)
+_GATEWAY_AMBIENT_ALLOWLIST_PREFIXES: tuple[str, ...] = (
+    "LC_",
+    "ITERM_",
+)
+_CORE_SYNTHESIZED_LAUNCH_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_GZIP_REQUEST_BODIES",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+        "CSK_GATEWAY_CAP",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "CODEX_CA_CERTIFICATE",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_USE_ENV_PROXY",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "OPENCODE_CONFIG_CONTENT",
+        *PROXY_ENV_VARS,
+    }
+)
+_QUALIFIED_DESTRUCTIVE_BYPASS_VERSIONS: Mapping[str, frozenset[str]] = {
+    "claude_code": frozenset({"2.1.261", "2.1.345"}),
+}
+DESTRUCTIVE_BYPASS_ENV = model_backend.CLAUDE_DESTRUCTIVE_BYPASS_ENV
+_CLAUDE_VERSION_PROBE_TIMEOUT = 5.0
+_CLAUDE_VERSION_PROBE_MAX_BYTES = 4096
+_CLAUDE_VERSION_RE = re.compile(r"(\d{1,4}\.\d{1,4}\.\d{1,6})(?:\s+\(Claude Code\))?")
+_CLAUDE_VERSION_PROBE_ENV_NAMES: tuple[str, ...] = (
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+)
+
+
+def _claude_version_probe_env(path_env: str | None) -> dict[str, str]:
+    """Return a minimal scrubbed environment for the ``claude --version`` probe."""
+    env = {name: os.environ[name] for name in _CLAUDE_VERSION_PROBE_ENV_NAMES if os.environ.get(name)}
+    env["PATH"] = path_env if path_env else os.defpath
+    env["LANG"] = "C"
+    env["NO_COLOR"] = "1"
+    return env
+
+
+def probe_claude_version(
+    executable: str,
+    *,
+    path_env: str | None = None,
+    timeout: float = _CLAUDE_VERSION_PROBE_TIMEOUT,
+) -> str | None:
+    """Run ``<claude> --version`` without a shell under a scrubbed env and a bounded timeout.
+
+    Returns the raw (bounded) stdout text, or ``None`` when the binary is missing,
+    fails, times out, or prints nothing.
+    """
+    try:
+        proc = subprocess.run(
+            [executable, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_claude_version_probe_env(path_env),
+            timeout=timeout,
+            check=False,
+            shell=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    text = proc.stdout[:_CLAUDE_VERSION_PROBE_MAX_BYTES].decode("utf-8", errors="replace").strip()
+    return text or None
+
+
+def parse_claude_version(raw: str | None) -> str | None:
+    """Strictly parse ``claude --version`` output (``X.Y.Z`` optionally followed by ``(Claude Code)``)."""
+    if not isinstance(raw, str):
+        return None
+    lines = raw.strip().splitlines()
+    if not lines:
+        return None
+    match = _CLAUDE_VERSION_RE.fullmatch(lines[0].strip())
+    return match.group(1) if match else None
+
+
+def _is_escalation_env_name(name: str) -> bool:
+    upper = name.upper()
+    return upper in _AMBIENT_ESCALATION_ENV_VARS or "DANGEROUSLY_SKIP_PERMISSIONS" in upper
+
+
+def _is_managed_route_or_proxy_env(name: str) -> bool:
+    upper = name.upper()
+    return (
+        upper in _PROXY_ENV_VARS_UPPER
+        or upper in _GATEWAY_CA_AND_ROUTE_NAMES
+        or upper in _HARNESS_SELECTOR_ENV_VARS
+        or upper in _LOADER_ENV_NAMES
+        or _is_escalation_env_name(name)
+        or upper.startswith(_GATEWAY_SCRUB_PREFIXES)
+        or upper.endswith(_GATEWAY_ROUTE_SUFFIXES)
+    )
+
+
+def _validate_core_launch_env(core_launch_env: Mapping[str, str]) -> dict[str, str]:
+    validated: dict[str, str] = {}
+    for key, value in core_launch_env.items():
+        if key not in _CORE_SYNTHESIZED_LAUNCH_ENV_EXACT:
+            raise ValueError("network_route_conflict")
+        if not isinstance(value, str) or _has_control_chars(value):
+            raise ValueError("network_route_conflict")
+        if key == "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST" and value != "1":
+            raise ValueError("network_route_conflict")
+        validated[key] = value
+    return validated
+
+
+def is_interactive_operator_tty(
+    *,
+    owner: str = "operator",
+    launch_class: str | None = None,
+    non_interactive: bool = False,
+    managed: bool = False,
+    station: bool = False,
+    env: Mapping[str, str] | None = None,
+    stdin: Any = None,
+    stdout: Any = None,
+    stderr: Any = None,
+) -> bool:
+    """Return True iff ``owner == 'operator'`` AND ``launch_class == 'interactive'`` on a full TTY.
+
+    Excludes ``--non-interactive`` (even inside a TTY), non-TTY stdin/stdout/stderr,
+    CI/headless environment variables, headless launches, and station/managed runs.
+    """
+    if owner != "operator" or managed or station or non_interactive:
+        return False
+    if launch_class is not None and launch_class != "interactive":
+        return False
+    from .exit_codes import is_headless_env
+
+    if is_headless_env(env):
+        return False
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+    for stream in (in_stream, out_stream, err_stream):
+        if stream is None:
+            return False
+        isatty = getattr(stream, "isatty", None)
+        if not (callable(isatty) and bool(isatty())):
+            return False
+    return True
+
+
+def _is_legacy_v1_interactive(
+    *,
+    owner: str = "operator",
+    launch_class: str | None = None,
+    non_interactive: bool = False,
+    managed: bool = False,
+    station: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    if owner != "operator" or managed or station or non_interactive:
+        return False
+    if launch_class is not None and launch_class != "interactive":
+        return False
+    from .exit_codes import is_headless_env
+
+    if is_headless_env(env):
+        return False
+    in_tty = getattr(sys.stdin, "isatty", None)
+    out_tty = getattr(sys.stdout, "isatty", None)
+    return bool(callable(in_tty) and in_tty() and callable(out_tty) and out_tty())
+
+
+def _is_destructive_bypass_build_qualified(ident: str, harness_version: str | None = None) -> bool:
+    """Return whether an observed harness version is qualified for destructive bypass.
+
+    An unknown version (``None``) is never qualified: the static adapter version is not
+    evidence of the binary that will actually run.
+    """
+    qualified = _QUALIFIED_DESTRUCTIVE_BYPASS_VERSIONS.get(ident)
+    if not qualified or harness_version is None:
+        return False
+    return harness_version in qualified
+
+
 def _validate_extra_env_mapping(
     extra_env: Mapping[str, str],
     *,
     protected_keys: set[str] | frozenset[str] = frozenset(),
+    active_gateway: bool = False,
 ) -> dict[str, str]:
     protected_upper = frozenset(k.upper() for k in protected_keys)
     validated: dict[str, str] = {}
@@ -261,8 +641,10 @@ def _validate_extra_env_mapping(
         upper = name.upper()
         if upper in seen_upper:
             raise ValueError("environment_env_duplicate")
-        if _is_forbidden_env_name(name, protected_upper=protected_upper):
-            raise ValueError("environment_env_forbidden")
+        if _is_forbidden_env_name(name, protected_upper=protected_upper) or (
+            active_gateway and _is_managed_route_or_proxy_env(name)
+        ):
+            raise ValueError(ENV_RESERVED_NAME if active_gateway else "environment_env_forbidden")
         seen_upper.add(upper)
         validated[name] = value
     return validated
@@ -272,6 +654,7 @@ def parse_extra_env(
     entries: list[str],
     *,
     protected_keys: set[str] | frozenset[str] = frozenset(),
+    active_gateway: bool = False,
 ) -> dict[str, str]:
     """Parse repeatable ``--env NAME=VALUE`` assignments without echoing values."""
     protected_upper = frozenset(k.upper() for k in protected_keys)
@@ -286,8 +669,10 @@ def parse_extra_env(
         upper = name.upper()
         if upper in seen_upper:
             raise ValueError("environment_env_duplicate")
-        if _is_forbidden_env_name(name, protected_upper=protected_upper):
-            raise ValueError("environment_env_forbidden")
+        if _is_forbidden_env_name(name, protected_upper=protected_upper) or (
+            active_gateway and _is_managed_route_or_proxy_env(name)
+        ):
+            raise ValueError(ENV_RESERVED_NAME if active_gateway else "environment_env_forbidden")
         seen_upper.add(upper)
         parsed[name] = value
     return parsed
@@ -303,65 +688,117 @@ def _looks_like_path(value: str) -> bool:
     )
 
 
-def _resolve_launch_cwd(target: str | None, cwd_arg: str | None) -> Path | None:
+def _match_registered_project_alias(cfg: config.GlobalConfig, resolved_dir: Path) -> str | None:
+    """Match a resolved physical directory against registered project aliases."""
+    from . import project_resolver
+
+    matched = project_resolver.match_registered_project(cfg, resolved_dir)
+    return matched.alias if matched is not None else None
+
+
+def _resolve_launch_target(target: str | None, cwd_arg: str | None) -> tuple[Path | None, str | None]:
     if target is not None and cwd_arg is not None:
         raise ValueError("usage: positional target cannot be combined with --cwd")
+    from . import project_resolver
+
     if cwd_arg is not None:
-        candidate = Path(cwd_arg).expanduser()
-        if not candidate.is_absolute():
-            candidate = Path.cwd() / candidate
-        try:
-            resolved = candidate.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise ValueError("environment_cwd_invalid") from exc
-        if not resolved.is_dir():
-            raise ValueError("environment_cwd_invalid")
-        return resolved
+        cfg = config.load_config(quiet=True)
+        resolved, matched = project_resolver.resolve_project_binding(cfg, Path(cwd_arg))
+        return resolved, (matched.alias if matched is not None else None)
     if target is None:
-        return None
-    if _looks_like_path(target):
-        candidate = Path(target).expanduser()
-        if not candidate.is_absolute():
-            candidate = Path.cwd() / candidate
         try:
-            resolved = candidate.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise ValueError("environment_cwd_invalid") from exc
-        if not resolved.is_dir():
-            raise ValueError("environment_cwd_invalid")
-        return resolved
+            cfg = config.load_config(quiet=True)
+            matched = project_resolver.match_registered_project(cfg, None)
+            return None, (matched.alias if matched is not None else None)
+        except (OSError, RuntimeError, config.ConfigError):
+            return None, None
     cfg = config.load_config(quiet=True)
-    project = cfg.projects.get(target)
-    if project is None:
-        if is_valid_identifier(target):
-            raise ValueError(f"project_unknown: Unknown project alias: {target}")
-        raise ValueError("project_unknown: Unknown project alias")
-    try:
-        resolved = project.path.expanduser().resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise ValueError("environment_cwd_invalid") from exc
-    if not resolved.is_dir():
-        raise ValueError("environment_cwd_invalid")
+    resolved, matched = project_resolver.resolve_project_binding(cfg, target)
+    return resolved, (matched.alias if matched is not None else None)
+
+
+def _resolve_launch_cwd(target: str | None, cwd_arg: str | None) -> Path | None:
+    resolved, _ = _resolve_launch_target(target, cwd_arg)
     return resolved
 
+
 def _defaults(root: Path, env_id: str) -> dict[str, Any]:
-    try:
-        data = protocol_json.loads(protocol_json.read_bytes(root / "launch-defaults.json", follow_symlinks=False))
-    except FileNotFoundError:
+    store = launch_defaults.load_launch_defaults(root)
+    entry = store.defaults.get(env_id)
+    if entry is None:
         return {}
-    if not isinstance(data, dict) or data.keys() != {"schema_version", "defaults"} or not isinstance(data["defaults"], dict):
-        raise ValueError("defaults_config_invalid")
-    selections = {}
-    for key, original in data["defaults"].items():
-        if not isinstance(original, dict) or not original or key not in ADAPTERS:
-            raise ValueError("defaults_config_invalid")
-        fields = dict(original)
-        if fields.pop("permissions", "native") not in {"native", "yolo"}:
-            raise ValueError("defaults_config_invalid")
-        if fields:
-            selections[key] = fields
-    agent_models.validate({"schema_version": data["schema_version"], "models": selections})
-    return dict(data["defaults"].get(env_id, {}))
+    result: dict[str, Any] = {}
+    if entry.model is not None:
+        result["model"] = entry.model
+    if entry.effort is not None:
+        result["effort"] = entry.effort
+    if entry.runtime_permissions is not None:
+        result["permissions"] = entry.runtime_permissions
+    if entry.allow_destructive_bypass is not None:
+        result["allow_destructive_bypass"] = entry.allow_destructive_bypass
+    if entry.env:
+        result["env"] = dict(entry.env)
+    if entry.args:
+        result["args"] = list(entry.args)
+    return result
+
+
+def _resolve_active_gateway(
+    machine_cfg: config.GlobalConfig,
+    project_id: str | None = None,
+    *,
+    profile_gateway: str | None = None,
+) -> bool:
+    """Return whether effective machine/profile/project config selects an active managed gateway."""
+    network = getattr(machine_cfg, "network", None)
+    route: Any = None
+    gateway: Any = None
+    sys_route_floor: Any = None
+    if isinstance(network, Mapping):
+        route = network.get("route")
+        gateway = network.get("gateway")
+        sys_route_floor = network.get("system_route_floor")
+    elif network is not None:
+        route = getattr(network, "route", None)
+        gateway = getattr(network, "gateway", None)
+        sys_route_floor = getattr(network, "system_route_floor", None)
+    locks = agent_config.system_locks()
+    network_locked = (
+        "network.route" in locks
+        or "network.gateway" in locks
+        or sys_route_floor in {"gateway", "proxy"}
+    )
+    if project_id and not network_locked:
+        proj = machine_cfg.projects.get(project_id)
+        if proj is not None:
+            proj_gw = getattr(proj, "gateway", None)
+            if isinstance(proj_gw, str) and proj_gw:
+                if proj_gw == "direct":
+                    return False
+                if proj_gw != "inherit":
+                    return True
+    if profile_gateway and not network_locked:
+        if profile_gateway == "direct":
+            return False
+        if profile_gateway != "inherit":
+            return True
+    has_gateway = isinstance(gateway, str) and bool(gateway) and gateway != "direct"
+    if route in {"gateway", "proxy"}:
+        return True
+    if route == "direct":
+        return False
+    return has_gateway
+
+
+def _is_destructive_bypass_locked_false(machine_cfg: config.GlobalConfig) -> bool:
+    """Return whether System Policy locks permissions.allow_destructive_bypass to false."""
+    return agent_config.is_destructive_bypass_locked_false(machine_cfg)
+
+
+def _is_permissions_locked_native(fragment: dict[str, Any], machine_cfg: config.GlobalConfig, profile: str) -> bool:
+    return bool(fragment.get("permissions", {}).get("locked")) or agent_config.is_profile_permissions_locked_native(
+        profile, machine_cfg
+    )
 
 
 def _managed_file(home: Path, name: str) -> str:
@@ -402,8 +839,12 @@ _PERMISSION_BYPASS_FLAGS = frozenset(
         "--dangerously-skip-permissions",
         "--allow-dangerously-skip-permissions",
         "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "--approve-for-me",
+        "--ignore-rules",
         "--yolo",
         "--full-auto",
+        "--auto",
     }
 )
 _PERMISSION_BYPASS_VALUE_FLAGS = frozenset(
@@ -429,10 +870,31 @@ _PERMISSION_BYPASS_VALUES = frozenset(
 )
 
 
+def _decode_codex_value_lower(raw_val: str) -> str:
+    stripped = raw_val.strip()
+    if not stripped:
+        raise ValueError("environment_native_config_forbidden")
+    try:
+        parsed = tomllib.loads(f"v = {stripped}")
+    except tomllib.TOMLDecodeError as exc:
+        if "\n" not in stripped and "\r" not in stripped and model_backend._CODEX_BARE_VALUE_RE.fullmatch(stripped):
+            return stripped.lower()
+        raise ValueError("environment_native_config_forbidden") from exc
+    if set(parsed.keys()) != {"v"}:
+        raise ValueError("environment_native_config_forbidden")
+    val = parsed.get("v")
+    if not isinstance(val, str):
+        raise ValueError("environment_native_config_forbidden")
+    lowered = val.strip().lower()
+    if ("\n" in val or "\r" in val) and lowered not in {"never", "danger-full-access"}:
+        raise ValueError("environment_native_config_forbidden")
+    return lowered
+
+
 def _native_requests_permission_bypass(
     ident: str | None,
     native_options: list[str],
-    assignments: Sequence[str] = (),
+    assignments: Sequence[str] | None = None,
 ) -> bool:
     bypass_flags = set(_PERMISSION_BYPASS_FLAGS)
     if ident and ident in ADAPTERS:
@@ -441,8 +903,20 @@ def _native_requests_permission_bypass(
             bypass_flags.add(yolo_flag)
     if ident in {"antigravity", "muse"}:
         bypass_flags.add("-y")
-    for idx, token in enumerate(native_options):
+    if ident == "codex_cli":
+        bypass_flags.add("--trust")
+    if ident == "pi":
+        bypass_flags.update({"--approve", "-a"})
+    idx = 0
+    while idx < len(native_options):
+        token = native_options[idx]
         flag, has_eq, val = token.partition("=")
+        if ident == "pi":
+            if model_backend._pi_token_is_approve_flag(token):
+                return True
+            if not has_eq and token in model_backend._PI_VALUE_FLAGS:
+                idx += 2
+                continue
         if flag in bypass_flags:
             return True
         if flag in _PERMISSION_BYPASS_VALUE_FLAGS:
@@ -458,15 +932,27 @@ def _native_requests_permission_bypass(
             attached = token[2:].strip().strip("\"'").lower()
             if attached in _PERMISSION_BYPASS_VALUES:
                 return True
+        idx += 1
     if ident == "codex_cli":
-        for setting in assignments:
-            parts = _assignment_key_parts(setting)
-            cleaned_key = parts[0] if len(parts) == 1 else ""
-            cleaned_val = setting.partition("=")[2].strip().strip("\"'").lower()
-            if (cleaned_key == "approval_policy" and cleaned_val == "never") or (
-                cleaned_key == "sandbox_mode" and cleaned_val == "danger-full-access"
-            ):
-                return True
+        effective_assignments = (
+            _extract_codex_assignments(native_options) if assignments is None else assignments
+        )
+        for setting in effective_assignments:
+            parts = _assignment_key_parts(setting, strict=False, allow_escapes=True)
+            if not parts:
+                continue
+            head = parts[0]
+            if head in {"approval_policy", "sandbox_mode"}:
+                if len(parts) > 1:
+                    return True
+                raw_val = _split_codex_assignment(setting)[2]
+                cleaned_val = _decode_codex_value_lower(raw_val)
+                if (head == "approval_policy" and cleaned_val == "never") or (
+                    head == "sandbox_mode" and cleaned_val == "danger-full-access"
+                ):
+                    return True
+                if "\n" in raw_val or "\r" in raw_val:
+                    raise ValueError("environment_native_config_forbidden")
     return False
 
 
@@ -519,18 +1005,7 @@ _AMBIENT_AUTH_ENV_VARS: dict[str, frozenset[str]] = {
             "GOOGLE_GEMINI_BASE_URL",
         }
     ),
-    "pi": frozenset(
-        {
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
-            "GEMINI_API_KEY",
-            "GEMINI_API_BASE",
-            "OPENROUTER_API_KEY",
-            "OPENROUTER_BASE_URL",
-        }
-    ),
+    "pi": model_backend.PI_AMBIENT_AUTH_ENV_VARS,
     "opencode": frozenset(
         {
             "OPENAI_API_KEY",
@@ -544,11 +1019,13 @@ _AMBIENT_AUTH_ENV_VARS: dict[str, frozenset[str]] = {
         }
     ),
 }
-_CODEX_ALWAYS_BLOCKED_CONFIG_KEYS = frozenset({"mcp_servers", "projects"})
+_CODEX_ALWAYS_BLOCKED_CONFIG_KEYS = frozenset({"mcp_servers", "projects", "features"})
+_CODEX_RESTRICTED_CONFIG_KEYS = frozenset({"sandbox_workspace_write", "shell_environment_policy"})
 _CODEX_ENDPOINT_OVERRIDE_KEYS = frozenset(
     {
         "model_providers",
         "openai_base_url",
+        "openai_api_base",
         "chatgpt_base_url",
         "oss_provider",
     }
@@ -562,100 +1039,183 @@ def _scrub_child_env(
     isolation: str,
     has_providers: bool,
     admitted: frozenset[str],
+    active_gateway: bool = False,
+    core_launch_env: Mapping[str, str] | None = None,
+    provider_env_names: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
-    """Scrub cross-harness selectors, ``CSK_*``, and ambient auth in isolated/provider runs."""
-    scrub_auth = isolation == "isolated" or has_providers
+    """Scrub denylist/proxy/route/CA/escalation variables BEFORE admitting profile vars.
+
+    Under an active gateway, refuses ``network_route_conflict`` if any admitted variable
+    requests a managed route/proxy/CA/loader variable, strips all 12 proxy vars and
+    provider/llama/loader prefixes, enforces a strict ambient allowlist, and permits
+    ONLY validated narrow Core-synthesized launch-env exceptions.
+    """
+    if active_gateway:
+        for admitted_key in admitted:
+            if _is_managed_route_or_proxy_env(admitted_key):
+                raise ValueError("network_route_conflict")
+    scrub_auth = isolation == "isolated" or has_providers or active_gateway
     ambient_for_ident = _AMBIENT_AUTH_ENV_VARS.get(ident, frozenset())
+    ambient_for_ident_upper = frozenset(k.upper() for k in ambient_for_ident)
     cleaned: dict[str, str] = {}
     for key, value in raw_env.items():
+        upper = key.upper()
+        # Check denylist / harness selectors / loader / CSK_* / ambient escalation BEFORE admitted.
+        if (
+            key in _HARNESS_SELECTOR_ENV_VARS
+            or upper in _HARNESS_SELECTOR_ENV_VARS
+            or upper.startswith("CSK_")
+            or upper.startswith(_LOADER_ENV_PREFIXES)
+            or upper in _LOADER_ENV_NAMES
+            or _is_escalation_env_name(key)
+        ):
+            continue
+        if active_gateway:
+            if _is_managed_route_or_proxy_env(key) or upper in ambient_for_ident_upper:
+                continue
+            if (
+                key in _GATEWAY_AMBIENT_ALLOWLIST_EXACT
+                or upper.startswith(_GATEWAY_AMBIENT_ALLOWLIST_PREFIXES)
+                or (key in provider_env_names and key in admitted)
+                or (key in admitted and not _is_forbidden_env_name(key))
+            ):
+                cleaned[key] = value
+            continue
+        if scrub_auth and (key in ambient_for_ident or upper in ambient_for_ident_upper):
+            continue
         if key in admitted:
             cleaned[key] = value
             continue
-        if key in _HARNESS_SELECTOR_ENV_VARS or key.startswith("CSK_"):
-            continue
-        if scrub_auth and key in ambient_for_ident:
-            continue
         cleaned[key] = value
+    if active_gateway and core_launch_env:
+        cleaned.update(_validate_core_launch_env(core_launch_env))
     return cleaned
 
 
-def _assignment_key_parts(setting: str) -> tuple[str, ...]:
-    """Parse a Codex ``-c`` dotted/quoted key path into lowercase segments."""
-    raw_key = setting.partition("=")[0].strip()
-    if not raw_key:
-        return ()
-    parts: list[str] = []
-    buf: list[str] = []
+def _split_codex_assignment(setting: str) -> tuple[str, bool, str]:
+    """Split a Codex ``-c`` ``key=value`` assignment at the first unquoted ``=``."""
     quote: str | None = None
     i = 0
-    while i < len(raw_key):
-        ch = raw_key[i]
+    while i < len(setting):
+        ch = setting[i]
         if quote is not None:
-            if ch == "\\" and quote == '"' and i + 1 < len(raw_key):
-                buf.append(raw_key[i + 1])
+            if ch == "\\" and quote == '"' and i + 1 < len(setting):
                 i += 2
                 continue
             if ch == quote:
                 quote = None
-            else:
-                buf.append(ch)
         elif ch in {'"', "'"}:
             quote = ch
-        elif ch == ".":
-            parts.append("".join(buf).strip().lower())
-            buf = []
-        else:
-            buf.append(ch)
+        elif ch == "=":
+            return setting[:i], True, setting[i + 1 :]
         i += 1
-    parts.append("".join(buf).strip().lower())
-    return tuple(p for p in parts if p)
+    return setting, False, ""
+
+
+def _assignment_key_parts(
+    setting: str,
+    *,
+    strict: bool = False,
+    allow_escapes: bool = False,
+) -> tuple[str, ...]:
+    """Parse a Codex ``-c`` dotted/quoted key path via strict TOML grammar."""
+    raw_key, has_eq, _ = _split_codex_assignment(setting)
+    if not has_eq:
+        if strict:
+            raise ValueError("environment_native_config_forbidden")
+        return ()
+    stripped = raw_key.strip()
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        if strict:
+            raise ValueError("environment_native_config_forbidden")
+        return ()
+    if not allow_escapes and "\\" in stripped:
+        if strict:
+            raise ValueError("environment_native_config_forbidden")
+        return ()
+    try:
+        parsed = tomllib.loads(f"{stripped} = 0")
+    except tomllib.TOMLDecodeError as exc:
+        if strict:
+            raise ValueError("environment_native_config_forbidden") from exc
+        return ()
+    parts: list[str] = []
+    node: Any = parsed
+    while isinstance(node, dict):
+        if len(node) != 1:
+            if strict:
+                raise ValueError("environment_native_config_forbidden")
+            return ()
+        key, node = next(iter(node.items()))
+        part = str(key).strip().lower()
+        if not part:
+            if strict:
+                raise ValueError("environment_native_config_forbidden")
+            return ()
+        parts.append(part)
+    if node != 0 or not parts:
+        if strict:
+            raise ValueError("environment_native_config_forbidden")
+        return ()
+    return tuple(parts)
 
 
 def _extract_codex_assignments(native_options: list[str]) -> list[str]:
     assignments: list[str] = []
+    skip_value_flags = model_backend._CODEX_VALUE_FLAGS - {"-c", "--config"}
     i = 0
     while i < len(native_options):
         token = native_options[i]
-        if token in {"-c", "--config"} and i + 1 < len(native_options):
-            assignments.append(native_options[i + 1])
-            i += 2
+        if token in {"-c", "--config"}:
+            if i + 1 < len(native_options):
+                assignments.append(native_options[i + 1])
+                i += 2
+            else:
+                assignments.append("")
+                i += 1
         elif token.startswith("--config="):
             assignments.append(token.partition("=")[2])
             i += 1
         elif len(token) > 2 and token.startswith("-c") and not token.startswith("--"):
             assignments.append(token[2:].lstrip("="))
             i += 1
+        elif token in skip_value_flags:
+            i += 2
         else:
             i += 1
     return assignments
 
 
 def _codex_has_profile_flag(native_options: list[str]) -> bool:
+    skip_value_flags = model_backend._CODEX_VALUE_FLAGS - {"-p", "--profile"}
     i = 0
     while i < len(native_options):
         token = native_options[i]
-        if token in {"-c", "--config", "-m", "--model"}:
-            i += 2
-            continue
         if (
             token in {"-p", "--profile"}
             or token.startswith("--profile=")
             or (len(token) > 2 and token.startswith("-p") and not token.startswith("--"))
         ):
             return True
+        if token in skip_value_flags:
+            i += 2
+            continue
         i += 1
     return False
 
 
-def _parse_native_model(native_options: list[str]) -> tuple[bool, str | None]:
+def _parse_native_model(native_options: list[str], *, env_id: str | None = None) -> tuple[bool, str | None]:
     found = False
     value: str | None = None
+    canonical = model_backend._canonical_env_id_or_none(env_id)
+    skip_value_flags = (
+        model_backend._HARNESS_VALUE_FLAGS.get(canonical, model_backend._DEFAULT_HARNESS_VALUE_FLAGS)
+        - {"--model", "-m"}
+    )
+    optional_value_flags = model_backend._HARNESS_OPTIONAL_VALUE_FLAGS.get(canonical, frozenset())
     i = 0
     while i < len(native_options):
         token = native_options[i]
-        if token in {"-c", "--config"}:
-            i += 2
-            continue
         if token in {"--model", "-m"}:
             found = True
             if i + 1 < len(native_options):
@@ -671,19 +1231,50 @@ def _parse_native_model(native_options: list[str]) -> tuple[bool, str | None]:
             found = True
             value = token[2:]
             i += 1
+        elif (
+            canonical == "opencode"
+            and (clustered := model_backend._opencode_clustered_model_parts(token)) is not None
+        ):
+            found = True
+            _, has_eq, eq_val = clustered
+            if has_eq:
+                value = eq_val
+                i += 1
+            elif i + 1 < len(native_options):
+                value = native_options[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif token in skip_value_flags:
+            if token in optional_value_flags and i + 1 < len(native_options) and native_options[i + 1].startswith("-"):
+                i += 1
+            else:
+                i += 2
+        elif canonical == "opencode" and model_backend._opencode_is_clustered_non_model_value_flag(token):
+            i += 2
         else:
             i += 1
     return found, value
 
 
-def _rewrite_native_model(native: list[str], old_val: str, new_val: str) -> None:
-    limit = native.index("--") if "--" in native else len(native)
+def _rewrite_native_model(
+    native: list[str],
+    old_val: str,
+    new_val: str,
+    *,
+    env_id: str = "codex_cli",
+) -> None:
+    options, _ = model_backend.split_harness_options(env_id, native)
+    limit = len(options)
+    canonical = model_backend._canonical_env_id_or_none(env_id)
+    skip_value_flags = (
+        model_backend._HARNESS_VALUE_FLAGS.get(canonical, model_backend._DEFAULT_HARNESS_VALUE_FLAGS)
+        - {"--model", "-m"}
+    )
+    optional_value_flags = model_backend._HARNESS_OPTIONAL_VALUE_FLAGS.get(canonical, frozenset())
     i = 0
     while i < limit:
         token = native[i]
-        if token in {"-c", "--config"}:
-            i += 2
-            continue
         if token in {"--model", "-m"} and i + 1 < limit:
             if native[i + 1] == old_val:
                 native[i + 1] = new_val
@@ -697,6 +1288,28 @@ def _rewrite_native_model(native: list[str], old_val: str, new_val: str) -> None
             if token[2:] == old_val:
                 native[i] = f"-m{new_val}"
             i += 1
+        elif (
+            canonical == "opencode"
+            and (clustered := model_backend._opencode_clustered_model_parts(token)) is not None
+        ):
+            head, has_eq, eq_val = clustered
+            if has_eq:
+                if eq_val == old_val:
+                    native[i] = f"{head}={new_val}"
+                i += 1
+            elif i + 1 < limit:
+                if native[i + 1] == old_val:
+                    native[i + 1] = new_val
+                i += 2
+            else:
+                i += 1
+        elif token in skip_value_flags:
+            if token in optional_value_flags and i + 1 < limit and native[i + 1].startswith("-"):
+                i += 1
+            else:
+                i += 2
+        elif canonical == "opencode" and model_backend._opencode_is_clustered_non_model_value_flag(token):
+            i += 2
         else:
             i += 1
 
@@ -710,51 +1323,157 @@ def _check_native_overrides(
     system_prompt: bool,
     has_providers: bool,
     hardened: bool,
+    active_gateway: bool = False,
+    locked_perms: bool | None = None,
+    allowed_pi_providers: frozenset[str] | None = None,
 ) -> None:
-    locked_perms = bool(fragment.get("permissions", {}).get("locked"))
+    effective_locked = bool(fragment.get("permissions", {}).get("locked"))
+    if locked_perms is not None:
+        effective_locked = effective_locked or locked_perms
     managed_prompt = system_prompt and "system_prompt" in fragment
     if ident == "codex_cli":
         if _codex_has_profile_flag(native_options):
-            raise ValueError("environment_permissions_locked" if locked_perms else "environment_native_flag_forbidden")
-        for setting in assignments:
-            parts = _assignment_key_parts(setting)
-            if not parts:
+            raise ValueError(
+                "environment_permissions_locked" if effective_locked else "environment_native_flag_forbidden"
+            )
+        if model_backend._codex_first_subcommand(native_options) in model_backend._CODEX_FORBIDDEN_SUBCOMMANDS:
+            raise ValueError("environment_native_flag_forbidden")
+        idx = 0
+        while idx < len(native_options):
+            tok = native_options[idx]
+            flag, has_eq, _ = tok.partition("=")
+            if flag in {"--oss", "--local-provider", "--enable", "--disable"}:
+                raise ValueError("environment_native_flag_forbidden")
+            if (active_gateway or has_providers or hardened or effective_locked) and flag in {
+                "--remote",
+                "--remote-auth-token-env",
+                "--cloud",
+                "--env",
+                "--ignore-user-config",
+                "--ignore-rules",
+            }:
+                raise ValueError("environment_native_flag_forbidden")
+            if active_gateway and flag in model_backend._CODEX_MANAGED_FORBIDDEN_FLAGS:
+                raise ValueError("environment_native_flag_forbidden")
+            if not has_eq and tok in model_backend._CODEX_VALUE_FLAGS:
+                idx += 2
                 continue
+            idx += 1
+        for setting in assignments:
+            parts = _assignment_key_parts(setting, strict=True, allow_escapes=False)
             head = parts[0]
             if head in _CODEX_ALWAYS_BLOCKED_CONFIG_KEYS:
                 raise ValueError("environment_native_config_forbidden")
+            if head in _CODEX_RESTRICTED_CONFIG_KEYS and (active_gateway or hardened or effective_locked):
+                raise ValueError("environment_native_config_forbidden")
             if head == "profiles":
                 raise ValueError(
-                    "environment_permissions_locked" if locked_perms else "environment_native_config_forbidden"
+                    "environment_permissions_locked" if effective_locked else "environment_native_config_forbidden"
                 )
             if head == "model_instructions_file" and managed_prompt:
                 raise ValueError("environment_launch_channel_conflict")
-            if head in _CODEX_ENDPOINT_OVERRIDE_KEYS:
+            if head in {"approval_policy", "sandbox_mode"}:
+                if len(parts) > 1:
+                    raise ValueError("environment_native_config_forbidden")
+                raw_val = _split_codex_assignment(setting)[2]
+                _decode_codex_value_lower(raw_val)
+                if "\n" in raw_val or "\r" in raw_val:
+                    raise ValueError("environment_native_config_forbidden")
+            if head in _CODEX_ENDPOINT_OVERRIDE_KEYS or (
+                head.startswith("model_provider") and head != "model_provider"
+            ):
                 raise ValueError("environment_provider_override_forbidden")
-            if head == "model_provider" and (has_providers or hardened or locked_perms):
+            if head == "model_provider" and (active_gateway or has_providers or hardened or effective_locked):
                 raise ValueError("environment_provider_override_forbidden")
-    elif ident == "claude_code" and managed_prompt:
+    elif ident == "claude_code":
+        if model_backend._claude_first_subcommand(native_options) in model_backend._CLAUDE_FORBIDDEN_SUBCOMMANDS:
+            raise ValueError("environment_native_flag_forbidden")
         for token in native_options:
             flag = token.partition("=")[0]
-            if flag in {"--system-prompt", "--system-prompt-file"}:
+            if flag in {"--settings", "--setting-sources", "--remote-control"}:
+                raise ValueError("environment_native_flag_forbidden")
+            if managed_prompt and flag in {"--system-prompt", "--system-prompt-file"}:
                 raise ValueError("environment_launch_channel_conflict")
-    elif ident == "pi" and managed_prompt:
+    elif ident == "opencode":
+        restricted_opencode = active_gateway or has_providers or hardened or effective_locked
+        if (
+            restricted_opencode
+            and model_backend._opencode_first_subcommand(native_options)
+            in model_backend._OPENCODE_FORBIDDEN_MANAGED_SUBCOMMANDS
+        ):
+            raise ValueError("environment_native_flag_forbidden")
+        idx = 0
+        while idx < len(native_options):
+            token = native_options[idx]
+            flag, has_eq, _ = token.partition("=")
+            if flag == "--auto":
+                raise ValueError(
+                    "environment_permissions_locked" if effective_locked else "environment_native_flag_forbidden"
+                )
+            if restricted_opencode and flag == "--attach":
+                raise ValueError("environment_native_flag_forbidden")
+            if not has_eq and (
+                token in model_backend._OPENCODE_VALUE_FLAGS
+                or model_backend._opencode_is_clustered_model_flag(token)
+                or model_backend._opencode_is_clustered_non_model_value_flag(token)
+            ):
+                idx += 2
+                continue
+            idx += 1
+    elif ident == "pi":
+        idx = 0
+        while idx < len(native_options):
+            token = native_options[idx]
+            flag, has_eq, val = token.partition("=")
+            if model_backend._pi_token_is_approve_flag(token):
+                raise ValueError(
+                    "environment_permissions_locked" if effective_locked else "environment_native_flag_forbidden"
+                )
+            if managed_prompt and flag in {"--system-prompt", "--append-system-prompt"}:
+                raise ValueError("environment_launch_channel_conflict")
+            if active_gateway:
+                if flag == "--api-key":
+                    raise ValueError("environment_native_flag_forbidden")
+                if flag == "--provider":
+                    prov_val = val if has_eq else (native_options[idx + 1] if idx + 1 < len(native_options) else "")
+                    if not prov_val or prov_val not in (allowed_pi_providers or frozenset()):
+                        raise ValueError("environment_provider_override_forbidden")
+            if not has_eq and token in model_backend._PI_VALUE_FLAGS:
+                idx += 2
+                continue
+            idx += 1
+    elif ident == "antigravity":
         for token in native_options:
             flag = token.partition("=")[0]
-            if flag in {"--system-prompt", "--append-system-prompt"}:
-                raise ValueError("environment_launch_channel_conflict")
+            if flag in {"--remote-agent", "--remote-control"}:
+                raise ValueError("environment_native_flag_forbidden")
 
 
-def _mode(fragment: dict[str, Any], explicit: str | None, default: str | None, native: list[str]) -> str:
+def _mode(
+    fragment: dict[str, Any],
+    explicit: str | None,
+    default: str | None,
+    native: list[str],
+    *,
+    default_overrides_profile: bool = False,
+    locked_perms: bool | None = None,
+) -> str:
     policy = fragment.get("permissions", {})
-    if policy.get("locked"):
-        native_options = native[: native.index("--")] if "--" in native else native
+    effective_locked = bool(policy.get("locked"))
+    if locked_perms is not None:
+        effective_locked = effective_locked or locked_perms
+    if effective_locked:
+        ident = fragment.get("environment")
+        native_options, _ = model_backend.split_harness_options(ident, native)
+        codex_assignments = _extract_codex_assignments(native_options) if ident == "codex_cli" else ()
         if "yolo" in (explicit, default) or _native_requests_permission_bypass(
-            fragment.get("environment"), native_options
+            ident, native_options, codex_assignments
         ):
             raise ValueError("environment_permissions_locked")
         return "native"
     mode = explicit
+    if not mode and default_overrides_profile and default:
+        mode = default
     if not mode and policy.get("source") == "profile":
         mode = policy["mode"]
     if not mode:
@@ -764,11 +1483,344 @@ def _mode(fragment: dict[str, Any], explicit: str | None, default: str | None, n
     return mode
 
 
-def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None = None,
-                effort: str | None = None, permissions: str | None = None,
-                native_args: list[str] | None = None, system_prompt: bool = True, mcp: bool = True,
-                protocol_selection: dict[str, Any] | None = None, managed: bool = False,
-                use_defaults: bool = True, extra_env: Mapping[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
+def _resolve_plan_defaults(
+    csk_home: Path,
+    ident: str,
+    *,
+    profile: str,
+    project_id: str | None,
+    use_defaults: bool,
+    interactive_operator: bool,
+    legacy_v1_interactive: bool,
+    owner: str,
+    launch_class: str,
+    non_interactive: bool,
+) -> tuple[launch_defaults.ResolvedLaunchDefaults, bool, bool, bool]:
+    """Load and merge launch-defaults.json with strict interactive-TTY gating for v2.
+
+    Returns ``(resolved, has_scoped_model_or_effort, has_scoped_permissions, is_v2_file)``.
+    """
+    if not use_defaults:
+        return launch_defaults.ResolvedLaunchDefaults(applied=False), False, False, False
+    path = launch_defaults.launch_defaults_path(csk_home)
+    if not os.path.lexists(path):
+        return launch_defaults.ResolvedLaunchDefaults(applied=False), False, False, False
+    if interactive_operator:
+        store = launch_defaults.load_launch_defaults(csk_home)
+        resolved = launch_defaults.resolve_launch_defaults(
+            csk_home,
+            ident,
+            profile=profile,
+            project_id=project_id,
+            owner=owner,
+            launch_class=launch_class,
+            use_defaults=True,
+            check_tty=True,
+            non_interactive=non_interactive,
+        )
+        prof_entry = store.profiles.get(profile, {}).get(ident)
+        proj_entry = store.projects.get(project_id, {}).get(ident) if project_id else None
+        has_scoped_model = any(
+            entry is not None and (entry.model is not None or entry.effort is not None)
+            for entry in (prof_entry, proj_entry)
+        )
+        has_scoped_perms = any(
+            entry is not None and entry.permissions is not None
+            for entry in (prof_entry, proj_entry)
+        )
+        return resolved, has_scoped_model, has_scoped_perms, (store.schema_version == 2)
+    # Non-interactive / non-operator / non-TTY / station / CI path:
+    # NEVER apply schema v2 launch_defaults! Only preserve legacy schema v1 compatibility
+    # (model/effort for non-TTY v1 callers; v1 permissions only when stdin+stdout are TTY).
+    try:
+        raw_doc = protocol_json.loads(protocol_json.read_bytes(path, follow_symlinks=False))
+    except FileNotFoundError:
+        return launch_defaults.ResolvedLaunchDefaults(applied=False), False, False, False
+    except (OSError, protocol_json.ProtocolJSONError):
+        return launch_defaults.ResolvedLaunchDefaults(applied=False), False, False, False
+    if not isinstance(raw_doc, dict) or raw_doc.get("schema_version") != 1:
+        return launch_defaults.ResolvedLaunchDefaults(applied=False), False, False, False
+    store = launch_defaults.load_launch_defaults(csk_home)
+    entry = store.defaults.get(ident)
+    if entry is None:
+        return launch_defaults.ResolvedLaunchDefaults(applied=False), False, False, False
+    v1_perms = entry.permissions if legacy_v1_interactive else None
+    return (
+        launch_defaults.ResolvedLaunchDefaults(
+            model=entry.model,
+            effort=entry.effort,
+            permissions=v1_perms,
+            allow_destructive_bypass=False,
+            env={},
+            args=(),
+            applied=True,
+        ),
+        False,
+        False,
+        False,
+    )
+
+
+@dataclass(frozen=True)
+class PlannedLaunch:
+    """Result of offline ``plan()`` or live ``launch_plan()`` realization."""
+
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    route: gateway_config.ResolvedNetworkRoute
+    offline: bool
+    symbolic_gateway: dict[str, Any] | None = None
+    cleanup_callbacks: tuple[Callable[[], None], ...] = ()
+    settings_path: Path | None = None
+    ca_bundle_path: Path | None = None
+    mapped_providers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    backend: str | None = None
+    symbolic_local_model: dict[str, Any] | None = None
+
+
+def _validate_cli_gateway_arg(cli_gateway: str | None) -> str | None:
+    if cli_gateway is None:
+        return None
+    if cli_gateway in {"direct", "inherit"} or is_valid_identifier(cli_gateway):
+        return cli_gateway
+    raise gateway_config.GatewayConfigError(
+        "gateway_config_invalid",
+        "invalid --gateway selector; must be a portable identifier or 'direct'",
+    )
+
+
+def _validate_cli_backend_arg(cli_backend: str | None) -> str | None:
+    if cli_backend is None:
+        return None
+    if cli_backend == "inherit":
+        return cli_backend
+    if not cli_backend.startswith("local:") or not is_valid_identifier(cli_backend.removeprefix("local:")):
+        raise ValueError("usage: --backend must match 'local:<id>'")
+    return cli_backend
+
+
+def _installed_harnesses_in_path(path_env: str | None = None) -> tuple[str, ...]:
+    """Return canonical harness IDs whose executable is currently discoverable on PATH."""
+    search = os.environ.get("PATH", "") if path_env is None else path_env
+    if not search:
+        return ()
+    found: list[str] = []
+    for ident, adapter in ADAPTERS.items():
+        if shutil.which(adapter.executable, path=search) is not None:
+            found.append(ident)
+    return tuple(found)
+
+
+def _resolve_effective_profile_name(
+    machine_cfg: config.GlobalConfig,
+    *,
+    explicit_profile: str | None,
+    project_id: str | None,
+    env_id: str,
+    station_record: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Resolve effective profile name before network route evaluation."""
+    if isinstance(explicit_profile, str) and explicit_profile:
+        return explicit_profile
+    if station_record is not None:
+        raw_station_profile = station_record.get("profile")
+        if isinstance(raw_station_profile, str) and raw_station_profile:
+            return raw_station_profile
+    if project_id:
+        proj_cfg = machine_cfg.projects.get(project_id)
+        proj_profile = getattr(proj_cfg, "default_profile", None) if proj_cfg is not None else None
+        if isinstance(proj_profile, str) and proj_profile and proj_profile != "inherit":
+            return proj_profile
+    policy = machine_cfg.agent_policy()
+    raw_scoped = policy.get("scoped_current", {}).get(env_id)
+    if isinstance(raw_scoped, str) and raw_scoped:
+        return raw_scoped
+    raw_current = policy.get("current_profile")
+    if isinstance(raw_current, str) and raw_current:
+        return raw_current
+    return None
+
+
+def _derive_profile_gateway_binding(
+    machine_cfg: config.GlobalConfig,
+    profile_name: str | None,
+    settings: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Return ``(profile_gateway, gateway_mode)`` from profile metadata and ``network.gateway_bindings``."""
+    raw_gw = (settings.get("gateway") if isinstance(settings, Mapping) else None) or (
+        machine_cfg.network.gateway_bindings.get(profile_name) if profile_name else None
+    )
+    profile_gateway = raw_gw if isinstance(raw_gw, str) and raw_gw else None
+    raw_mode = settings.get("gateway_mode") if isinstance(settings, Mapping) else None
+    gateway_mode = raw_mode if isinstance(raw_mode, str) and raw_mode else None
+    return profile_gateway, gateway_mode
+
+
+def _enforce_required_profile_gateway(
+    route: gateway_config.ResolvedNetworkRoute,
+    *,
+    profile_name: str | None,
+    gateway_mode: str | None,
+    offline: bool = False,
+) -> None:
+    """Fail closed with ``gateway_slot_unbound`` whenever ``gateway_mode == 'required'`` resolves to direct/None."""
+    if gateway_mode != "required":
+        return
+    unbound = (
+        route.route not in {"gateway", "proxy"}
+        or route.gateway_id in (None, "", "direct")
+        or (not offline and route.gateway is None)
+    )
+    if unbound:
+        raise gateway_config.GatewayConfigError(
+            "gateway_slot_unbound",
+            f"profile {profile_name!r} requires a bound gateway (gateway_mode='required')",
+        )
+
+
+def _resolve_effective_network_route(
+    machine_cfg: config.GlobalConfig,
+    *,
+    project_id: str | None = None,
+    profile_gateway: str | None = None,
+    cli_gateway: str | None = None,
+    cli_route: str | None = None,
+    offline: bool = False,
+) -> gateway_config.ResolvedNetworkRoute:
+    """Resolve monotonic network route with System Policy floor, lock, and sensitive_egress guards."""
+    validated_gw = _validate_cli_gateway_arg(cli_gateway)
+    locks = set(agent_config.system_locks())
+    sys_route_floor = getattr(machine_cfg.network, "system_route_floor", None)
+    proj_gw_raw = (
+        machine_cfg.projects[project_id].gateway
+        if project_id and project_id in machine_cfg.projects
+        else None
+    )
+    direct_requested = (
+        validated_gw == "direct"
+        or cli_route == "direct"
+        or profile_gateway == "direct"
+        or proj_gw_raw == "direct"
+    )
+    if (direct_requested or cli_route == "auto") and sys_route_floor in {"gateway", "proxy"}:
+        raise gateway_config.GatewayConfigError(
+            "policy_widening_forbidden",
+            "direct or auto route violates system policy network.route floor",
+        )
+
+    # Pre-check direct override refusals even when `network.gateways` has no profile records yet.
+    if not machine_cfg.network.gateways and direct_requested:
+        if (
+            ("network.route" in locks and machine_cfg.network.route in {"gateway", "proxy"})
+            or ("network.gateway" in locks and machine_cfg.network.gateway not in {None, "direct"})
+            or ("network.sensitive_egress" in locks and machine_cfg.network.sensitive_egress)
+        ):
+            raise gateway_config.GatewayConfigError(
+                "policy_widening_forbidden",
+                "direct route violates locked system network policy",
+            )
+        if machine_cfg.network.sensitive_egress:
+            raise gateway_config.GatewayConfigError(
+                "network_route_conflict",
+                "direct egress is forbidden while network.sensitive_egress=true",
+            )
+
+    try:
+        return gateway_config.resolve_network_route(
+            machine_cfg,
+            system_locks=locks,
+            profile_gateway=profile_gateway,
+            project_id=project_id,
+            cli_route=cli_route,
+            cli_gateway=validated_gw,
+        )
+    except gateway_config.GatewayConfigError as exc:
+        # Preserve offline `--check` compatibility when a symbolic gateway name is
+        # configured in system/profile/project config without `network.gateways` definitions yet.
+        if (
+            exc.code == "gateway_unknown"
+            and offline
+            and validated_gw is None
+            and cli_route is None
+            and not machine_cfg.network.gateways
+            and _resolve_active_gateway(machine_cfg, project_id, profile_gateway=profile_gateway)
+        ):
+            symbolic_id: str | None = machine_cfg.network.gateway
+            if profile_gateway and profile_gateway not in {"", "inherit", "direct"} and "network.gateway" not in locks:
+                symbolic_id = profile_gateway
+            if project_id and project_id in machine_cfg.projects and "network.gateway" not in locks:
+                proj_gw = machine_cfg.projects[project_id].gateway
+                if isinstance(proj_gw, str) and proj_gw not in {"", "inherit", "direct"}:
+                    symbolic_id = proj_gw
+            return gateway_config.ResolvedNetworkRoute(
+                route="gateway",
+                gateway_id=symbolic_id,
+                gateway=None,
+                source="symbolic",
+                locked=bool({"network.route", "network.gateway"} & locks),
+                sensitive_egress=bool(machine_cfg.network.sensitive_egress),
+                posture=machine_cfg.security_posture,
+                internal_no_proxy_suffixes=tuple(machine_cfg.network.internal_no_proxy_suffixes),
+            )
+        raise
+
+
+def _resolve_effective_backend(
+    machine_cfg: config.GlobalConfig,
+    *,
+    project_id: str | None,
+    cli_backend: str | None,
+    cli_gateway: str | None,
+) -> str | None:
+    validated_backend = _validate_cli_backend_arg(cli_backend)
+    if validated_backend is not None:
+        return None if validated_backend == "inherit" else validated_backend
+    if cli_gateway is not None:
+        return None
+    if project_id and project_id in machine_cfg.projects:
+        proj_backend = machine_cfg.projects[project_id].backend
+        if isinstance(proj_backend, str) and proj_backend and proj_backend != "inherit":
+            return proj_backend
+    return None
+
+
+def _build_launch_plan(
+    csk_home: Path,
+    fragment: dict[str, Any],
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    permissions: str | None = None,
+    native_args: list[str] | None = None,
+    system_prompt: bool = True,
+    mcp: bool = True,
+    protocol_selection: dict[str, Any] | None = None,
+    managed: bool = False,
+    use_defaults: bool = True,
+    extra_env: Mapping[str, str] | None = None,
+    active_gateway: bool | None = None,
+    core_launch_env: Mapping[str, str] | None = None,
+    owner: str = "operator",
+    launch_class: str | None = None,
+    non_interactive: bool = False,
+    station: bool = False,
+    project_id: str | None = None,
+    allow_destructive_bypass: bool | None = None,
+    harness_version: str | None = None,
+    gateway_session: gateway_sidecar.GatewaySession | None = None,
+    offline: bool = False,
+    cli_gateway: str | None = None,
+    cli_route: str | None = None,
+    backend: str | None = None,
+    profile_gateway: str | None = None,
+    session_dir: Path | None = None,
+    cwd: Path | None = None,
+    local_binding: model_backend.LocalModelBinding | None = None,
+    allow_open_local_session: bool = False,
+    opencode_version_probe: Callable[[str], str | None] | None = None,
+    codex_help_probe: Callable[[str], str] | None = None,
+    claude_version_probe: Callable[[str], str | None] | None = None,
+) -> PlannedLaunch:
     revision = fragment.get("fragment")
     if revision not in {f"launch-env-fragment-v{n}" for n in (1, 2, 3, 4, 5, 7, 9)}:
         raise ValueError("environment_fragment_unsupported")
@@ -781,25 +1833,15 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
         raise ValueError("environment_fragment_home_invalid")
     if fragment.get("home") and fragment["home"] != {"transport": "flag", "path": str(home)}:
         raise ValueError("environment_fragment_home_invalid")
-    native = list(native_args or [])
-    settings = load_profile(csk_home,profile,ident)
-    advertised = {k:fragment[k] for k in ("path_prepend","command_root") if k in fragment}
-    if (settings["pin"] != "sha256:"+fragment["profile"]["lock_sha256"] or
-            advertised != settings["command_fragment"]):
+    cli_native = list(native_args or [])
+    settings = load_profile(csk_home, profile, ident)
+    advertised = {k: fragment[k] for k in ("path_prepend", "command_root") if k in fragment}
+    if (
+        settings["pin"] != "sha256:" + fragment["profile"]["lock_sha256"]
+        or advertised != settings["command_fragment"]
+    ):
         raise ValueError("profile_command_root_invalid")
-    machine = _defaults(csk_home, ident) if use_defaults else {}
-    choice = {**machine, **settings.get("models", {}).get(ident, {})}
-    mode = _mode(fragment, permissions, machine.get("permissions"), native)
-    from .agent_command_path import assemble
-    selected_root = None
-    if fragment.get("path_prepend") or fragment.get("command_root"):
-        from .agent_profiles import verify_command_root
-        selected_root = verify_command_root(csk_home, fragment, profile_data=settings)
-    base_path, final_path = assemble(csk_home, selected_root, os.environ.get("PATH",""), managed=managed)
-    executable = shutil.which(ADAPTERS[ident].executable,path=base_path) if base_path else None
-    if executable is None:
-        raise ValueError("environment_executable_missing")
-    argv = [str(Path(executable).absolute())]
+
     cfg_path = config.config_path()
     target_cfg_path = (
         cfg_path
@@ -807,70 +1849,396 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
         else (csk_home / "config.json" if (csk_home / "config.json").exists() else cfg_path)
     )
     machine_cfg = config.load_config(target_cfg_path, quiet=True)
-    knobs = machine_cfg.agent_policy()
-    groups = settings.get("providers", {}).get(ident, {})
-    admitted_env: set[str] = set()
-    passable = knobs.get("passable_env_names", [])
-    if isinstance(passable, (list, tuple, set, frozenset)):
-        admitted_env.update(item for item in passable if isinstance(item, str))
-    admitted_env.update(entry["env_name"] for entry in groups.values())
-    mcp_frag = fragment.get("mcp")
-    if isinstance(mcp_frag, dict):
-        admitted_env.update(item for item in mcp_frag.get("env_names", ()) if isinstance(item, str))
-    mac_claude = ident == "claude_code" and sys.platform == "darwin"
-    isolation = knobs.get("isolation", {}).get(profile, {}).get(
-        ident, "isolated" if mac_claude else "shared"
+    if project_id is None and cwd is not None:
+        project_id = _match_registered_project_alias(machine_cfg, cwd)
+    derived_profile_gw, profile_gateway_mode = _derive_profile_gateway_binding(machine_cfg, profile, settings)
+    effective_profile_gateway = profile_gateway if profile_gateway is not None else derived_profile_gw
+    effective_owner = "station" if (managed or station) else owner
+    effective_launch_class = (
+        launch_class
+        if launch_class is not None
+        else ("station" if (managed or station) else ("non_interactive" if non_interactive else "interactive"))
     )
-    env = _scrub_child_env(
-        os.environ,
+    interactive_operator = is_interactive_operator_tty(
+        owner=effective_owner,
+        launch_class=effective_launch_class,
+        non_interactive=non_interactive,
+        managed=managed,
+        station=station,
+    )
+    legacy_v1_interactive = _is_legacy_v1_interactive(
+        owner=effective_owner,
+        launch_class=effective_launch_class,
+        non_interactive=non_interactive,
+        managed=managed,
+        station=station,
+    )
+    resolved_defaults, has_scoped_model, has_scoped_perms, is_v2_defaults = _resolve_plan_defaults(
+        csk_home,
         ident,
-        isolation=isolation,
-        has_providers=bool(groups),
-        admitted=frozenset(admitted_env),
+        profile=profile,
+        project_id=project_id,
+        use_defaults=use_defaults,
+        interactive_operator=interactive_operator,
+        legacy_v1_interactive=legacy_v1_interactive,
+        owner=effective_owner,
+        launch_class=effective_launch_class,
+        non_interactive=non_interactive,
     )
-    env.update(fragment["env"])
-    env["PATH"] = final_path
-    if ident == "antigravity":
-        argv.extend(["--gemini_dir", str(home)])
-    if ident == "muse" and native[:1] in (["exec"], ["serve"]):
-        argv.append(native.pop(0))
-    if fragment.get("root_context", {}).get("exclusive"):
-        if ident != "muse" or "serve" in argv:
-            raise ValueError("environment_root_context_unsupported")
-        argv.extend(["--no-foreign-personal-context"] if "exec" in argv else ["-c", "context.foreign_personal_skills=false"])
-    if ident == "muse" and revision in {"launch-env-fragment-v1", "launch-env-fragment-v2", "launch-env-fragment-v3"}:
-        raise ValueError("environment_fragment_unsupported")
-    store = codex_overrides(fragment)
-    native_options = native[:native.index("--")] if "--" in native else native
-    assignments = _extract_codex_assignments(native_options)
-    if fragment.get("permissions", {}).get("locked") and _native_requests_permission_bypass(
-        ident, native_options, assignments
-    ):
-        raise ValueError("environment_permissions_locked")
-    _check_native_overrides(
-        ident,
-        fragment,
-        native_options,
-        assignments,
-        system_prompt=system_prompt,
-        has_providers=bool(groups),
-        hardened=(machine_cfg.security_posture == "hardened"),
+    locked_perms = _is_permissions_locked_native(fragment, machine_cfg, profile)
+    adb_locked_false = _is_destructive_bypass_locked_false(machine_cfg)
+    # permissions.allow_destructive_bypass is a false_wins floor: it must be explicitly
+    # granted by machine/System Policy even when the key is not locked.
+    adb_machine_allowed = config.effective_allow_destructive_bypass(machine_cfg)
+    if is_v2_defaults and resolved_defaults.applied:
+        launch_defaults.enforce_launch_defaults_policy(
+            resolved_defaults,
+            permissions_locked_native=locked_perms,
+            allow_destructive_bypass_locked_false=adb_locked_false or not adb_machine_allowed,
+        )
+
+    requested_destructive_bypass = (
+        allow_destructive_bypass
+        if allow_destructive_bypass is not None
+        else (resolved_defaults.allow_destructive_bypass if resolved_defaults.applied else False)
     )
-    for key, value in store.items():
-        if ident != "codex_cli" or key != "cli_auth_credentials_store" or value not in {"file", "keyring"}:
-            raise ValueError("environment_credential_conflict")
-        if any(_assignment_key_parts(setting) == (key,) for setting in assignments):
-            raise ValueError("environment_credential_conflict")
-        argv.extend(["-c", key + "=" + json.dumps(value)])
-    if ident == "antigravity" and any(arg.split("=", 1)[0].lstrip("-") in {"gemini-dir", "gemini_dir"} for arg in native):
-        raise ValueError("environment_fragment_home_invalid")
-    _channels(fragment, home, argv, env, prompt=system_prompt, mcp=mcp)
-    if groups:
-        agent_models.admit_provider_names(settings, ident, knobs)
-    for entry in groups.values():
-        if not env.get(entry["env_name"]):
-            raise ValueError("profile_provider_variable_missing")
-    if extra_env:
+    observed_harness_version = harness_version
+    if requested_destructive_bypass:
+        if locked_perms or adb_locked_false:
+            raise launch_defaults.LaunchDefaultsError(
+                "policy_widening_forbidden",
+                "allow_destructive_bypass is forbidden by system policy",
+            )
+        if not adb_machine_allowed:
+            raise launch_defaults.LaunchDefaultsError(
+                "policy_widening_forbidden",
+                "allow_destructive_bypass is not granted by machine policy "
+                "(permissions.allow_destructive_bypass is false)",
+            )
+        if not interactive_operator:
+            raise launch_defaults.LaunchDefaultsError(
+                "policy_widening_forbidden",
+                "allow_destructive_bypass requires an interactive operator TTY launch",
+            )
+        if ident != "claude_code" or (
+            harness_version is not None and not _is_destructive_bypass_build_qualified(ident, harness_version)
+        ):
+            raise launch_defaults.LaunchDefaultsError(
+                "policy_widening_forbidden",
+                "allow_destructive_bypass requires a qualified harness build",
+            )
+
+    effective_backend = _resolve_effective_backend(
+        machine_cfg,
+        project_id=project_id,
+        cli_backend=backend,
+        cli_gateway=cli_gateway,
+    )
+    symbolic_local_model: dict[str, Any] | None = None
+    local_session_cleanup: list[Callable[[], None]] = []
+
+    if effective_backend is not None or local_binding is not None:
+        if cli_gateway is not None or cli_route in {"gateway", "proxy"} or gateway_session is not None:
+            raise gateway_config.GatewayConfigError(
+                "network_route_conflict",
+                "cannot combine an active managed gateway route with a local model backend",
+            )
+        strict_local_policy = local_models.enforce_local_models_enabled(machine_cfg)
+        if local_binding is None and effective_backend is not None:
+            model_id = effective_backend.removeprefix("local:")
+            resolved_local_profile = local_models.get_local_model_profile(csk_home, model_id)
+            local_models.enforce_local_model_policy(machine_cfg, resolved_local_profile)
+            local_models.validate_harness_local_model_compatibility(ident, resolved_local_profile)
+            if offline:
+                local_binding = local_models.build_local_model_binding(
+                    resolved_local_profile,
+                    session_dir=session_dir,
+                    offline=True,
+                )
+                symbolic_local_model = {
+                    "backend": effective_backend,
+                    "model_id": resolved_local_profile.id,
+                    "engine": resolved_local_profile.engine,
+                    "lifecycle": resolved_local_profile.lifecycle,
+                    "served_model_id": resolved_local_profile.effective_served_model_id,
+                    "dialects": list(resolved_local_profile.dialects),
+                    "proxy_url": local_binding.proxy_base_url,
+                    "admin_pinned": resolved_local_profile.admin_pinned,
+                    "containment": local_models.TIER1_CONTAINMENT_LABEL,
+                }
+            elif allow_open_local_session:
+                local_session = local_models.open_local_model_session(
+                    csk_home,
+                    model_id,
+                    machine_cfg,
+                    session_dir=session_dir,
+                )
+                local_session_cleanup.append(local_session.close)
+                local_binding = local_session.binding
+            else:
+                raise local_models.LocalModelError(
+                    "local_model_session_required",
+                    f"live local model backend {effective_backend!r} requires a LocalModelBinding or cleanup_callbacks",
+                )
+        elif local_binding is not None:
+            if effective_backend is not None:
+                model_id = effective_backend.removeprefix("local:")
+                resolved_local_profile = local_models.get_local_model_profile(csk_home, model_id)
+                local_models.enforce_local_model_policy(machine_cfg, resolved_local_profile)
+                local_models.validate_harness_local_model_compatibility(ident, resolved_local_profile)
+            elif strict_local_policy:
+                if not local_binding.admin_pinned:
+                    raise local_models.LocalModelError(
+                        "policy_widening_forbidden",
+                        f"programmatic local_binding {local_binding.model_id!r} is not admin-pinned and "
+                        "cannot run under sensitive_egress or locked System Policy gateway routing",
+                    )
+                sys_local_models = local_models.load_system_local_models()
+                matched_sys = next(
+                    (
+                        prof
+                        for prof in sys_local_models.values()
+                        if prof.admin_pinned
+                        and local_binding.model_id in {prof.id, prof.effective_served_model_id}
+                    ),
+                    None,
+                )
+                if matched_sys is None:
+                    raise local_models.LocalModelError(
+                        "policy_widening_forbidden",
+                        f"programmatic local_binding {local_binding.model_id!r} does not match any "
+                        "admin-pinned System Policy local model",
+                    )
+                local_models.enforce_local_model_policy(machine_cfg, matched_sys)
+                local_models.validate_harness_local_model_compatibility(ident, matched_sys)
+
+    try:
+        if local_binding is not None:
+            resolved_route = gateway_config.ResolvedNetworkRoute(
+                route="direct",
+                gateway_id=None,
+                gateway=None,
+                source="local_backend",
+                locked=False,
+                sensitive_egress=bool(machine_cfg.network.sensitive_egress),
+                posture=machine_cfg.security_posture,
+            )
+            gateway_policy_active = False
+            effective_active_gateway = True
+        else:
+            resolved_route = _resolve_effective_network_route(
+                machine_cfg,
+                project_id=project_id,
+                profile_gateway=effective_profile_gateway,
+                cli_gateway=cli_gateway,
+                cli_route=cli_route,
+                offline=offline,
+            )
+            _enforce_required_profile_gateway(
+                resolved_route,
+                profile_name=profile,
+                gateway_mode=profile_gateway_mode,
+                offline=offline,
+            )
+            gateway_policy_active = resolved_route.route in {"gateway", "proxy"} and resolved_route.gateway is not None
+            if gateway_policy_active or resolved_route.route in {"gateway", "proxy"}:
+                effective_active_gateway = True
+            elif active_gateway is not None:
+                effective_active_gateway = bool(active_gateway)
+            else:
+                effective_active_gateway = False
+
+        # Live launch_plan() MUST fail closed with gateway_session_required whenever gateway
+        # policy is active without an acquired GatewaySession, and refuse network_route_conflict
+        # if a GatewaySession is passed while gateway policy is inactive.
+        if gateway_policy_active:
+            assert resolved_route.gateway is not None
+            if not offline:
+                if gateway_session is None:
+                    raise gateway_config.GatewayConfigError(
+                        "gateway_session_required",
+                        f"active gateway {resolved_route.gateway.id!r} requires an acquired GatewaySession",
+                    )
+                if gateway_session.gateway_id != resolved_route.gateway.id:
+                    raise gateway_config.GatewayConfigError(
+                        "network_route_conflict",
+                        f"gateway session {gateway_session.gateway_id!r} does not match resolved gateway "
+                        f"{resolved_route.gateway.id!r}",
+                    )
+        elif gateway_session is not None:
+            raise gateway_config.GatewayConfigError(
+                "network_route_conflict",
+                f"gateway session {gateway_session.gateway_id!r} cannot be supplied when gateway policy is inactive",
+            )
+
+        default_args = list(resolved_defaults.args) if resolved_defaults.applied else []
+        muse_subcommand: str | None = None
+        if ident == "muse" and cli_native[:1] in (["exec"], ["serve"]):
+            muse_subcommand = cli_native.pop(0)
+        native = [*default_args, *cli_native]
+        profile_model_choice = settings.get("models", {}).get(ident, {})
+        choice: dict[str, Any] = {}
+        if resolved_defaults.applied:
+            if resolved_defaults.model is not None:
+                choice["model"] = resolved_defaults.model
+            if resolved_defaults.effort is not None:
+                choice["effort"] = resolved_defaults.effort
+        if has_scoped_model:
+            choice = {**profile_model_choice, **choice}
+        else:
+            choice = {**choice, **profile_model_choice}
+        default_perms = resolved_defaults.runtime_permissions if resolved_defaults.applied else None
+        mode = _mode(
+            fragment,
+            permissions,
+            default_perms,
+            native,
+            default_overrides_profile=has_scoped_perms,
+            locked_perms=locked_perms,
+        )
+
+        from .agent_command_path import assemble
+
+        selected_root = None
+        if fragment.get("path_prepend") or fragment.get("command_root"):
+            from .agent_profiles import verify_command_root
+
+            selected_root = verify_command_root(csk_home, fragment, profile_data=settings)
+        base_path, final_path = assemble(csk_home, selected_root, os.environ.get("PATH", ""), managed=managed)
+        executable = shutil.which(ADAPTERS[ident].executable, path=base_path) if base_path else None
+        if executable is None:
+            raise ValueError("environment_executable_missing")
+        argv = [str(Path(executable).absolute())]
+
+        if requested_destructive_bypass and observed_harness_version is None and not offline:
+            # Qualify the binary that will actually run; never trust the static adapter version.
+            if claude_version_probe is not None:
+                raw_version = claude_version_probe(argv[0])
+            else:
+                raw_version = probe_claude_version(argv[0], path_env=base_path)
+            observed_harness_version = parse_claude_version(raw_version)
+            if not _is_destructive_bypass_build_qualified(ident, observed_harness_version):
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    "allow_destructive_bypass requires a qualified harness build "
+                    f"(observed claude version: {observed_harness_version or 'unknown'})",
+                )
+        destructive_bypass_granted = (
+            ident == "claude_code"
+            and bool(requested_destructive_bypass)
+            and interactive_operator
+            and not locked_perms
+            and not adb_locked_false
+            and adb_machine_allowed
+            and _is_destructive_bypass_build_qualified(ident, observed_harness_version)
+        )
+        knobs = machine_cfg.agent_policy()
+        groups = settings.get("providers", {}).get(ident, {})
+
+        # Fail closed deterministically on unmapped external profile.providers BEFORE env checks.
+        if gateway_policy_active and groups:
+            assert resolved_route.gateway is not None
+            preview_base = (
+                gateway_session.proxy_url
+                if (not offline and gateway_session is not None)
+                else resolved_route.gateway.url
+            )
+            gateway_config.map_profile_providers(
+                resolved_route.gateway,
+                {ident: groups},
+                local_proxy_base_url=preview_base,
+            )
+
+        admitted_env: set[str] = set()
+        passable = knobs.get("passable_env_names", [])
+        if isinstance(passable, (list, tuple, set, frozenset)):
+            admitted_env.update(item for item in passable if isinstance(item, str))
+        provider_env_names = frozenset(entry["env_name"] for entry in groups.values())
+        admitted_env.update(provider_env_names)
+        mcp_frag = fragment.get("mcp")
+        if isinstance(mcp_frag, dict):
+            admitted_env.update(item for item in mcp_frag.get("env_names", ()) if isinstance(item, str))
+        mac_claude = ident == "claude_code" and sys.platform == "darwin"
+        isolation = knobs.get("isolation", {}).get(profile, {}).get(
+            ident, "isolated" if mac_claude else "shared"
+        )
+        raw_xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        real_xdg_data_home = Path(raw_xdg_data) if raw_xdg_data else None
+        env = _scrub_child_env(
+            os.environ,
+            ident,
+            isolation=isolation,
+            has_providers=bool(groups),
+            admitted=frozenset(admitted_env),
+            active_gateway=effective_active_gateway,
+            core_launch_env=core_launch_env,
+            provider_env_names=provider_env_names,
+        )
+        env.update(fragment["env"])
+        env["PATH"] = final_path
+        if ident == "antigravity":
+            argv.extend(["--gemini_dir", str(home)])
+        if ident == "muse" and muse_subcommand is not None:
+            argv.append(muse_subcommand)
+        if fragment.get("root_context", {}).get("exclusive"):
+            if ident != "muse" or "serve" in argv:
+                raise ValueError("environment_root_context_unsupported")
+            argv.extend(
+                ["--no-foreign-personal-context"] if "exec" in argv else ["-c", "context.foreign_personal_skills=false"]
+            )
+        if ident == "muse" and revision in {"launch-env-fragment-v1", "launch-env-fragment-v2", "launch-env-fragment-v3"}:
+            raise ValueError("environment_fragment_unsupported")
+        store = codex_overrides(fragment)
+        native_options, _ = model_backend.split_harness_options(ident, native)
+        assignments = _extract_codex_assignments(native_options)
+        if locked_perms and _native_requests_permission_bypass(ident, native_options, assignments):
+            raise ValueError("environment_permissions_locked")
+        allowed_pi_providers: frozenset[str] | None = None
+        if ident == "pi" and effective_active_gateway:
+            if local_binding is not None:
+                allowed_pi_providers = frozenset({"csk_local"})
+            elif gateway_policy_active and resolved_route.gateway is not None:
+                pi_allowed_set: set[str] = set(groups.keys())
+                gw_prefixes = resolved_route.gateway.provider_prefixes
+                if gw_prefixes.get("anthropic"):
+                    pi_allowed_set.add("anthropic")
+                if gw_prefixes.get("openai"):
+                    pi_allowed_set.add("openai")
+                    pi_allowed_set.add("openai-codex")
+                if gw_prefixes.get("chatgpt_codex"):
+                    pi_allowed_set.add("openai-codex")
+                if gw_prefixes.get("openrouter"):
+                    pi_allowed_set.add("openrouter")
+                allowed_pi_providers = frozenset(pi_allowed_set)
+            else:
+                allowed_pi_providers = frozenset(groups.keys())
+        _check_native_overrides(
+            ident,
+            fragment,
+            native_options,
+            assignments,
+            system_prompt=system_prompt,
+            has_providers=bool(groups),
+            hardened=(machine_cfg.security_posture == "hardened"),
+            active_gateway=effective_active_gateway,
+            locked_perms=locked_perms,
+            allowed_pi_providers=allowed_pi_providers,
+        )
+        for key, value in store.items():
+            if ident != "codex_cli" or key != "cli_auth_credentials_store" or value not in {"file", "keyring"}:
+                raise ValueError("environment_credential_conflict")
+            if any(_assignment_key_parts(setting) == (key,) for setting in assignments):
+                raise ValueError("environment_credential_conflict")
+            argv.extend(["-c", key + "=" + json.dumps(value)])
+        if ident == "antigravity" and any(arg.split("=", 1)[0].lstrip("-") in {"gemini-dir", "gemini_dir"} for arg in native):
+            raise ValueError("environment_fragment_home_invalid")
+        _channels(fragment, home, argv, env, prompt=system_prompt, mcp=mcp)
+        if groups:
+            agent_models.admit_provider_names(settings, ident, knobs)
+        for entry in groups.values():
+            if not env.get(entry["env_name"]):
+                raise ValueError("profile_provider_variable_missing")
+
         protected_runtime: set[str] = set(fragment["env"].keys())
         protected_runtime.update(entry["env_name"] for entry in groups.values())
         mcp_section = fragment.get("mcp")
@@ -879,181 +2247,1397 @@ def launch_plan(csk_home: Path, fragment: dict[str, Any], *, model: str | None =
             for channel in mcp_section.get("channels", ()):
                 if isinstance(channel, dict) and isinstance(channel.get("variable"), str):
                     protected_runtime.add(channel["variable"])
-        validated_extra = _validate_extra_env_mapping(extra_env, protected_keys=protected_runtime)
-        env.update(validated_extra)
-    selected = model or choice.get("model")
-    native_model, native_model_value = _parse_native_model(native_options)
-    if selected and not native_model:
-        provider, bare = agent_models.provider_selection(ident, selected, groups)
-        if provider and bare is not None:
-            selected = provider + "/" + bare
-    effort = effort or choice.get("effort")
-    if protocol_selection is not None:
-        protocol_selection.update(model=selected, effort=effort)
-        if ident == "codex_cli" and selected and "/" in selected:
-            provider, _, bare = selected.partition("/")
-            if provider in groups:
-                if bare not in groups[provider]["models"]:
+        precedence_env_keys: set[str] = set()
+        if resolved_defaults.applied and resolved_defaults.env:
+            protected_upper = frozenset(k.upper() for k in protected_runtime)
+            for def_key, def_val in resolved_defaults.env.items():
+                if def_key.upper() in protected_upper or (
+                    effective_active_gateway and _is_managed_route_or_proxy_env(def_key)
+                ):
+                    raise launch_defaults.LaunchDefaultsError(
+                        ENV_RESERVED_NAME,
+                        f"launch defaults env {def_key!r} conflicts with protected runtime env",
+                    )
+                env[def_key] = def_val
+                precedence_env_keys.add(def_key)
+        if extra_env:
+            validated_extra = _validate_extra_env_mapping(
+                extra_env,
+                protected_keys=protected_runtime,
+                active_gateway=effective_active_gateway,
+            )
+            env.update(validated_extra)
+            precedence_env_keys.update(validated_extra.keys())
+
+        selected = model or choice.get("model")
+        native_model, native_model_value = _parse_native_model(native_options, env_id=ident)
+        if selected and not native_model:
+            provider, bare = agent_models.provider_selection(ident, selected, groups)
+            if provider and bare is not None:
+                selected = provider + "/" + bare
+        effort = effort or choice.get("effort")
+        selected_for_adapter = selected if (protocol_selection is None or ident == "opencode") else None
+        selected_provider_for_adapter: str | None = None
+        if protocol_selection is not None:
+            protocol_selection.update(model=selected, effort=effort)
+            if ident == "codex_cli":
+                if selected and "/" in selected:
+                    provider, _, bare = selected.partition("/")
+                    if provider in groups:
+                        if bare not in groups[provider]["models"]:
+                            raise ValueError("profile_provider_model_unknown")
+                        protocol_selection.update(model=bare, provider=provider)
+                if not protocol_selection.get("provider") and len(groups) == 1:
+                    protocol_selection["provider"] = next(iter(groups))
+                raw_selected_prov = protocol_selection.get("provider")
+                if isinstance(raw_selected_prov, str) and raw_selected_prov:
+                    selected_provider_for_adapter = raw_selected_prov
+            selected = effort = None
+        if selected and not native_model:
+            parts = selected.split("/", 1)
+            if ident == "codex_cli" and len(parts) == 2 and parts[0] in groups:
+                if parts[1] not in groups[parts[0]]["models"]:
                     raise ValueError("profile_provider_model_unknown")
-                protocol_selection.update(model=bare, provider=provider)
-        selected = effort = None
-    if selected and not native_model:
-        parts = selected.split("/", 1)
-        if ident == "codex_cli" and len(parts) == 2 and parts[0] in groups:
-            if parts[1] not in groups[parts[0]]["models"]:
-                raise ValueError("profile_provider_model_unknown")
-            argv.extend(["-c", "model_provider=" + json.dumps(parts[0]), "--model", parts[1]])
+                argv.extend(["-c", "model_provider=" + json.dumps(parts[0]), "--model", parts[1]])
+            else:
+                argv.extend([ADAPTERS[ident].model_flag, selected])
+        elif ident == "codex_cli" and groups and protocol_selection is None:
+            resolved_provider: str | None = None
+            if native_model and native_model_value:
+                n_provider, n_bare = agent_models.provider_selection(ident, native_model_value, groups)
+                if n_provider is not None:
+                    resolved_provider = n_provider
+                    if n_bare is not None and native_model_value == f"{n_provider}/{n_bare}":
+                        _rewrite_native_model(native, native_model_value, n_bare)
+            if resolved_provider is None and choice.get("model"):
+                try:
+                    c_provider, _ = agent_models.provider_selection(ident, choice.get("model"), groups)
+                except ValueError:
+                    c_provider = None
+                resolved_provider = c_provider
+            if resolved_provider is None and len(groups) == 1:
+                resolved_provider = next(iter(groups))
+            if resolved_provider is not None:
+                argv.extend(["-c", "model_provider=" + json.dumps(resolved_provider)])
+        effort_flag = ADAPTERS[ident].effort_flag
+        if ident == "codex_cli":
+            native_effort = any(_assignment_key_parts(item) == ("model_reasoning_effort",) for item in assignments)
         else:
-            argv.extend([ADAPTERS[ident].model_flag, selected])
-    elif ident == "codex_cli" and groups and protocol_selection is None:
-        resolved_provider: str | None = None
-        if native_model and native_model_value:
-            n_provider, n_bare = agent_models.provider_selection(ident, native_model_value, groups)
-            if n_provider is not None:
-                resolved_provider = n_provider
-                if n_bare is not None and native_model_value == f"{n_provider}/{n_bare}":
-                    _rewrite_native_model(native, native_model_value, n_bare)
-        if resolved_provider is None and choice.get("model"):
+            effort_names = {effort_flag, "--effort"} if ident == "muse" else {effort_flag}
+            native_effort = any(arg.partition("=")[0] in effort_names for arg in native_options)
+        if effort and not native_effort:
+            argv.extend([effort_flag, "model_reasoning_effort=" + json.dumps(effort) if ident == "codex_cli" else effort])
+        if mode == "yolo":
+            bypass = ADAPTERS[ident].yolo_flag
+            if not bypass:
+                raise ValueError("permission_policy_unsupported")
+            argv.append(bypass)
+            if destructive_bypass_granted:
+                env[DESTRUCTIVE_BYPASS_ENV] = "1"
+        else:
+            destructive_bypass_granted = False
+        from .agent_machine_claude import apply
+
+        apply(csk_home, ident, env, precedence_keys=frozenset(precedence_env_keys))
+        if not destructive_bypass_granted:
+            env.pop(DESTRUCTIVE_BYPASS_ENV, None)
+
+        final_argv = argv + native
+        adapted_cleanup: list[Callable[[], None]] = list(local_session_cleanup)
+        settings_path: Path | None = None
+        ca_bundle_out: Path | None = None
+        mapped_providers_out: dict[str, dict[str, Any]] = {}
+        symbolic_gateway: dict[str, Any] | None = None
+
+        state_dir = agent_env._state(csk_home, profile, ident)
+        if gateway_policy_active:
+            assert resolved_route.gateway is not None
+            route_no_proxy = tuple(resolved_route.internal_no_proxy_suffixes)
+            if offline:
+                gw_binding = model_backend.GatewaySessionBinding.offline_symbolic(
+                    resolved_route.gateway,
+                    posture=resolved_route.posture,
+                    internal_no_proxy_suffixes=route_no_proxy,
+                )
+            else:
+                assert gateway_session is not None
+                gw_binding = model_backend.GatewaySessionBinding.from_session(
+                    resolved_route.gateway,
+                    gateway_session,
+                    posture=resolved_route.posture,
+                    session_dir=session_dir,
+                    internal_no_proxy_suffixes=route_no_proxy,
+                )
+            adapted = model_backend.bind_model_backend(
+                ident,
+                final_argv,
+                env,
+                gateway_binding=gw_binding,
+                home=home,
+                state_dir=state_dir,
+                project_dir=cwd,
+                profile_providers=({ident: groups} if groups else None),
+                selected_model=selected_for_adapter,
+                selected_provider=selected_provider_for_adapter,
+                harness_version=harness_version,
+                opencode_version_probe=opencode_version_probe,
+                codex_help_probe=codex_help_probe,
+                real_xdg_data_home=real_xdg_data_home,
+                claude_destructive_bypass=destructive_bypass_granted,
+            )
+            final_argv = adapted.argv
+            env = adapted.env
+            adapted_cleanup.extend(adapted.cleanup_callbacks)
+            settings_path = adapted.settings_path
+            ca_bundle_out = adapted.ca_bundle_path
+            mapped_providers_out = dict(adapted.mapped_providers)
+            if ident == "opencode" and protocol_selection is not None:
+                if adapted.provider_id:
+                    protocol_selection["provider_id"] = adapted.provider_id
+                oc_cfg = adapted.metadata.get("opencode_config")
+                oc_model = oc_cfg.get("model") if isinstance(oc_cfg, Mapping) else None
+                if isinstance(oc_model, str) and oc_model:
+                    protocol_selection["model"] = oc_model
+                else:
+                    cur_model = protocol_selection.get("model")
+                    id_map = adapted.metadata.get("opencode_provider_id_map")
+                    if isinstance(cur_model, str) and "/" in cur_model and isinstance(id_map, Mapping):
+                        orig_prov, orig_bare = cur_model.split("/", 1)
+                        mapped_id = id_map.get(orig_prov)
+                        if isinstance(mapped_id, str) and mapped_id:
+                            protocol_selection["model"] = f"{mapped_id}/{orig_bare}"
+            if offline:
+                symbolic_gateway = {
+                    "route": "gateway",
+                    "gateway_id": resolved_route.gateway.id,
+                    "url": resolved_route.gateway.url,
+                    "proxy_url": gw_binding.proxy_base_url,
+                    "capability_header": resolved_route.gateway.capability_header,
+                    "connect_relay": resolved_route.gateway.connect_relay is not None,
+                    "mapped_providers": sorted(mapped_providers_out.keys()),
+                }
+        elif local_binding is not None:
+            adapted = model_backend.bind_model_backend(
+                ident,
+                final_argv,
+                env,
+                local_binding=local_binding,
+                home=home,
+                state_dir=state_dir,
+                project_dir=cwd,
+                selected_model=selected_for_adapter,
+                selected_provider=selected_provider_for_adapter,
+                harness_version=harness_version,
+                opencode_version_probe=opencode_version_probe,
+                codex_help_probe=codex_help_probe,
+                real_xdg_data_home=real_xdg_data_home,
+                claude_destructive_bypass=destructive_bypass_granted,
+            )
+            final_argv = adapted.argv
+            env = adapted.env
+            adapted_cleanup.extend(adapted.cleanup_callbacks)
+            settings_path = adapted.settings_path
+            ca_bundle_out = adapted.ca_bundle_path
+            if ident == "opencode" and protocol_selection is not None:
+                if adapted.provider_id:
+                    protocol_selection["provider_id"] = adapted.provider_id
+                oc_cfg = adapted.metadata.get("opencode_config")
+                oc_model = oc_cfg.get("model") if isinstance(oc_cfg, Mapping) else None
+                if isinstance(oc_model, str) and oc_model:
+                    protocol_selection["model"] = oc_model
+        else:
+            if resolved_route.route in {"gateway", "proxy"} and offline:
+                symbolic_gateway = {
+                    "route": "gateway",
+                    "gateway_id": resolved_route.gateway_id,
+                    "proxy_url": "http://127.0.0.1:<p1>",
+                    "connect_relay": False,
+                    "mapped_providers": [],
+                }
+            adapted = model_backend.bind_model_backend(
+                ident,
+                final_argv,
+                env,
+                home=home,
+                state_dir=state_dir,
+                claude_destructive_bypass=destructive_bypass_granted,
+                session_dir=session_dir,
+                offline=offline,
+            )
+            final_argv = adapted.argv
+            env = adapted.env
+            adapted_cleanup.extend(adapted.cleanup_callbacks)
+            settings_path = adapted.settings_path
+
+        return PlannedLaunch(
+            argv=tuple(final_argv),
+            env=env,
+            route=resolved_route,
+            offline=offline,
+            symbolic_gateway=symbolic_gateway,
+            cleanup_callbacks=tuple(adapted_cleanup),
+            settings_path=settings_path,
+            ca_bundle_path=ca_bundle_out,
+            mapped_providers=mapped_providers_out,
+            backend=effective_backend,
+            symbolic_local_model=symbolic_local_model,
+        )
+    except BaseException:
+        if local_session_cleanup:
+            with contextlib.suppress(Exception):
+                _run_cleanup_callbacks(local_session_cleanup)
+        raise
+
+
+def plan(
+    csk_home: Path,
+    fragment: dict[str, Any],
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    permissions: str | None = None,
+    native_args: list[str] | None = None,
+    system_prompt: bool = True,
+    mcp: bool = True,
+    protocol_selection: dict[str, Any] | None = None,
+    managed: bool = False,
+    use_defaults: bool = True,
+    extra_env: Mapping[str, str] | None = None,
+    active_gateway: bool | None = None,
+    core_launch_env: Mapping[str, str] | None = None,
+    owner: str = "operator",
+    launch_class: str | None = None,
+    non_interactive: bool = False,
+    station: bool = False,
+    project_id: str | None = None,
+    allow_destructive_bypass: bool | None = None,
+    harness_version: str | None = None,
+    gateway_session: gateway_sidecar.GatewaySession | None = None,
+    offline: bool = True,
+    cli_gateway: str | None = None,
+    cli_route: str | None = None,
+    backend: str | None = None,
+    profile_gateway: str | None = None,
+    session_dir: Path | None = None,
+    cwd: Path | None = None,
+    local_binding: model_backend.LocalModelBinding | None = None,
+    opencode_version_probe: Callable[[str], str | None] | None = None,
+    codex_help_probe: Callable[[str], str] | None = None,
+    claude_version_probe: Callable[[str], str | None] | None = None,
+) -> PlannedLaunch:
+    """Offline symbolic planning (default ``offline=True``: zero sockets, network, tokens, or spawns)."""
+    return _build_launch_plan(
+        csk_home,
+        fragment,
+        model=model,
+        effort=effort,
+        permissions=permissions,
+        native_args=native_args,
+        system_prompt=system_prompt,
+        mcp=mcp,
+        protocol_selection=protocol_selection,
+        managed=managed,
+        use_defaults=use_defaults,
+        extra_env=extra_env,
+        active_gateway=active_gateway,
+        core_launch_env=core_launch_env,
+        owner=owner,
+        launch_class=launch_class,
+        non_interactive=non_interactive,
+        station=station,
+        project_id=project_id,
+        allow_destructive_bypass=allow_destructive_bypass,
+        harness_version=harness_version,
+        gateway_session=gateway_session,
+        offline=offline,
+        cli_gateway=cli_gateway,
+        cli_route=cli_route,
+        backend=backend,
+        profile_gateway=profile_gateway,
+        session_dir=session_dir,
+        cwd=cwd,
+        local_binding=local_binding,
+        opencode_version_probe=opencode_version_probe,
+        codex_help_probe=codex_help_probe,
+        claude_version_probe=claude_version_probe,
+    )
+
+
+def launch_plan(
+    csk_home: Path,
+    fragment: dict[str, Any],
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    permissions: str | None = None,
+    native_args: list[str] | None = None,
+    system_prompt: bool = True,
+    mcp: bool = True,
+    protocol_selection: dict[str, Any] | None = None,
+    managed: bool = False,
+    use_defaults: bool = True,
+    extra_env: Mapping[str, str] | None = None,
+    active_gateway: bool | None = None,
+    core_launch_env: Mapping[str, str] | None = None,
+    owner: str = "operator",
+    launch_class: str | None = None,
+    non_interactive: bool = False,
+    station: bool = False,
+    project_id: str | None = None,
+    allow_destructive_bypass: bool | None = None,
+    harness_version: str | None = None,
+    gateway_session: gateway_sidecar.GatewaySession | None = None,
+    offline: bool = False,
+    cli_gateway: str | None = None,
+    cli_route: str | None = None,
+    backend: str | None = None,
+    profile_gateway: str | None = None,
+    cleanup_callbacks: list[Callable[[], None]] | None = None,
+    session_dir: Path | None = None,
+    cwd: Path | None = None,
+    local_binding: model_backend.LocalModelBinding | None = None,
+    opencode_version_probe: Callable[[str], str | None] | None = None,
+    codex_help_probe: Callable[[str], str] | None = None,
+    claude_version_probe: Callable[[str], str | None] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Realize live ``(argv, env)``; fails closed ``gateway_session_required`` if active gateway has no session."""
+    planned = _build_launch_plan(
+        csk_home,
+        fragment,
+        model=model,
+        effort=effort,
+        permissions=permissions,
+        native_args=native_args,
+        system_prompt=system_prompt,
+        mcp=mcp,
+        protocol_selection=protocol_selection,
+        managed=managed,
+        use_defaults=use_defaults,
+        extra_env=extra_env,
+        active_gateway=active_gateway,
+        core_launch_env=core_launch_env,
+        owner=owner,
+        launch_class=launch_class,
+        non_interactive=non_interactive,
+        station=station,
+        project_id=project_id,
+        allow_destructive_bypass=allow_destructive_bypass,
+        harness_version=harness_version,
+        gateway_session=gateway_session,
+        offline=offline,
+        cli_gateway=cli_gateway,
+        cli_route=cli_route,
+        backend=backend,
+        profile_gateway=profile_gateway,
+        session_dir=session_dir,
+        cwd=cwd,
+        local_binding=local_binding,
+        allow_open_local_session=(cleanup_callbacks is not None and not offline),
+        opencode_version_probe=opencode_version_probe,
+        codex_help_probe=codex_help_probe,
+        claude_version_probe=claude_version_probe,
+    )
+    if cleanup_callbacks is not None and planned.cleanup_callbacks:
+        cleanup_callbacks.extend(planned.cleanup_callbacks)
+    return list(planned.argv), dict(planned.env)
+
+
+# ---------------------------------------------------------------------------
+# Foreground Supervised Main-Thread Popen & In-Process Gateway Thread
+# ---------------------------------------------------------------------------
+
+_UNSET_SETPRIV: Any = object()
+_TRUSTED_SETPRIV_PATHS: tuple[str, ...] = ("/usr/bin/setpriv", "/bin/setpriv")
+_WIN_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_LINUX_PR_SET_PDEATHSIG = 1
+_LINUX_PDEATHSIG_EXEC_SHIM = (
+    "import ctypes,os,signal,sys;"
+    "ppid=int(sys.argv[1]);argv=sys.argv[2:];"
+    "libc=ctypes.CDLL(None);"
+    "libc.prctl.argtypes=[ctypes.c_int,ctypes.c_ulong,ctypes.c_ulong,ctypes.c_ulong,ctypes.c_ulong];"
+    "libc.prctl.restype=ctypes.c_int;"
+    "rc=libc.prctl(1,signal.SIGTERM,0,0,0);"
+    "(os.kill(os.getpid(),signal.SIGTERM) if rc==0 and os.getppid()!=ppid else None);"
+    "os.execvp(argv[0],argv)"
+)
+
+
+def _configure_win32_supervision_kernel32(kernel32: Any) -> None:
+    """Declare explicit 64-bit Win32 ABI signatures for Job Object and console APIs."""
+    if kernel32 is None:
+        return
+    for name, argtypes, restype in (
+        ("CreateJobObjectW", [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
+        (
+            "SetInformationJobObject",
+            [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD],
+            wintypes.BOOL,
+        ),
+        ("AssignProcessToJobObject", [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
+        ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+        ("SetConsoleCtrlHandler", [ctypes.c_void_p, wintypes.BOOL], wintypes.BOOL),
+    ):
+        fn = getattr(kernel32, name, None)
+        if fn is not None:
+            with contextlib.suppress(AttributeError, TypeError):
+                fn.argtypes = argtypes
+                fn.restype = restype
+
+
+class _WinBasicLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _WinIoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _WinExtendedLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _WinBasicLimitInfo),
+        ("IoInfo", _WinIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _WindowsJobObject:
+    """Typed Windows Job Object wrapper configuring ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``."""
+
+    def __init__(self, *, kernel32: Any = None) -> None:
+        if kernel32 is None:
+            windll = getattr(ctypes, "windll", None)
+            kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
+        self._kernel32 = kernel32
+        _configure_win32_supervision_kernel32(self._kernel32)
+        self._handle: Any = None
+
+    @property
+    def handle(self) -> Any:
+        return self._handle
+
+    def create(self) -> Any:
+        if self._kernel32 is None:
+            return None
+        _configure_win32_supervision_kernel32(self._kernel32)
+        handle = self._kernel32.CreateJobObjectW(None, None)
+        if not handle or handle == _WIN_INVALID_HANDLE_VALUE:
+            raise OSError("CreateJobObjectW failed")
+        info = _WinExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = _WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = self._kernel32.SetInformationJobObject(
+            handle,
+            _WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            self._kernel32.CloseHandle(handle)
+            raise OSError("SetInformationJobObject failed")
+        self._handle = handle
+        return handle
+
+    def assign(self, process_handle: Any) -> bool:
+        if (
+            self._kernel32 is None
+            or not self._handle
+            or not process_handle
+            or process_handle == _WIN_INVALID_HANDLE_VALUE
+        ):
+            return False
+        return bool(self._kernel32.AssignProcessToJobObject(self._handle, process_handle))
+
+    def close(self) -> None:
+        if self._kernel32 is not None and self._handle:
+            handle = self._handle
+            self._handle = None
+            with contextlib.suppress(Exception):
+                self._kernel32.CloseHandle(handle)
+
+    def __enter__(self) -> _WindowsJobObject:
+        self.create()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+
+def _windows_set_ctrl_c_ignore(ignore: bool, *, kernel32: Any = None) -> bool:
+    """Toggle Windows parent ``CTRL_C_EVENT`` ignoring via ``SetConsoleCtrlHandler(None, ignore)``."""
+    if kernel32 is None:
+        if sys.platform != "win32":
+            return False
+        windll = getattr(ctypes, "windll", None)
+        kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
+    if kernel32 is None:
+        return False
+    _configure_win32_supervision_kernel32(kernel32)
+    return bool(kernel32.SetConsoleCtrlHandler(None, bool(ignore)))
+
+
+def _resolve_linux_setpriv() -> str | None:
+    """Locate trusted Linux ``setpriv`` binary without consulting untrusted PATH entries."""
+    if not sys.platform.startswith("linux"):
+        return None
+    for candidate in _TRUSTED_SETPRIV_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("setpriv", path=os.defpath)
+    if found and os.path.isfile(found) and os.access(found, os.X_OK):
+        return found
+    return None
+
+
+def _resolve_linux_pdeathsig_python(*, platform_name: str | None = None) -> str | None:
+    """Locate isolated Python executable usable for the Linux ``PR_SET_PDEATHSIG`` exec-shim."""
+    plat = sys.platform if platform_name is None else platform_name
+    if not plat.startswith("linux"):
+        return None
+    if getattr(sys, "frozen", False):
+        return None
+    exe = sys.executable
+    if not exe or not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL(None)
+            if not hasattr(libc, "prctl"):
+                return None
+        except OSError:
+            return None
+    return exe
+
+
+def _wrap_linux_pdeathsig(
+    argv: Sequence[str],
+    *,
+    posture: str = "permissive",
+    setpriv_path: Any = _UNSET_SETPRIV,
+    exec_shim_python: Any = _UNSET_SETPRIV,
+    platform_name: str | None = None,
+) -> list[str]:
+    """Wrap ``argv`` with Linux parent-death protection (never ``preexec_fn``).
+
+    Prefers trusted ``setpriv --pdeathsig SIGTERM --``. When ``setpriv`` is absent:
+      - In ``hardened`` posture, fails closed with ``gateway_pdeathsig_unavailable``.
+      - In standard/permissive posture on minimal Linux, falls back to an isolated
+        ``python -I -c`` exec-shim calling ``libc.prctl(PR_SET_PDEATHSIG, SIGTERM)``
+        and ``os.execvp()``; degrades to unwrapped ``argv`` only if no shim
+        interpreter is available.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    if not plat.startswith("linux") or not argv:
+        return list(argv)
+    resolved = _resolve_linux_setpriv() if setpriv_path is _UNSET_SETPRIV else setpriv_path
+    if isinstance(resolved, str) and resolved:
+        return [resolved, "--pdeathsig", "SIGTERM", "--", *argv]
+    if posture == "hardened":
+        raise gateway_config.GatewayConfigError(
+            "gateway_pdeathsig_unavailable",
+            "Linux parent-death protection (setpriv) is unavailable in hardened posture",
+        )
+    shim_py = (
+        _resolve_linux_pdeathsig_python(platform_name=plat)
+        if exec_shim_python is _UNSET_SETPRIV
+        else exec_shim_python
+    )
+    if isinstance(shim_py, str) and shim_py:
+        return [shim_py, "-I", "-c", _LINUX_PDEATHSIG_EXEC_SHIM, str(os.getpid()), *argv]
+    return list(argv)
+
+
+def _run_cleanup_callbacks(callbacks: list[Callable[[], None]]) -> None:
+    """Run registered cleanup callbacks in reverse order (idempotent; runs all even on error)."""
+    pending = list(reversed(callbacks))
+    callbacks.clear()
+    first_exc: BaseException | None = None
+    for cb in pending:
+        try:
+            cb()
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
+
+
+def _translate_gateway_runtime_error(exc: BaseException) -> BaseException:
+    if isinstance(
+        exc,
+        (
+            gateway_auth.GatewayAuthError,
+            gateway_keychain.GatewayKeychainError,
+            gateway_proxy.GatewayProxyError,
+            gateway_connect.ConnectRelayError,
+            gateway_sidecar.GatewaySidecarError,
+        ),
+    ):
+        return gateway_config.GatewayConfigError(exc.code, str(exc))
+    return exc
+
+
+class _InProcessGatewaySupervisor:
+    """Dedicated background asyncio thread for ``:p1``, optional ``:p2``, and revocation watcher."""
+
+    def __init__(
+        self,
+        csk_home: Path,
+        gateway: gateway_config.GatewayProfile,
+        *,
+        posture: str = "permissive",
+        captured_proxy: str | None = None,
+        token_provider: gateway_proxy.TokenProvider | None = None,
+    ) -> None:
+        self._csk_home = csk_home
+        self._gateway = gateway
+        self._posture = posture
+        self._captured_proxy = captured_proxy
+        self._injected_token_provider = token_provider
+        self._ready = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._session: gateway_sidecar.GatewaySession | None = None
+        self._startup_error: BaseException | None = None
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._serve())
+        finally:
             try:
-                c_provider, _ = agent_models.provider_selection(ident, choice.get("model"), groups)
-            except ValueError:
-                c_provider = None
-            resolved_provider = c_provider
-        if resolved_provider is None and len(groups) == 1:
-            resolved_provider = next(iter(groups))
-        if resolved_provider is not None:
-            argv.extend(["-c", "model_provider=" + json.dumps(resolved_provider)])
-    effort_flag = ADAPTERS[ident].effort_flag
-    if ident == "codex_cli":
-        native_effort = any(_assignment_key_parts(item) == ("model_reasoning_effort",) for item in assignments)
-    else:
-        effort_names = {effort_flag, "--effort"} if ident == "muse" else {effort_flag}
-        native_effort = any(arg.partition("=")[0] in effort_names for arg in native_options)
-    if effort and not native_effort:
-        argv.extend([effort_flag, "model_reasoning_effort=" + json.dumps(effort) if ident == "codex_cli" else effort])
-    if mode == "yolo":
-        bypass = ADAPTERS[ident].yolo_flag
-        if not bypass:
-            raise ValueError("permission_policy_unsupported")
-        argv.append(bypass)
-    from .agent_machine_claude import apply
-    apply(csk_home, ident, env)
-    return argv + native, env
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            finally:
+                loop.close()
+                self._loop = None
+
+    async def _serve(self) -> None:
+        stop_event = asyncio.Event()
+        self._stop_event = stop_event
+        epoch_file = self._csk_home / "state" / "gateways" / f"{self._gateway.id}.epoch"
+        token_provider: gateway_proxy.TokenProvider | None = None
+        owns_manager = False
+        proxy_server: gateway_proxy.ReverseProxyServer | None = None
+        connect_server: gateway_connect.ConnectRelayServer | None = None
+
+        try:
+            if self._injected_token_provider is not None:
+                token_provider = self._injected_token_provider
+            elif self._gateway.auth.mode == "none":
+                token_provider = gateway_proxy.StaticTokenProvider(
+                    "",
+                    epoch_file=epoch_file,
+                    allow_empty=True,
+                )
+            else:
+                manager = gateway_auth.GatewayTokenManager(
+                    self._csk_home,
+                    self._gateway,
+                    posture=self._posture,
+                    proxy_url=self._captured_proxy,
+                )
+                token_provider = manager
+                owns_manager = True
+
+            # Verify revocation and acquire an initial valid access token BEFORE
+            # binding local listeners or spawning the harness so missing/revoked
+            # credentials fail closed upfront (`gateway_login_required` / `gateway_session_revoked`).
+            acheck_revoked = getattr(token_provider, "acheck_revoked", None)
+            if callable(acheck_revoked):
+                if await acheck_revoked():
+                    raise gateway_auth.GatewayAuthError(
+                        "gateway_session_revoked",
+                        f"gateway {self._gateway.id!r} session has been revoked",
+                    )
+            elif gateway_proxy._provider_is_revoked(token_provider):
+                raise gateway_auth.GatewayAuthError(
+                    "gateway_session_revoked",
+                    f"gateway {self._gateway.id!r} session has been revoked",
+                )
+            if self._gateway.auth.mode != "none":
+                try:
+                    token = await token_provider.get_access_token()
+                except (
+                    gateway_auth.GatewayAuthError,
+                    gateway_keychain.GatewayKeychainError,
+                    gateway_proxy.GatewayProxyError,
+                ) as exc:
+                    if exc.code in {
+                        "gateway_not_authenticated",
+                        "gateway_token_unavailable",
+                        "gateway_token_expired",
+                        "gateway_refresh_failed",
+                    }:
+                        raise gateway_auth.GatewayAuthError(
+                            "gateway_login_required",
+                            f"gateway {self._gateway.id!r} requires login: {exc}",
+                        ) from exc
+                    raise
+                if not isinstance(token, str) or not token:
+                    raise gateway_auth.GatewayAuthError(
+                        "gateway_login_required",
+                        f"gateway {self._gateway.id!r} requires login",
+                    )
+            if owns_manager and isinstance(token_provider, gateway_auth.GatewayTokenManager):
+                token_provider.start_revocation_watcher()
+
+            proxy_cfg = gateway_proxy.ReverseProxyConfig.from_gateway_profile(
+                self._gateway,
+                captured_proxy=self._captured_proxy,
+                epoch_file=epoch_file,
+            )
+            proxy_server = gateway_proxy.ReverseProxyServer(proxy_cfg, token_provider)
+            await proxy_server.start()
+
+            if self._gateway.connect_relay is not None:
+                connect_cfg = gateway_connect.ConnectRelayConfig.from_gateway_profile(
+                    self._gateway,
+                    posture=self._posture,
+                    auth_mode="capability",
+                    captured_proxy=self._captured_proxy,
+                    epoch_file=epoch_file,
+                )
+                connect_server = gateway_connect.ConnectRelayServer(connect_cfg, token_provider)
+                await connect_server.start()
+
+            self._session = gateway_sidecar.GatewaySession(
+                session_id="gw-fg-" + uuid.uuid4().hex,
+                gateway_id=self._gateway.id,
+                idempotency_token=uuid.uuid4().hex,
+                holder_pid=os.getpid(),
+                proxy_port=proxy_server.port,
+                proxy_url=proxy_server.base_url,
+                capability_header=proxy_server.capability_header,
+                proxy_cap=proxy_server.capability,
+                connect_port=connect_server.port if connect_server is not None else None,
+                connect_url=connect_server.proxy_url if connect_server is not None else None,
+                connect_cap=connect_server.capability if connect_server is not None else None,
+                connect_auth_mode="capability" if connect_server is not None else "none",
+                sidecar_pid=os.getpid(),
+                state="bound",
+            )
+            self._ready.set()
+            await stop_event.wait()
+        except BaseException as exc:
+            if not self._ready.is_set():
+                self._startup_error = exc
+                self._ready.set()
+        finally:
+            if proxy_server is not None:
+                with contextlib.suppress(Exception):
+                    await proxy_server.stop()
+            if connect_server is not None:
+                with contextlib.suppress(Exception):
+                    await connect_server.stop()
+            if owns_manager and isinstance(token_provider, gateway_auth.GatewayTokenManager):
+                with contextlib.suppress(Exception):
+                    await token_provider.stop_revocation_watcher()
+                token_provider._cached_secret = None
+            elif self._injected_token_provider is None and isinstance(
+                token_provider, gateway_proxy.StaticTokenProvider
+            ):
+                token_provider.set_token("")
+
+    def start(self, *, timeout: float = 15.0) -> gateway_sidecar.GatewaySession:
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"csk-gateway-{self._gateway.id}",
+            daemon=True,
+        )
+        self._thread.start()
+        if not self._ready.wait(timeout=timeout):
+            self.stop()
+            raise gateway_config.GatewayConfigError(
+                "gateway_unreachable",
+                f"timed out starting local gateway proxy for {self._gateway.id!r}",
+            )
+        if self._startup_error is not None:
+            err = _translate_gateway_runtime_error(self._startup_error)
+            self.stop()
+            raise err
+        assert self._session is not None
+        return self._session
+
+    def stop(self, *, timeout: float = 10.0) -> None:
+        loop = self._loop
+        stop_ev = self._stop_event
+        if loop is not None and stop_ev is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(stop_ev.set)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        self._thread = None
+        self._session = None
+
+    def __enter__(self) -> gateway_sidecar.GatewaySession:
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.stop()
+
+
+def _run_supervised_foreground(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    cwd: Path | None = None,
+    pass_fds: Sequence[int] = (),
+    posture: str = "permissive",
+    on_spawn: Callable[[int], None] | None = None,
+    cleanup_callbacks: list[Callable[[], None]] | None = None,
+    setpriv_path: Any = _UNSET_SETPRIV,
+    use_pdeathsig: bool = True,
+) -> int:
+    """Spawn child strictly from the main thread in the foreground TTY process group.
+
+    Guarantees:
+      - NO ``start_new_session=True``, NO ``tcsetpgrp``, NO multithreaded ``preexec_fn``.
+      - Installs Python no-op handlers (NEVER ``SIG_IGN``) for ``SIGINT`` and ``SIGQUIT``
+        before ``Popen`` so the child inherits ``SIG_DFL`` and receives single ``SIGINT``
+        delivery from the foreground TTY process group.
+      - Forwards ``SIGTERM`` and ``SIGHUP`` to the child cleanly.
+      - Preserves ``pass_fds`` inheritance (``home_lease`` + optional ``native.lock``).
+      - Invokes ``on_spawn(child.pid)`` after spawn (for ``bind_process``).
+      - Wraps with Linux ``setpriv --pdeathsig SIGTERM`` when available (fail-closed in
+        ``hardened`` if unavailable); uses Windows Job Object ``KILL_ON_JOB_CLOSE`` +
+        ``CTRL_C_EVENT`` handling on Windows.
+      - Restores original signal handlers and runs ``cleanup_callbacks`` in ``finally``.
+      - Returns exact child exit code (``128 + signum`` for signal termination).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        if cleanup_callbacks is not None:
+            _run_cleanup_callbacks(cleanup_callbacks)
+        raise ValueError("environment_foreground_main_thread_required")
+    spawn_argv = (
+        _wrap_linux_pdeathsig(argv, posture=posture, setpriv_path=setpriv_path)
+        if use_pdeathsig
+        else list(argv)
+    )
+    valid_pass_fds: tuple[int, ...] = ()
+    if sys.platform != "win32" and os.name == "posix" and pass_fds:
+        valid_pass_fds = tuple(sorted({fd for fd in pass_fds if isinstance(fd, int) and fd >= 0}))
+        for fd in valid_pass_fds:
+            os.set_inheritable(fd, True)
+
+    child_ref: list[subprocess.Popen[bytes] | None] = [None]
+    saved_signals: list[tuple[int, Any]] = []
+    win_ctrl_c_installed = False
+    win_job: _WindowsJobObject | None = None
+
+    def _noop_foreground_signal(_signum: int, _frame: Any) -> None:
+        return None
+
+    def _forward_termination(signum: int, _frame: Any) -> None:
+        proc = child_ref[0]
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.send_signal(signum)
+
+    try:
+        if sys.platform == "win32":
+            if use_pdeathsig:
+                win_job = _WindowsJobObject()
+                try:
+                    job_handle = win_job.create()
+                except OSError as exc:
+                    if posture == "hardened":
+                        raise gateway_config.GatewayConfigError(
+                            "gateway_pdeathsig_unavailable",
+                            f"Windows Job Object parent-death protection failed in hardened posture: {exc}",
+                        ) from exc
+                    job_handle = None
+                if not job_handle and posture == "hardened":
+                    raise gateway_config.GatewayConfigError(
+                        "gateway_pdeathsig_unavailable",
+                        "Windows Job Object parent-death protection is unavailable in hardened posture",
+                    )
+        elif os.name == "posix":
+            # Install Python no-op callables (NEVER SIG_IGN!) so execve resets child
+            # SIGINT/SIGQUIT to SIG_DFL while the supervisor does not prematurely abort.
+            for noop_sig_name in ("SIGINT", "SIGQUIT"):
+                sig_num = getattr(signal, noop_sig_name, None)
+                if isinstance(sig_num, int):
+                    prev = signal.getsignal(sig_num)
+                    signal.signal(sig_num, _noop_foreground_signal)
+                    saved_signals.append((sig_num, prev))
+            for fwd_sig_name in ("SIGTERM", "SIGHUP"):
+                sig_num = getattr(signal, fwd_sig_name, None)
+                if isinstance(sig_num, int):
+                    prev = signal.getsignal(sig_num)
+                    signal.signal(sig_num, _forward_termination)
+                    saved_signals.append((sig_num, prev))
+
+        popen_kwargs: dict[str, Any] = {
+            "env": dict(env),
+            "cwd": str(cwd) if cwd is not None else None,
+        }
+        if sys.platform != "win32" and os.name == "posix" and valid_pass_fds:
+            popen_kwargs["pass_fds"] = valid_pass_fds
+
+        # On Windows, SetConsoleCtrlHandler(None, True) MUST be installed strictly
+        # AFTER Popen so IGNORE_CTRL_C is never inherited by the child harness.
+        child = subprocess.Popen(spawn_argv, **popen_kwargs)
+        child_ref[0] = child
+
+        if sys.platform == "win32":
+            if win_job is not None and win_job.handle:
+                child_handle = getattr(child, "_handle", None)
+                assigned = False
+                assign_err: OSError | None = None
+                if child_handle:
+                    try:
+                        assigned = bool(win_job.assign(child_handle))
+                    except OSError as exc:
+                        assign_err = exc
+                if not assigned and posture == "hardened":
+                    detail = "Windows Job Object process assignment failed in hardened posture"
+                    if assign_err is not None:
+                        detail = f"{detail}: {assign_err}"
+                    raise gateway_config.GatewayConfigError(
+                        "gateway_pdeathsig_unavailable",
+                        detail,
+                    ) from assign_err
+            elif use_pdeathsig and posture == "hardened":
+                raise gateway_config.GatewayConfigError(
+                    "gateway_pdeathsig_unavailable",
+                    "Windows Job Object parent-death protection is unavailable in hardened posture",
+                )
+            win_ctrl_c_installed = _windows_set_ctrl_c_ignore(True)
+
+        if on_spawn is not None:
+            try:
+                on_spawn(int(child.pid))
+            except ValueError as exc:
+                # A fast-exiting child can terminate (entering zombie/dead state) before
+                # bind_process inspects its incarnation. If the child has already exited,
+                # return its exit status cleanly instead of raising a false lease failure.
+                if str(exc) == "environment_lease_release_unconfirmed" and child.poll() is not None:
+                    rc = int(child.returncode)
+                    return (128 + (-rc)) if rc < 0 else rc
+                if child.poll() is None:
+                    with contextlib.suppress(OSError):
+                        child.terminate()
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            child.kill()
+                        with contextlib.suppress(Exception):
+                            child.wait(timeout=3)
+                raise
+            except BaseException:
+                if child.poll() is None:
+                    with contextlib.suppress(OSError):
+                        child.terminate()
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            child.kill()
+                        with contextlib.suppress(Exception):
+                            child.wait(timeout=3)
+                raise
+
+        rc = int(child.wait())
+        return (128 + (-rc)) if rc < 0 else rc
+    finally:
+        proc = child_ref[0]
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=3)
+        if win_job is not None:
+            win_job.close()
+        if win_ctrl_c_installed:
+            with contextlib.suppress(Exception):
+                _windows_set_ctrl_c_ignore(False)
+        for sig_num, prev in reversed(saved_signals):
+            with contextlib.suppress(Exception):
+                signal.signal(sig_num, prev)
+        if cleanup_callbacks is not None:
+            _run_cleanup_callbacks(cleanup_callbacks)
 
 
 def run(args: argparse.Namespace) -> int:
     harness_arg = getattr(args, "harness", None)
     target_arg = getattr(args, "target", None)
+    cli_gateway = _validate_cli_gateway_arg(getattr(args, "gateway", None))
+    cli_backend = _validate_cli_backend_arg(getattr(args, "backend", None))
+    if cli_gateway is not None and cli_backend is not None:
+        raise gateway_config.GatewayConfigError(
+            "network_route_conflict",
+            "cannot combine --gateway and --backend",
+        )
+
+    explicit_env_id: str | None = None
     if harness_arg is not None:
-        env_id = resolve_harness_id(harness_arg)
+        explicit_env_id = resolve_harness_id(harness_arg)
         project_target = target_arg
     elif target_arg in ADAPTERS:
-        env_id = target_arg
+        explicit_env_id = target_arg
         project_target = None
-        short = HARNESS_SHORT_NAMES[env_id]
+        short = HARNESS_SHORT_NAMES[explicit_env_id]
         print(
             f"deprecated: use --harness {short} (positional runtime id will be removed in the next major release)",
             file=sys.stderr,
         )
     elif target_arg in HARNESS_ALIASES:
-        env_id = resolve_harness_id(target_arg)
+        explicit_env_id = resolve_harness_id(target_arg)
         project_target = None
-        short = HARNESS_SHORT_NAMES[env_id]
+        short = HARNESS_SHORT_NAMES[explicit_env_id]
         print(
             f"deprecated: use --harness {short} (positional runtime id will be removed in the next major release)",
             file=sys.stderr,
         )
     else:
-        raise ValueError("usage: --harness is required")
-    args.env_id = env_id
+        project_target = target_arg
+
     want_json = bool(getattr(args, "json", False))
     if want_json and not args.check:
         raise ValueError("usage: --json is only supported with --check")
-    extra_env = parse_extra_env(list(getattr(args, "extra_env", []) or []))
     station_arg = getattr(args, "station", None)
     if station_arg and (project_target is not None or getattr(args, "cwd", None) is not None):
         raise ValueError("usage: --station cannot be combined with a project target or --cwd")
-    launch_cwd = _resolve_launch_cwd(project_target, getattr(args, "cwd", None))
-    from .agent_posture import admit_requested
-    admit_requested(args)
-    suffix = args.native_args
-    options = suffix[:suffix.index("--")] if "--" in suffix else suffix
-    if (env_id == "claude_code" and (
-            any(opt.partition("=")[0] in {"--bg", "--background"} for opt in options)
-            or options[:1] == ["respawn"])
-            or env_id == "antigravity" and options[:2] == ["remote-control", "start"]):
-        raise ValueError("environment_detached_lease_unverified")
-    root = config.config_path().parent.absolute()
+
     use_defaults = not bool(getattr(args, "no_defaults", False))
+    non_interactive = bool(getattr(args, "non_interactive", False))
+    effective_owner = "station" if station_arg else "operator"
+    effective_launch_class = "station" if station_arg else ("non_interactive" if non_interactive else "interactive")
+
+    launch_cwd, project_id = _resolve_launch_target(project_target, getattr(args, "cwd", None))
+    root = config.config_path().parent.absolute()
+    machine_cfg = config.load_config(quiet=True)
+
+    if explicit_env_id is not None:
+        env_id = explicit_env_id
+    else:
+        selection = gateway_config.resolve_harness_selector(
+            None,
+            cfg=machine_cfg,
+            project_id=project_id,
+            installed_harnesses=_installed_harnesses_in_path(),
+            owner=effective_owner,
+            launch_class=effective_launch_class,
+            non_interactive=non_interactive,
+            use_defaults=use_defaults,
+        )
+        env_id = selection.harness_id
+    args.env_id = env_id
+
     station = None
     if station_arg:
         from . import agent_native
+
         station = agent_native.select(root, args)
         launch_cwd = Path(station[1]["project"])
+        if project_id is None:
+            project_id = _match_registered_project_alias(machine_cfg, launch_cwd)
+
+    effective_profile = _resolve_effective_profile_name(
+        machine_cfg,
+        explicit_profile=args.profile,
+        project_id=project_id,
+        env_id=env_id,
+        station_record=(station[1] if station else None),
+    )
+    profile_settings: dict[str, Any] = {}
+    if effective_profile and is_valid_identifier(effective_profile):
+        with contextlib.suppress(ProfileError):
+            profile_settings = load_profile(root, effective_profile, env_id)
+    profile_gateway, profile_gateway_mode = _derive_profile_gateway_binding(
+        machine_cfg,
+        effective_profile,
+        profile_settings,
+    )
+
+    effective_backend = _resolve_effective_backend(
+        machine_cfg,
+        project_id=project_id,
+        cli_backend=cli_backend,
+        cli_gateway=cli_gateway,
+    )
+    resolved_local_profile: local_models.LocalModelProfile | None = None
+    if effective_backend is not None:
+        local_models.enforce_local_models_enabled(machine_cfg)
+        resolved_local_profile = local_models.get_local_model_profile(
+            root,
+            effective_backend.removeprefix("local:"),
+        )
+        local_models.enforce_local_model_policy(machine_cfg, resolved_local_profile)
+        local_models.validate_harness_local_model_compatibility(env_id, resolved_local_profile)
+        effective_route = gateway_config.ResolvedNetworkRoute(
+            route="direct",
+            gateway_id=None,
+            gateway=None,
+            source="local_backend",
+            locked=False,
+            sensitive_egress=bool(machine_cfg.network.sensitive_egress),
+            posture=machine_cfg.security_posture,
+        )
+        active_gateway = True
+    else:
+        effective_route = _resolve_effective_network_route(
+            machine_cfg,
+            project_id=project_id,
+            profile_gateway=profile_gateway,
+            cli_gateway=cli_gateway,
+            offline=bool(args.check),
+        )
+        _enforce_required_profile_gateway(
+            effective_route,
+            profile_name=effective_profile,
+            gateway_mode=profile_gateway_mode,
+            offline=bool(args.check),
+        )
+        active_gateway = effective_route.route in {"gateway", "proxy"}
+
+    extra_env = parse_extra_env(
+        list(getattr(args, "extra_env", []) or []),
+        active_gateway=active_gateway,
+    )
+    from .agent_posture import admit_requested
+
+    admit_requested(args)
+    suffix = args.native_args
+    options, _ = model_backend.split_harness_options(env_id, suffix)
+    if (
+        env_id == "claude_code"
+        and (
+            any(opt.partition("=")[0] in {"--bg", "--background", "--remote-control"} for opt in options)
+            or model_backend._claude_first_subcommand(options) in model_backend._CLAUDE_FORBIDDEN_SUBCOMMANDS
+        )
+        or env_id == "codex_cli"
+        and model_backend._codex_first_subcommand(options) in model_backend._CODEX_FORBIDDEN_SUBCOMMANDS
+        or env_id == "antigravity"
+        and options[:2] == ["remote-control", "start"]
+    ):
+        raise ValueError("environment_detached_lease_unverified")
+
+    effective_cwd = Path(station[1]["project"]) if station else (launch_cwd or Path.cwd())
+
     if args.check:
-        # Strictly read-only validation: never repair files, take write locks, or record trust lapses.
+        # Strictly offline read-only validation: ZERO sockets, ZERO network calls,
+        # ZERO tokens/secrets, ZERO harness spawns, and ZERO file repairs/writes.
         fragment = agent_env.resolve_environment(
-            root, env_id, args.profile, repair=False, record_lapse=False, cwd=launch_cwd
+            root, env_id, effective_profile, repair=False, record_lapse=False, cwd=launch_cwd
         )
         profile = fragment["profile"]["name"]
         with agent_env._lease_fd(root, env_id, profile, create=False, exclusive=False):
             pass
-        argv, environment = launch_plan(
-            root, fragment, model=args.model, effort=args.effort,
-            permissions=args.permissions, native_args=args.native_args,
-            system_prompt=args.system_prompt, mcp=args.mcp,
-            use_defaults=use_defaults, extra_env=extra_env,
+        planned = plan(
+            root,
+            fragment,
+            model=args.model,
+            effort=args.effort,
+            permissions=args.permissions,
+            native_args=args.native_args,
+            system_prompt=args.system_prompt,
+            mcp=args.mcp,
+            use_defaults=use_defaults,
+            extra_env=extra_env,
+            active_gateway=active_gateway,
+            owner=effective_owner,
+            launch_class=effective_launch_class,
+            non_interactive=non_interactive,
+            station=bool(station_arg),
+            project_id=project_id,
+            offline=True,
+            cli_gateway=cli_gateway,
+            backend=cli_backend,
+            profile_gateway=profile_gateway,
+            cwd=effective_cwd,
         )
-        checked = agent_models.check_catalogue(env_id, argv, environment, fragment)
-        payload = {
+        checked = agent_models.check_catalogue(
+            env_id,
+            list(planned.argv),
+            planned.env,
+            fragment,
+            offline=True,
+            profile_data=load_profile(root, profile, env_id),
+        )
+        payload: dict[str, Any] = {
             "environment": env_id,
             "harness": HARNESS_SHORT_NAMES[env_id],
             "profile": profile,
             "model_checked": checked,
-            "cwd": str(launch_cwd or Path.cwd()),
+            "cwd": str(effective_cwd),
+            "route": "local" if planned.backend is not None else planned.route.route,
         }
+        if planned.backend is not None:
+            payload["backend"] = planned.backend
+            payload["containment"] = local_models.TIER1_CONTAINMENT_LABEL
+        if planned.symbolic_local_model is not None:
+            payload["symbolic_local_model"] = planned.symbolic_local_model
+        if planned.route.gateway_id is not None:
+            payload["gateway"] = planned.route.gateway_id
+        if planned.symbolic_gateway is not None:
+            payload["symbolic_binding"] = planned.symbolic_gateway
         if want_json:
             print(json.dumps(payload, sort_keys=True))
         else:
+            extra_part = f" backend={terminal_text(planned.backend)}" if planned.backend else ""
             print(
                 f"ok: harness={payload['harness']} ({payload['environment']}) "
-                f"profile={terminal_text(profile)} cwd={terminal_text(payload['cwd'])}"
+                f"profile={terminal_text(profile)} cwd={terminal_text(payload['cwd'])}{extra_part}"
             )
         return 0
-    fragment = agent_env.resolve_environment(root, env_id, args.profile, repair=True, cwd=launch_cwd)
+
+    captured_proxy = gateway_config.capture_host_proxy_url(os.environ)
+    fragment = agent_env.resolve_environment(root, env_id, effective_profile, repair=True, cwd=launch_cwd)
     profile = fragment["profile"]["name"]
+    if effective_backend is None and profile != effective_profile:
+        resolved_profile_settings = load_profile(root, profile, env_id)
+        profile_gateway, profile_gateway_mode = _derive_profile_gateway_binding(
+            machine_cfg,
+            profile,
+            resolved_profile_settings,
+        )
+        effective_route = _resolve_effective_network_route(
+            machine_cfg,
+            project_id=project_id,
+            profile_gateway=profile_gateway,
+            cli_gateway=cli_gateway,
+            offline=False,
+        )
+        _enforce_required_profile_gateway(
+            effective_route,
+            profile_name=profile,
+            gateway_mode=profile_gateway_mode,
+            offline=False,
+        )
+        active_gateway = effective_route.route in {"gateway", "proxy"}
     with agent_env.home_lease(root, env_id, profile) as lease:
         if agent_env.resolve_environment(root, env_id, profile, cwd=launch_cwd) != fragment:
             raise ValueError("environment_generation_changed")
-        argv, environment = launch_plan(
-            root, fragment, model=args.model, effort=args.effort,
-            permissions=args.permissions, native_args=args.native_args,
-            system_prompt=args.system_prompt, mcp=args.mcp,
-            use_defaults=use_defaults, extra_env=extra_env,
-        )
-        if os.name == "posix":
-            os.set_inheritable(lease, True)
-            binding = agent_native.bind(*station, fragment, argv, environment, suffix=args.native_args) if station else contextlib.nullcontext()
-            with binding:
-                if station:
-                    os.chdir(station[1]["project"])
-                elif launch_cwd is not None:
-                    os.chdir(launch_cwd)
-                from .agent_env_trust import record_launch
-                record_launch(root, env_id, Path.cwd())
-                from .agent_process_lease import bind_process
-                bind_process(root, fragment, os.getpid(), "csk-run")
-                os.execve(argv[0], argv, environment)
-        with subprocess.Popen(argv, env=environment, cwd=str(launch_cwd) if launch_cwd is not None else None) as child:
+
+        gw_cm: contextlib.AbstractContextManager[gateway_sidecar.GatewaySession | None]
+        if (
+            effective_backend is None
+            and effective_route.route in {"gateway", "proxy"}
+            and effective_route.gateway is not None
+        ):
+            gw_cm = _InProcessGatewaySupervisor(
+                root,
+                effective_route.gateway,
+                posture=effective_route.posture,
+                captured_proxy=captured_proxy,
+            )
+        else:
+            gw_cm = contextlib.nullcontext(None)
+
+        local_session: local_models.LocalModelSession | None = None
+        cleanup_callbacks: list[Callable[[], None]] = []
+        with gw_cm as gw_session:
             try:
-                return child.wait()
-            except KeyboardInterrupt:
-                return child.wait()
+                if effective_backend is not None:
+                    local_session = local_models.open_local_model_session(
+                        root,
+                        effective_backend.removeprefix("local:"),
+                        machine_cfg,
+                    )
+                    cleanup_callbacks.append(local_session.close)
+                argv, environment = launch_plan(
+                    root,
+                    fragment,
+                    model=args.model,
+                    effort=args.effort,
+                    permissions=args.permissions,
+                    native_args=args.native_args,
+                    system_prompt=args.system_prompt,
+                    mcp=args.mcp,
+                    use_defaults=use_defaults,
+                    extra_env=extra_env,
+                    active_gateway=active_gateway,
+                    owner=effective_owner,
+                    launch_class=effective_launch_class,
+                    non_interactive=non_interactive,
+                    station=bool(station_arg),
+                    project_id=project_id,
+                    gateway_session=gw_session,
+                    local_binding=(local_session.binding if local_session is not None else None),
+                    offline=False,
+                    cli_gateway=cli_gateway,
+                    backend=cli_backend,
+                    profile_gateway=profile_gateway,
+                    cleanup_callbacks=cleanup_callbacks,
+                    cwd=effective_cwd,
+                )
+                if os.name == "posix":
+                    from . import agent_native
+                    from .agent_env_trust import record_launch
+                    from .agent_process_lease import bind_process
+
+                    os.set_inheritable(lease, True)
+                    binding: contextlib.AbstractContextManager[int | None] = (
+                        agent_native.bind(*station, fragment, argv, environment, suffix=args.native_args)
+                        if station
+                        else contextlib.nullcontext(None)
+                    )
+                    with binding as native_fd:
+                        record_launch(root, env_id, effective_cwd)
+                        pass_fds: tuple[int, ...] = (lease, native_fd) if native_fd is not None else (lease,)
+                        return _run_supervised_foreground(
+                            argv,
+                            environment,
+                            cwd=effective_cwd,
+                            pass_fds=pass_fds,
+                            posture=machine_cfg.security_posture,
+                            on_spawn=lambda child_pid: bind_process(root, fragment, child_pid, "csk-run"),
+                            cleanup_callbacks=cleanup_callbacks,
+                        )
+                return _run_supervised_foreground(
+                    argv,
+                    environment,
+                    cwd=launch_cwd,
+                    posture=machine_cfg.security_posture,
+                    cleanup_callbacks=cleanup_callbacks,
+                )
+            finally:
+                _run_cleanup_callbacks(cleanup_callbacks)
 
 
 def register_run(subparsers: Any) -> None:
     parser = subparsers.add_parser("run", help="Launch a managed agent harness")
     from .agent_posture import register_launch
+
     register_launch(parser)
     parser.add_argument(
         "target",
@@ -1068,6 +3652,19 @@ def register_run(subparsers: Any) -> None:
     )
     parser.add_argument("--profile", help="Installed profile name")
     parser.add_argument("--cwd", help="Working directory for the launched harness")
+    route_group = parser.add_mutually_exclusive_group()
+    route_group.add_argument(
+        "--gateway",
+        default=None,
+        metavar="NAME|direct",
+        help="Network gateway name, alias, or 'direct'",
+    )
+    route_group.add_argument(
+        "--backend",
+        default=None,
+        metavar="local:ID",
+        help="Local model backend selector (local:<id>)",
+    )
     parser.add_argument(
         "--env",
         dest="extra_env",

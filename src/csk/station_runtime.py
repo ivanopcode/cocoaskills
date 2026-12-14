@@ -1,18 +1,255 @@
 """Headless and operator-selected external station runtimes."""
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
+import io
 import json
 import os
+import selectors
 import signal
 import subprocess
-import io
+import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from . import protocol_json
+from . import config, gateway_config, gateway_sidecar, identifiers, project_resolver, protocol_json
+from .agent_profiles import load_profile
+from .agent_profiles_store import ProfileError
 from .station_store import Record, StationError, bounded, name, require
+
+
+def _load_station_machine_config(csk_home: Path) -> config.GlobalConfig:
+    cfg_path = config.config_path()
+    target_cfg_path = (
+        cfg_path
+        if cfg_path.parent == csk_home
+        else (csk_home / "config.json" if (csk_home / "config.json").exists() else cfg_path)
+    )
+    return config.load_config(target_cfg_path, quiet=True)
+
+
+def resolve_station_project_id(
+    csk_home: Path,
+    record: Record,
+    *,
+    machine_cfg: config.GlobalConfig | None = None,
+) -> str | None:
+    """Resolve registered project alias for a station record, or None if unregistered."""
+    cfg = _load_station_machine_config(csk_home) if machine_cfg is None else machine_cfg
+    raw_project = record.get("project")
+    if isinstance(raw_project, str) and raw_project:
+        matched = project_resolver.match_registered_project(cfg, Path(raw_project))
+        if matched is not None:
+            return matched.alias
+    return None
+
+
+def resolve_station_network_route(csk_home: Path, record: Record) -> gateway_config.ResolvedNetworkRoute:
+    """Resolve effective monotonic network route for a station record."""
+    machine_cfg = _load_station_machine_config(csk_home)
+    project_id = resolve_station_project_id(csk_home, record, machine_cfg=machine_cfg)
+
+    agent_sec = record.get("agent")
+    env_id = str(agent_sec.get("env_id") or "claude_code") if isinstance(agent_sec, dict) else "claude_code"
+    effective_profile: str | None = None
+    for candidate in (
+        record.get("profile"),
+        agent_sec.get("profile") if isinstance(agent_sec, dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate:
+            effective_profile = candidate
+            break
+    if effective_profile is None and project_id:
+        proj_cfg = machine_cfg.projects.get(project_id)
+        proj_profile = getattr(proj_cfg, "default_profile", None) if proj_cfg is not None else None
+        if isinstance(proj_profile, str) and proj_profile and proj_profile != "inherit":
+            effective_profile = proj_profile
+    if effective_profile is None:
+        policy = machine_cfg.agent_policy()
+        raw_scoped = policy.get("scoped_current", {}).get(env_id)
+        raw_current = policy.get("current_profile")
+        if isinstance(raw_scoped, str) and raw_scoped:
+            effective_profile = raw_scoped
+        elif isinstance(raw_current, str) and raw_current:
+            effective_profile = raw_current
+
+    profile_settings: dict[str, Any] = {}
+    if effective_profile and identifiers.is_valid_identifier(effective_profile):
+        with contextlib.suppress(ProfileError):
+            profile_settings = load_profile(csk_home, effective_profile, env_id)
+    raw_profile_gw = profile_settings.get("gateway") or (
+        machine_cfg.network.gateway_bindings.get(effective_profile) if effective_profile else None
+    )
+    profile_gateway = raw_profile_gw if isinstance(raw_profile_gw, str) and raw_profile_gw else None
+    profile_gateway_mode = (
+        profile_settings.get("gateway_mode")
+        if isinstance(profile_settings.get("gateway_mode"), str)
+        else None
+    )
+
+    sys_route_floor = getattr(machine_cfg.network, "system_route_floor", None)
+    proj_gw_raw = (
+        machine_cfg.projects[project_id].gateway
+        if project_id and project_id in machine_cfg.projects
+        else None
+    )
+    if sys_route_floor in {"gateway", "proxy"} and (
+        profile_gateway == "direct" or proj_gw_raw == "direct"
+    ):
+        raise gateway_config.GatewayConfigError(
+            "policy_widening_forbidden",
+            "direct route violates system policy network.route floor",
+        )
+    route = gateway_config.resolve_network_route(
+        machine_cfg,
+        profile_gateway=profile_gateway,
+        project_id=project_id,
+    )
+    if profile_gateway_mode == "required" and (
+        route.route not in {"gateway", "proxy"} or route.gateway is None or route.gateway_id in (None, "", "direct")
+    ):
+        raise gateway_config.GatewayConfigError(
+            "gateway_slot_unbound",
+            f"profile {effective_profile!r} requires a bound gateway (gateway_mode='required')",
+        )
+    return route
+
+
+def run_station_cleanup(callbacks: list[Callable[[], None]]) -> None:
+    """Execute registered adapter cleanup callbacks in reverse order (idempotent)."""
+    pending = list(reversed(callbacks))
+    callbacks.clear()
+    first_exc: BaseException | None = None
+    for cb in pending:
+        try:
+            cb()
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
+
+
+class StationGatewayLease:
+    """Fenced ``gateway_sidecar`` session lifecycle handle for detached station hosts."""
+
+    def __init__(
+        self,
+        *,
+        client: gateway_sidecar.GatewaySidecarClient,
+        session: gateway_sidecar.GatewaySession,
+        route: gateway_config.ResolvedNetworkRoute,
+        owns_client: bool = True,
+        gui_qualification: Any = None,
+    ) -> None:
+        self.client = client
+        self.session = session
+        self.route = route
+        self._owns_client = owns_client
+        self.gui_qualification = gui_qualification
+        self._released = False
+
+    @classmethod
+    def acquire(
+        cls,
+        csk_home: Path,
+        record: Record,
+        *,
+        holder_pid: int | None = None,
+        static_token: str | None = None,
+        client_factory: Callable[[], gateway_sidecar.GatewaySidecarClient] | None = None,
+    ) -> StationGatewayLease | None:
+        """Acquire a fenced ``GatewaySession`` via ``gateway_sidecar`` if gateway policy is active.
+
+        Returns ``None`` in ``direct`` mode. For Desktop GUI stations, validates full
+        desktop GUI gateway qualification (``gui_connect_allowed_hosts[]``, broker zone echo, and
+        OS-API loopback peer-UID inspection) and refuses unqualified gateways
+        fail-closed with ``gateway_gui_unsupported``.
+        """
+        route = resolve_station_network_route(csk_home, record)
+        if route.route not in {"gateway", "proxy"} or route.gateway is None:
+            return None
+        is_gui = record.get("kind") == "gui" or record.get("runtime") == "gui"
+        captured_proxy = gateway_config.capture_host_proxy_url(os.environ)
+        if is_gui:
+            from . import station_gui
+
+            env_id = str(record.get("agent", {}).get("env_id", ""))
+            qualification = station_gui.validate_gui_gateway_qualification(
+                route.gateway,
+                env_id=env_id,
+                posture=route.posture,
+            )
+            proxy_cfg, connect_cfg = station_gui.build_gui_sidecar_configs(
+                route.gateway,
+                csk_home=csk_home,
+                posture=route.posture,
+                captured_proxy=captured_proxy,
+            )
+            client = client_factory() if client_factory is not None else gateway_sidecar.GatewaySidecarClient()
+            try:
+                session = client.acquire(
+                    gateway_id=route.gateway.id,
+                    proxy_config=proxy_cfg,
+                    holder_pid=holder_pid if holder_pid is not None else os.getpid(),
+                    require_bind=False,
+                    connect_config=connect_cfg,
+                    csk_home=csk_home,
+                    static_token=static_token,
+                )
+            except gateway_sidecar.GatewaySidecarError as exc:
+                with contextlib.suppress(Exception):
+                    client.close(shutdown=True)
+                raise StationError(exc.code) from exc
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    client.close(shutdown=True)
+                raise
+            return cls(
+                client=client,
+                session=session,
+                route=route,
+                owns_client=True,
+                gui_qualification=qualification,
+            )
+
+        client = client_factory() if client_factory is not None else gateway_sidecar.GatewaySidecarClient()
+        try:
+            session = client.acquire_for_profile(
+                route.gateway,
+                csk_home=csk_home,
+                posture=route.posture,
+                holder_pid=holder_pid if holder_pid is not None else os.getpid(),
+                require_bind=False,
+                include_connect_relay=True,
+                connect_auth_mode="capability",
+                captured_proxy=captured_proxy,
+                static_token=static_token,
+            )
+        except gateway_sidecar.GatewaySidecarError as exc:
+            with contextlib.suppress(Exception):
+                client.close(shutdown=True)
+            raise StationError(exc.code) from exc
+        except BaseException:
+            with contextlib.suppress(Exception):
+                client.close(shutdown=True)
+            raise
+        return cls(client=client, session=session, route=route, owns_client=True)
+
+    def release(self) -> None:
+        """Idempotently release the fenced sidecar session and shut down the sidecar."""
+        if self._released:
+            return
+        self._released = True
+        with contextlib.suppress(Exception):
+            self.client.release(self.session.session_id)
+        if self._owns_client:
+            with contextlib.suppress(Exception):
+                self.client.close(shutdown=True)
 
 
 class NoStart(StationError):
@@ -31,23 +268,97 @@ def frame(record: Record, batch: list[Record]) -> str:
             + "\n" + json.dumps(data, ensure_ascii=True))
 
 
+def _drain_stdout_bounded(stream: Any, *, max_bytes: int, timeout: float = 0.5) -> bytes:
+    """Drain at most ``max_bytes`` from ``stream`` without blocking indefinitely."""
+    if max_bytes <= 0:
+        return b""
+    if sys.platform != "win32":
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, io.UnsupportedOperation):
+            fd = -1
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.set_blocking(fd, False)
+            out = bytearray()
+            deadline = time.monotonic() + max(0.0, timeout)
+            with selectors.DefaultSelector() as selector:
+                try:
+                    selector.register(fd, selectors.EVENT_READ)
+                except (OSError, ValueError):
+                    return b""
+                while len(out) < max_bytes:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    events = selector.select(remaining)
+                    if not events:
+                        break
+                    try:
+                        chunk = os.read(fd, min(65536, max_bytes - len(out)))
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    out.extend(chunk)
+            return bytes(out)
+    return bytes(stream.read(max_bytes) or b"")
+
+
 class Headless:
-    def __init__(self, record: Record, fragment: Record, path: Path, lease_fd: int):
+    def __init__(
+        self,
+        record: Record,
+        fragment: Record,
+        path: Path,
+        lease_fd: int,
+        *,
+        gateway_session: gateway_sidecar.GatewaySession | None = None,
+        auto_acquire_gateway: bool = False,
+    ):
         from .agent_run import launch_plan
         self.record = record
         self.fragment = fragment
         self.path = path
         self.lease_fd = lease_fd
+        self.gateway_session: gateway_sidecar.GatewaySession | None = gateway_session
+        self._gateway_lease: StationGatewayLease | None = None
+        self._cleanup_callbacks: list[Callable[[], None]] = []
         self.lock = threading.Lock()
         self.child: subprocess.Popen[bytes] | None = None
         self.group: int | None = None
         self.stopping = False
         self.resumed_session: str | None = None
         self.env_id = record["agent"]["env_id"]
-        self.base, self.env = launch_plan(path.parent.parent, fragment, model=record["agent"]["model"],
-                                          effort=record["agent"]["effort"], native_args=[])
-        apply_mail(record, path, self.base, self.env)
-        self.env["CSK_STATION_ID"] = record["id"]
+        try:
+            if auto_acquire_gateway and self.gateway_session is None:
+                self._gateway_lease = StationGatewayLease.acquire(path.parent.parent, record)
+                if self._gateway_lease is not None:
+                    self.gateway_session = self._gateway_lease.session
+            station_project_id = resolve_station_project_id(path.parent.parent, record)
+            self.base, self.env = launch_plan(
+                path.parent.parent,
+                fragment,
+                model=record["agent"]["model"],
+                effort=record["agent"]["effort"],
+                native_args=[],
+                station=True,
+                project_id=station_project_id,
+                gateway_session=self.gateway_session,
+                cleanup_callbacks=self._cleanup_callbacks,
+                cwd=Path(record["project"]),
+            )
+            apply_mail(record, path, self.base, self.env)
+            self.env["CSK_STATION_ID"] = record["id"]
+        except BaseException:
+            with contextlib.suppress(Exception):
+                run_station_cleanup(self._cleanup_callbacks)
+            if self._gateway_lease is not None:
+                self._gateway_lease.release()
+                self._gateway_lease = None
+            raise
 
     def capabilities(self) -> list[str]:
         return ["deliver:next_turn"]
@@ -121,6 +432,41 @@ class Headless:
         try:
             try:
                 bind_process(root, self.fragment, child.pid, "csk-station", station=self.record["id"])
+            except ValueError as exc:
+                if str(exc) == "environment_lease_release_unconfirmed" and child.poll() is not None:
+                    if child.stdin is not None:
+                        with contextlib.suppress(OSError):
+                            child.stdin.close()
+                    terminated = self._terminate(closing=False)
+                    raw_fast = b""
+                    if child.stdout is not None:
+                        try:
+                            from .station_pipes import MAX_RECEIPT
+
+                            raw_fast = _drain_stdout_bounded(
+                                child.stdout,
+                                max_bytes=MAX_RECEIPT + 1,
+                                timeout=0.5,
+                            )
+                        except OSError:
+                            raw_fast = b""
+                        finally:
+                            with contextlib.suppress(OSError):
+                                child.stdout.close()
+                    if not terminated:
+                        raise
+                    station_reservation(root, self.fragment, self.record["id"], reserve=False)
+                    if child.returncode == 0 and raw_fast:
+                        from .station_pipes import MAX_RECEIPT
+
+                        require(len(raw_fast) <= MAX_RECEIPT, "station_result_oversize")
+                        from .station_receipts import completed
+
+                        return completed(self.env_id, io.BytesIO(raw_fast), session, self.record["project"])
+                    raise NoStart("station_runtime_start_failed") from exc
+                if self._terminate(closing=False):
+                    station_reservation(root, self.fragment, self.record["id"], reserve=False)
+                raise
             except Exception:
                 if self._terminate(closing=False):
                     station_reservation(root, self.fragment, self.record["id"], reserve=False)
@@ -137,43 +483,114 @@ class Headless:
             with self.lock:
                 if child.poll() is not None:
                     self.child = None
-                    try:
-                        os.killpg(child.pid, 0)
-                    except ProcessLookupError:
+                    if sys.platform != "win32":
+                        try:
+                            os.killpg(child.pid, 0)
+                        except ProcessLookupError:
+                            self.group = None
+                    else:
                         self.group = None
 
     def stop(self) -> bool:
-        return self._terminate(closing=True)
+        try:
+            return self._terminate(closing=True)
+        finally:
+            with contextlib.suppress(Exception):
+                run_station_cleanup(self._cleanup_callbacks)
+            if self._gateway_lease is not None:
+                self._gateway_lease.release()
+                self._gateway_lease = None
 
     def _terminate(self, *, closing: bool) -> bool:
         with self.lock:
             if closing:
                 self.stopping = True
             child = self.child
-            if child is None:
-                if self.group:
+            orphan_group = self.group if child is None else None
+            if child is not None:
+                if sys.platform != "win32":
                     try:
-                        os.killpg(self.group, 0)
+                        os.killpg(child.pid, signal.SIGTERM)
                     except ProcessLookupError:
+                        pass
+                elif child.poll() is None:
+                    with contextlib.suppress(OSError):
+                        child.terminate()
+        if child is None:
+            if orphan_group is None:
+                return True
+            if sys.platform == "win32":
+                with self.lock:
+                    if self.group == orphan_group:
                         self.group = None
-                return self.group is None
-            if child.poll() is None:
+                return True
+            try:
+                os.killpg(orphan_group, signal.SIGTERM)
+            except ProcessLookupError:
+                with self.lock:
+                    if self.group == orphan_group:
+                        self.group = None
+                return True
+            deadline = time.monotonic() + 0.5
+            while True:
                 try:
-                    os.killpg(child.pid, signal.SIGTERM)
+                    os.killpg(orphan_group, 0)
                 except ProcessLookupError:
-                    pass
+                    with self.lock:
+                        if self.group == orphan_group:
+                            self.group = None
+                    return True
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(orphan_group, signal.SIGKILL)
+            kill_deadline = time.monotonic() + 0.5
+            while True:
+                try:
+                    os.killpg(orphan_group, 0)
+                except ProcessLookupError:
+                    with self.lock:
+                        if self.group == orphan_group:
+                            self.group = None
+                    return True
+                if time.monotonic() >= kill_deadline:
+                    return False
+                time.sleep(0.02)
         try:
             child.wait(timeout=2)
         except subprocess.TimeoutExpired:
             with self.lock:
                 if self.child is child and child.poll() is None:
-                    os.killpg(child.pid, signal.SIGKILL)
+                    if sys.platform != "win32":
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(child.pid, signal.SIGKILL)
+                    else:
+                        with contextlib.suppress(OSError):
+                            child.kill()
             child.wait(timeout=2)
-        try:
-            os.killpg(child.pid, 0)
-        except ProcessLookupError:
-            return True
-        return False
+        if sys.platform == "win32":
+            return child.poll() is not None
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                return True
+            if time.monotonic() >= kill_deadline:
+                return False
+            time.sleep(0.02)
 
 
 class External:
@@ -191,8 +608,12 @@ class External:
 
     def _executable(self) -> tuple[int,int,int,int]:
         info = self.exe.lstat()
+        if sys.platform == "win32":
+            owner_ok = True
+        else:
+            owner_ok = info.st_uid in (0, os.getuid())
         require(self.exe.resolve(strict=True) == self.exe and self.exe.is_file() and
-                info.st_uid in (0, os.getuid()) and info.st_nlink == 1 and not info.st_mode & 0o022 and os.access(self.exe, os.X_OK),
+                owner_ok and info.st_nlink == 1 and not info.st_mode & 0o022 and os.access(self.exe, os.X_OK),
                 "station_plugin_path_invalid")
         return info.st_dev,info.st_ino,info.st_ctime_ns,info.st_size
 
@@ -239,12 +660,55 @@ class External:
         return self.op("stop") is True
 
 
-def make_runtime(record: Record, fragment: Record, path: Path, fd: int) -> Any:
+def make_runtime(
+    record: Record,
+    fragment: Record,
+    path: Path,
+    fd: int,
+    *,
+    gateway_session: gateway_sidecar.GatewaySession | None = None,
+) -> Any:
     rt = record["runtime"]
+    if record.get("kind") == "gui" or rt == "gui":
+        route = resolve_station_network_route(path.parent.parent, record)
+        if route.route in {"gateway", "proxy"}:
+            if route.gateway is None:
+                raise StationError("gateway_gui_unsupported")
+            from . import station_gui
+
+            env_id = str(record.get("agent", {}).get("env_id", ""))
+            station_gui.validate_gui_gateway_qualification(
+                route.gateway,
+                env_id=env_id,
+                posture=route.posture,
+            )
+            if gateway_session is None:
+                raise StationError("gateway_session_required")
+            if gateway_session.gateway_id != route.gateway.id:
+                raise StationError("network_route_conflict")
+            if (
+                gateway_session.connect_port is None
+                or not (1 <= gateway_session.connect_port <= 65535)
+                or gateway_session.connect_auth_mode != "peer_uid"
+                or gateway_session.connect_cap is not None
+            ):
+                raise StationError("gateway_gui_unsupported")
+        elif gateway_session is not None:
+            raise StationError("network_route_conflict")
     if rt.startswith("external:"):
+        route = resolve_station_network_route(path.parent.parent, record)
+        if route.route in {"gateway", "proxy"}:
+            if gateway_session is None:
+                raise StationError("gateway_session_required")
+            if route.gateway is None or gateway_session.gateway_id != route.gateway.id:
+                raise StationError("network_route_conflict")
+        elif gateway_session is not None:
+            raise StationError("network_route_conflict")
         return External(record, fragment, path, fd)
     from .station_plugins import RUNTIMES, builtin
     factory = builtin("runtime", rt if rt in RUNTIMES else "live")
+    if gateway_session is not None:
+        return factory(record, fragment, path, lease_fd=fd, gateway_session=gateway_session)
     return factory(record, fragment, path, lease_fd=fd)
 
 

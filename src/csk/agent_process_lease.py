@@ -7,11 +7,32 @@ import re
 import hashlib
 from pathlib import Path
 import sys
+import threading
 import uuid
 from typing import Any
 
 from . import protocol_json
 from .locking import ManagerHomeLock
+
+_DARWIN_CACHE_LOCK = threading.Lock()
+_DARWIN_OBSERVER_CACHE: tuple[type[Any], Any] | None = None
+
+
+def _get_darwin_observer(observer_cls: type[Any]) -> Any:
+    """Return a per-process cached DarwinObserver so kern.bootsessionuuid is queried once."""
+    global _DARWIN_OBSERVER_CACHE
+    with _DARWIN_CACHE_LOCK:
+        if _DARWIN_OBSERVER_CACHE is not None and _DARWIN_OBSERVER_CACHE[0] is observer_cls:
+            return _DARWIN_OBSERVER_CACHE[1]
+        observer = observer_cls(Path("/"))
+        _DARWIN_OBSERVER_CACHE = (observer_cls, observer)
+        return observer
+
+
+def _clear_darwin_observer_cache() -> None:
+    global _DARWIN_OBSERVER_CACHE
+    with _DARWIN_CACHE_LOCK:
+        _DARWIN_OBSERVER_CACHE = None
 
 
 def incarnation(pid: int) -> dict[str, Any] | None:
@@ -20,7 +41,7 @@ def incarnation(pid: int) -> dict[str, Any] | None:
     if sys.platform == "darwin":
         from .station_gui_observer import DarwinObserver
         try:
-            result = DarwinObserver(Path("/")).identity(pid)
+            result = _get_darwin_observer(DarwinObserver).identity(pid)
         except (ValueError, OSError) as exc:
             raise ValueError("environment_lease_release_unconfirmed") from exc
         if result is None:
@@ -33,7 +54,13 @@ def incarnation(pid: int) -> dict[str, Any] | None:
         try:
             # comm can contain spaces and parentheses. Everything after the final ')' starts with field 3.
             raw = (proc / "stat").read_bytes()
+            if b")" not in raw:
+                raise ValueError("environment_lease_release_unconfirmed")
             tail = raw.rpartition(b")")[2].split()
+            if not tail:
+                raise ValueError("environment_lease_release_unconfirmed")
+            if tail[0] in (b"Z", b"X", b"x"):
+                return None
             status = (proc / "status").read_text()
             uid = int(next(line for line in status.splitlines() if line.startswith("Uid:")).split()[1])
             ticks = str(int(tail[19]))

@@ -82,7 +82,9 @@ def test_native_boundary_cli(launch):
     fake.write_text("#!"+sys.executable+"\n"+"""import json,shlex,subprocess,sys
 from pathlib import Path
 args=sys.argv[1:]
-settings=json.loads(args[args.index('--settings')+1])
+raw=args[args.index('--settings')+1]
+settings=json.loads(raw if raw.lstrip().startswith('{') else Path(raw).read_text())
+assert settings['env']['CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS']==''
 hook=settings['hooks']['SessionStart'][0]['hooks'][0]['command']
 result=subprocess.run(shlex.split(hook),input=b'{"hook_event_name":"SessionStart"}',capture_output=True,check=True)
 Path('fixed-notice').write_bytes(result.stdout)

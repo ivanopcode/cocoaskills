@@ -3,8 +3,11 @@ from __future__ import annotations
 from .terminal import terminal_text
 
 import dataclasses
+import errno
+import inspect
 import json
 import ipaddress
+import ntpath
 import os
 import re
 import stat
@@ -14,7 +17,7 @@ import unicodedata
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 from . import build_https as build_https_module
@@ -25,13 +28,81 @@ from .audit.source_policy import SourcePolicy, SourcePolicyError, parse_source_p
 
 
 SCHEMA_VERSION = 1
-_AGENT_MACHINE_FIELDS = ("schema_version", "environments", "security_posture", "extensions")
+LATEST_SCHEMA_VERSION = 10
+SUPPORTED_CONFIG_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 5, 6, 9, 10})
+SUPPORTED_SYSTEM_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2, 3})
+_SCHEMA_10_TOP_FIELDS: frozenset[str] = frozenset({"network", "catalogs", "defaults", "permissions"})
+_SCHEMA_10_PROJECT_FIELDS: frozenset[str] = frozenset(
+    {"default_profile", "default_harness", "gateway", "backend"}
+)
+_CANONICAL_HARNESS_IDS: frozenset[str] = frozenset(
+    {"claude_code", "codex_cli", "opencode", "pi", "muse", "antigravity"}
+)
+_AGENT_MACHINE_FIELDS = (
+    "schema_version",
+    "environments",
+    "security_posture",
+    "extensions",
+    "network",
+    "catalogs",
+    "defaults",
+    "permissions",
+)
+SYSTEM_CONFIG_STRICT_CUSTODY_ENV = "CSK_SYSTEM_CONFIG_STRICT_CUSTODY"
+_TRUSTED_ADMIN_GIDS: frozenset[int] = frozenset({0, 80} if sys.platform == "darwin" else {0})
+_SYSTEM_CONFIG_TEST_MODE_OVERRIDE: bool | None = None
+_TRUTHY_FLAG_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 DEFAULT_CONFIG_PATH = Path.home() / ".cocoaskills" / "config.json"
+_FOLDERID_PROGRAM_DATA = "62ab5d82-fdc1-4dc3-a9dd-070d1d495d97"
+_WINDOWS_PROGRAM_DATA_FALLBACK = "C:\\ProgramData"
+
+
+def _windows_program_data_folder() -> Path:
+    """Resolve ``FOLDERID_ProgramData`` through ``SHGetKnownFolderPath``.
+
+    The ambient ``ProgramData`` environment variable is never consulted: a
+    user-controlled environment must not be able to relocate machine policy.
+    On API failure the fixed system default is used instead.
+    """
+    import ctypes
+    import uuid
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("data1", ctypes.c_uint32),
+            ("data2", ctypes.c_uint16),
+            ("data3", ctypes.c_uint16),
+            ("data4", ctypes.c_ubyte * 8),
+        ]
+
+    try:
+        folder = _GUID.from_buffer_copy(uuid.UUID(_FOLDERID_PROGRAM_DATA).bytes_le)
+        dll = getattr(ctypes, "WinDLL")
+        shell = dll("shell32.dll", winmode=0x800)
+        ole = dll("ole32.dll", winmode=0x800)
+        get = shell.SHGetKnownFolderPath
+        get.argtypes = [ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        get.restype = ctypes.c_int32
+        free = ole.CoTaskMemFree
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = None
+    except (AttributeError, OSError):
+        return Path(_WINDOWS_PROGRAM_DATA_FALLBACK)
+    output = ctypes.c_void_p()
+    try:
+        if get(ctypes.byref(folder), 0, None, ctypes.byref(output)) != 0 or not output.value:
+            return Path(_WINDOWS_PROGRAM_DATA_FALLBACK)
+        return Path(ctypes.wstring_at(output.value))
+    finally:
+        if output.value:
+            free(output)
+
+
 # Enforced machine configuration read before the user config. An organization
 # distributes this file through device management; keys it lists under 'locked'
 # cannot be overridden from the user config (RFC 0008 section 10).
 if os.name == "nt":
-    DEFAULT_SYSTEM_CONFIG_PATH = Path(os.environ.get("ProgramData", "C:\\ProgramData")) / "cocoaskills" / "config.json"
+    DEFAULT_SYSTEM_CONFIG_PATH = _windows_program_data_folder() / "cocoaskills" / "config.json"
 else:
     DEFAULT_SYSTEM_CONFIG_PATH = Path("/etc/cocoaskills/config.json")
 # Top-level keys an organization may lock from the system config.
@@ -101,6 +172,68 @@ class ProjectConfig:
     agents: list[str] = field(default_factory=list)
     project_alias: str | None = None
     checkout_alias: str | None = None
+    default_profile: str | None = None
+    default_harness: str | None = None
+    gateway: str | None = None
+    backend: str | None = None
+
+
+DEFAULT_ALLOWED_MODEL_FETCHERS: tuple[str, ...] = ("https", "huggingface", "local_file")
+
+
+@dataclass(frozen=True)
+class NetworkConfig:
+    route: str | None = None
+    gateway: str | None = None
+    gateways: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # ``None`` means unrestricted (standard posture); an explicit empty tuple
+    # admits nothing. Hardened posture defaults absent allowlists to ``()``.
+    allowed_gateway_origins: tuple[str, ...] | None = None
+    sensitive_egress: bool = False
+    allow_local_models: bool | None = None
+    allowed_model_fetchers: tuple[str, ...] = DEFAULT_ALLOWED_MODEL_FETCHERS
+    allowed_model_hosts: tuple[str, ...] | None = None
+    local_file_allowed_roots: tuple[str, ...] = ()
+    allow_gateway_templates: bool | None = None
+    gateway_aliases: dict[str, str] = field(default_factory=dict)
+    gateway_bindings: dict[str, Any] = field(default_factory=dict)
+    internal_no_proxy_suffixes: tuple[str, ...] = ()
+    # Non-serialized effective System Policy floors (never written to config.json).
+    system_route_floor: str | None = None
+    system_sensitive_egress_floor: bool = False
+
+    def is_empty(self) -> bool:
+        return (
+            self.route is None
+            and self.gateway is None
+            and not self.gateways
+            and self.allowed_gateway_origins is None
+            and not self.sensitive_egress
+            and self.allow_local_models is None
+            and self.allowed_model_fetchers == DEFAULT_ALLOWED_MODEL_FETCHERS
+            and self.allowed_model_hosts is None
+            and not self.local_file_allowed_roots
+            and self.allow_gateway_templates is None
+            and not self.gateway_aliases
+            and not self.gateway_bindings
+            and not self.internal_no_proxy_suffixes
+        )
+
+
+@dataclass(frozen=True)
+class DefaultsConfig:
+    harness: str | None = None
+
+    def is_empty(self) -> bool:
+        return self.harness is None
+
+
+@dataclass(frozen=True)
+class PermissionsConfig:
+    allow_destructive_bypass: bool = False
+
+    def is_empty(self) -> bool:
+        return not self.allow_destructive_bypass
 
 
 # Built-in trusted registries shipped with a release. Empty until the central
@@ -199,6 +332,10 @@ class GlobalConfig:
     extensions: dict[str, Any] = field(default_factory=dict)
     environments: dict[str, Any] = field(default_factory=dict)
     security_posture: str = "permissive"
+    network: NetworkConfig = field(default_factory=NetworkConfig)
+    catalogs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    defaults: DefaultsConfig = field(default_factory=DefaultsConfig)
+    permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
 
     _user_machine_fields: dict[str, Any] | None = field(default=None, compare=False, repr=False)
 
@@ -269,6 +406,450 @@ def load_source_policy(
     return load_policy(path, reader_revision=reader_revision)
 
 
+def _default_system_config_installed() -> bool:
+    try:
+        DEFAULT_SYSTEM_CONFIG_PATH.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ConfigError(
+            f"system_config_untrusted: cannot inspect default system config {DEFAULT_SYSTEM_CONFIG_PATH}: {exc}"
+        ) from exc
+    return True
+
+
+def is_system_config_test_mode() -> bool:
+    """Return whether in-process or pytest owner-custody mode is enabled.
+
+    Environment variables never bypass an installed ``DEFAULT_SYSTEM_CONFIG_PATH``;
+    the pytest-runner fallback applies only while ``DEFAULT_SYSTEM_CONFIG_PATH`` is
+    absent. Only the explicit in-process hook ``set_system_config_test_mode(True)``
+    overrides strict custody when a default system config is present.
+    """
+    if _SYSTEM_CONFIG_TEST_MODE_OVERRIDE is not None:
+        return _SYSTEM_CONFIG_TEST_MODE_OVERRIDE
+    if os.environ.get(SYSTEM_CONFIG_STRICT_CUSTODY_ENV, "").strip().lower() in _TRUTHY_FLAG_VALUES:
+        return False
+    if _default_system_config_installed():
+        return False
+    # Only an imported test runner enables owner custody; ambient environment
+    # variables (for example PYTEST_CURRENT_TEST) are never trusted.
+    return "pytest" in sys.modules
+
+
+def set_system_config_test_mode(enabled: bool | None) -> bool | None:
+    """Explicit in-process test-mode hook for system-config custody verification; returns previous override."""
+    global _SYSTEM_CONFIG_TEST_MODE_OVERRIDE
+    previous = _SYSTEM_CONFIG_TEST_MODE_OVERRIDE
+    _SYSTEM_CONFIG_TEST_MODE_OVERRIDE = enabled
+    return previous
+
+
+def _system_config_owner_ok(allow_owner_custody: bool | None) -> bool:
+    """Resolve whether current-user custody is acceptable for the system config.
+
+    Whenever an installed default system config exists at
+    ``DEFAULT_SYSTEM_CONFIG_PATH``, ``CSK_SYSTEM_CONFIG`` overrides are refused
+    unconditionally; only the explicit in-process hook
+    ``set_system_config_test_mode(True)`` or ``allow_owner_custody=True``
+    permits redirecting it in tests.
+    """
+    explicit_inprocess_override = (
+        allow_owner_custody is True or _SYSTEM_CONFIG_TEST_MODE_OVERRIDE is True
+    )
+    default_installed = _default_system_config_installed()
+    if os.environ.get("CSK_SYSTEM_CONFIG") and default_installed and not explicit_inprocess_override:
+        raise ConfigError(
+            "system_config_untrusted: CSK_SYSTEM_CONFIG override is refused while system policy is installed"
+        )
+    if allow_owner_custody is not None:
+        return allow_owner_custody
+    if default_installed and not explicit_inprocess_override:
+        return False
+    return is_system_config_test_mode()
+
+
+def _check_posix_system_file_custody(info: os.stat_result, path: Path, owner_ok: bool) -> None:
+    if sys.platform == "win32":
+        return
+    allowed_uids = {0, os.geteuid()} if owner_ok else {0}
+    if info.st_uid not in allowed_uids:
+        raise ConfigError(f"system_config_untrusted: System config must be owned by root: {path}")
+    if info.st_mode & 0o002:
+        raise ConfigError(f"system_config_untrusted: System config must not be world-writable: {path}")
+    trusted_gids = _TRUSTED_ADMIN_GIDS | ({os.getegid()} if owner_ok else set())
+    if (info.st_mode & 0o020) and info.st_gid not in trusted_gids:
+        raise ConfigError(
+            f"system_config_untrusted: System config must not be writable by untrusted group: {path}"
+        )
+
+
+def _check_posix_system_dir_custody(info: os.stat_result, directory: Path, owner_ok: bool) -> None:
+    if sys.platform == "win32":
+        return
+    if not owner_ok and info.st_uid != 0:
+        raise ConfigError(
+            f"system_config_untrusted: System config directory must be owned by root: {directory}"
+        )
+    # A sticky world-writable ancestor (for example a test runner's temp root)
+    # is tolerated only in owner-custody test mode.
+    if info.st_mode & 0o002 and not (owner_ok and info.st_mode & stat.S_ISVTX):
+        raise ConfigError(
+            f"system_config_untrusted: System config directory must not be world-writable: {directory}"
+        )
+    trusted_gids = _TRUSTED_ADMIN_GIDS | ({os.getegid()} if owner_ok else set())
+    if (info.st_mode & 0o020) and info.st_gid not in trusted_gids:
+        raise ConfigError(
+            f"system_config_untrusted: System config directory must not be group-writable: {directory}"
+        )
+
+
+_MAX_SYMLINK_HOPS = 40
+
+
+def _verify_posix_system_config_ancestors(directory: Path, owner_ok: bool) -> None:
+    """Walk every ancestor from ``/`` hop-by-hop, rejecting untrusted links or writable directories.
+
+    Multi-hop symlinked ancestors (for example ``/etc`` -> ``/private/etc`` or chained
+    links) are resolved one hop at a time up to ``_MAX_SYMLINK_HOPS``: every intermediate
+    symlink must be owned by root (unless ``owner_ok``), every intermediate and resolved
+    directory must satisfy root/non-writable custody, and the leaf directory itself must
+    never be a symlink.
+    """
+    if sys.platform == "win32":
+        return
+    # Anchor relative paths to os.getcwd() WITHOUT os.path.abspath()/normpath() so
+    # ``symlink/..`` is never collapsed lexically before kernel symlink traversal.
+    raw_dir = os.fspath(directory)
+    if not raw_dir.startswith("/"):
+        cwd = os.getcwd()
+        raw_dir = f"{cwd}/{raw_dir}" if raw_dir else cwd
+
+    cur = Path("/")
+    try:
+        root_info = os.lstat(cur)
+    except OSError as exc:
+        raise ConfigError(
+            f"system_config_untrusted: cannot inspect system config ancestor {cur}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise ConfigError(f"system_config_untrusted: System config ancestor must be a directory: {cur}")
+    _check_posix_system_dir_custody(root_info, cur, owner_ok)
+
+    remaining = [part for part in raw_dir.split("/") if part and part != "."]
+    hops = 0
+    while remaining:
+        part = remaining.pop(0)
+        if not part or part == ".":
+            continue
+        if part == "..":
+            cur = cur.parent
+            try:
+                parent_walk_info = os.lstat(cur)
+            except OSError as exc:
+                raise ConfigError(
+                    f"system_config_untrusted: cannot inspect system config ancestor {cur}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(parent_walk_info.st_mode) or not stat.S_ISDIR(parent_walk_info.st_mode):
+                raise ConfigError(f"system_config_untrusted: System config ancestor must be a directory: {cur}")
+            _check_posix_system_dir_custody(parent_walk_info, cur, owner_ok)
+            continue
+        cand = cur / part
+        try:
+            info = os.lstat(cand)
+        except OSError as exc:
+            raise ConfigError(
+                f"system_config_untrusted: cannot inspect system config ancestor {cand}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(info.st_mode):
+            if not any(p not in {"", "."} for p in remaining):
+                raise ConfigError(
+                    f"system_config_untrusted: System config directory must not be a symlink: {cand}"
+                )
+            if not owner_ok and info.st_uid != 0:
+                raise ConfigError(
+                    f"system_config_untrusted: System config ancestor link must be owned by root: {cand}"
+                )
+            hops += 1
+            if hops > _MAX_SYMLINK_HOPS:
+                raise ConfigError(
+                    f"system_config_untrusted: too many symlink hops inspecting system config directory: {directory}"
+                )
+            try:
+                target = os.readlink(cand)
+            except OSError as exc:
+                raise ConfigError(
+                    f"system_config_untrusted: cannot read system config ancestor link {cand}: {exc}"
+                ) from exc
+            target_parts = [p for p in target.split("/") if p]
+            if target.startswith("/"):
+                cur = Path("/")
+            remaining = target_parts + remaining
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise ConfigError(
+                f"system_config_untrusted: System config ancestor must be a directory: {cand}"
+            )
+        _check_posix_system_dir_custody(info, cand, owner_ok)
+        cur = cand
+
+    try:
+        cur_info = os.lstat(cur)
+        dir_info = os.lstat(directory)
+    except OSError as exc:
+        raise ConfigError(
+            f"system_config_untrusted: cannot verify system config directory {directory}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+        raise ConfigError(
+            f"system_config_untrusted: System config directory must be a real non-symlink directory: {directory}"
+        )
+    if not os.path.samestat(cur_info, dir_info):
+        raise ConfigError(
+            f"system_config_untrusted: System config directory diverged during ancestor verification: {directory}"
+        )
+    _check_posix_system_dir_custody(dir_info, directory, owner_ok)
+
+
+# Windows custody: owners and principals allowed to hold write access.
+_WINDOWS_TRUSTED_SIDS: frozenset[str] = frozenset(
+    {
+        "S-1-5-18",  # LocalSystem
+        "S-1-5-32-544",  # BUILTIN\Administrators
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # TrustedInstaller
+    }
+)
+_WINDOWS_WRITE_MASK = (
+    0x00000002  # FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x00000004  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x00000010  # FILE_WRITE_EA
+    | 0x00000040  # FILE_DELETE_CHILD
+    | 0x00000100  # FILE_WRITE_ATTRIBUTES
+    | 0x00010000  # DELETE
+    | 0x00040000  # WRITE_DAC
+    | 0x00080000  # WRITE_OWNER
+    | 0x02000000  # MAXIMUM_ALLOWED
+    | 0x10000000  # GENERIC_ALL
+    | 0x40000000  # GENERIC_WRITE
+)
+
+
+def _windows_owner_and_writers(path: Path) -> tuple[str, tuple[str, ...]]:
+    """Return ``(owner_sid, sids_with_write_access)`` for ``path`` via its security descriptor.
+
+    Raises ``ConfigError`` when the descriptor cannot be read, the DACL is NULL,
+    or an allow ACE uses a layout this verifier does not understand.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _ACL(ctypes.Structure):
+        _fields_ = [
+            ("AclRevision", ctypes.c_ubyte),
+            ("Sbz1", ctypes.c_ubyte),
+            ("AclSize", ctypes.c_ushort),
+            ("AceCount", ctypes.c_ushort),
+            ("Sbz2", ctypes.c_ushort),
+        ]
+
+    class _ACE_HEADER(ctypes.Structure):
+        _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", ctypes.c_ushort)]
+
+    dll = getattr(ctypes, "WinDLL")
+    advapi32 = dll("advapi32.dll", use_last_error=True)
+    kernel32 = dll("kernel32.dll", use_last_error=True)
+    get_info = advapi32.GetNamedSecurityInfoW
+    get_info.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    get_info.restype = wintypes.DWORD
+    to_string = advapi32.ConvertSidToStringSidW
+    to_string.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    to_string.restype = wintypes.BOOL
+    get_ace = advapi32.GetAce
+    get_ace.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    get_ace.restype = wintypes.BOOL
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    def sid_string(sid: int) -> str:
+        out = ctypes.c_void_p()
+        if not to_string(ctypes.c_void_p(sid), ctypes.byref(out)) or not out.value:
+            raise ConfigError(f"system_config_untrusted: cannot decode security identifier for {path}")
+        try:
+            return ctypes.wstring_at(out.value)
+        finally:
+            local_free(out)
+
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    se_file_object = 1
+    owner_and_dacl = 0x00000001 | 0x00000004
+    status = get_info(
+        str(path), se_file_object, owner_and_dacl,
+        ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor),
+    )
+    if status != 0:
+        raise ConfigError(f"system_config_untrusted: cannot read security descriptor for {path} (error {status})")
+    try:
+        if not owner.value:
+            raise ConfigError(f"system_config_untrusted: System config has no owner: {path}")
+        owner_sid = sid_string(owner.value)
+        if not dacl.value:
+            raise ConfigError(f"system_config_untrusted: System config has a NULL DACL (everyone may write): {path}")
+        acl = _ACL.from_address(dacl.value)
+        writers: list[str] = []
+        for index in range(acl.AceCount):
+            ace_ptr = ctypes.c_void_p()
+            if not get_ace(ctypes.c_void_p(dacl.value), index, ctypes.byref(ace_ptr)) or not ace_ptr.value:
+                raise ConfigError(f"system_config_untrusted: cannot read DACL entry {index} for {path}")
+            header = _ACE_HEADER.from_address(ace_ptr.value)
+            if header.AceFlags & 0x08:  # INHERIT_ONLY_ACE never applies to this object
+                continue
+            if header.AceType in (0x01, 0x0A, 0x06, 0x0C):  # deny ACE variants
+                continue
+            if header.AceType not in (0x00, 0x09):  # allow / allow-callback share one layout
+                raise ConfigError(
+                    f"system_config_untrusted: unsupported DACL entry type {header.AceType} on {path}"
+                )
+            mask = ctypes.c_uint32.from_address(ace_ptr.value + 4).value
+            if mask & _WINDOWS_WRITE_MASK:
+                writers.append(sid_string(ace_ptr.value + 8))
+        return owner_sid, tuple(writers)
+    finally:
+        if descriptor.value:
+            local_free(descriptor)
+
+
+def _verify_windows_system_config_acl(target: Path, label: str) -> None:
+    owner_sid, writers = _windows_owner_and_writers(target)
+    if owner_sid not in _WINDOWS_TRUSTED_SIDS:
+        raise ConfigError(
+            f"system_config_untrusted: System config {label} must be owned by Administrators or SYSTEM: {target}"
+        )
+    untrusted = sorted(set(writers) - _WINDOWS_TRUSTED_SIDS)
+    if untrusted:
+        raise ConfigError(
+            f"system_config_untrusted: System config {label} is writable by a non-administrative principal: {target}"
+        )
+
+
+def verify_system_config_custody(
+    path: Path,
+    *,
+    allow_owner_custody: bool | None = None,
+) -> bool:
+    """Verify root/owner custody and symlink safety on a system config path.
+
+    Whenever an installed default system config exists at
+    ``DEFAULT_SYSTEM_CONFIG_PATH``, ``CSK_SYSTEM_CONFIG`` overrides are refused
+    unconditionally (no environment variable can bypass it); only the explicit
+    in-process hook ``set_system_config_test_mode(True)`` or
+    ``allow_owner_custody=True`` permits redirecting it in tests.
+    In strict custody mode, an existing system config must be a regular
+    non-symlink file owned by root whose every ancestor directory up to ``/``
+    is root-owned, not a user-owned link, and free of world or untrusted-group
+    write bits. On Windows the file and its directory must be owned by
+    Administrators/SYSTEM and must not grant write access to any other
+    principal. Returns whether owner custody (test mode) was in effect.
+    """
+    owner_ok = _system_config_owner_ok(allow_owner_custody)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return owner_ok
+    except OSError as exc:
+        raise ConfigError(f"Cannot inspect system config {path}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0)):
+        raise ConfigError(f"system_config_untrusted: System config must not be a symlink: {path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise ConfigError(f"system_config_untrusted: System config must be a regular file: {path}")
+    try:
+        parent_info = path.parent.lstat()
+    except OSError as exc:
+        raise ConfigError(f"Cannot inspect system config directory {path.parent}: {exc}") from exc
+    if stat.S_ISLNK(parent_info.st_mode) or bool(getattr(parent_info, "st_reparse_tag", 0)):
+        raise ConfigError(
+            f"system_config_untrusted: System config directory must not be a symlink: {path.parent}"
+        )
+    if not stat.S_ISDIR(parent_info.st_mode):
+        raise ConfigError(f"system_config_untrusted: System config parent must be a directory: {path.parent}")
+    if os.name == "posix":
+        _check_posix_system_file_custody(info, path, owner_ok)
+        _check_posix_system_dir_custody(parent_info, path.parent, owner_ok)
+        _verify_posix_system_config_ancestors(path.parent, owner_ok)
+    elif os.name == "nt" and not owner_ok:
+        _verify_windows_system_config_acl(path, "file")
+        _verify_windows_system_config_acl(path.parent, "directory")
+    return owner_ok
+
+
+def read_system_config_bytes(path: Path, *, allow_owner_custody: bool | None = None) -> bytes:
+    """Read the system config through a verified ``O_NOFOLLOW`` descriptor.
+
+    Path-level custody is verified first; the opened descriptor is then
+    re-verified with ``fstat`` (same inode as the inspected path, regular file,
+    trusted owner and mode) so a swap between inspection and open is refused.
+    Raises ``FileNotFoundError`` when the file is absent and ``OSError`` with
+    ``ELOOP`` when the final component is a link.
+    """
+    owner_ok = verify_system_config_custody(path, allow_owner_custody=allow_owner_custody)
+    before = path.lstat()
+    if stat.S_ISLNK(before.st_mode) or bool(getattr(before, "st_reparse_tag", 0)):
+        raise OSError(errno.ELOOP, "linked system config refused", str(path))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        if not os.path.samestat(before, opened):
+            raise ConfigError(f"system_config_untrusted: System config changed during custody verification: {path}")
+        if not stat.S_ISREG(opened.st_mode):
+            raise ConfigError(f"system_config_untrusted: System config must be a regular file: {path}")
+        if os.name == "posix":
+            _check_posix_system_file_custody(opened, path, owner_ok)
+        maximum = protocol_json.MAX_INPUT_BYTES
+        if opened.st_size > maximum:
+            raise ConfigError(f"system_config_invalid: System config exceeds maximum size: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > maximum:
+                raise ConfigError(f"system_config_invalid: System config exceeds maximum size: {path}")
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        # The shared bounded reader (O_NOFOLLOW + samestat) remains the single
+        # read seam; it must return exactly the bytes of the verified descriptor.
+        read_fn = protocol_json.read_bytes
+        if "follow_symlinks" in inspect.signature(read_fn).parameters:
+            seam = read_fn(path, follow_symlinks=False)
+        else:
+            seam = read_fn(path)
+        if seam != data:
+            raise ConfigError(f"system_config_untrusted: System config changed during read: {path}")
+        return data
+    finally:
+        os.close(fd)
+
+
 def system_config_path() -> Path:
     override = os.environ.get("CSK_SYSTEM_CONFIG")
     return Path(override).expanduser() if override else DEFAULT_SYSTEM_CONFIG_PATH
@@ -306,9 +887,15 @@ def config_file_missing(path: Path) -> bool:
         raise ConfigError(f"Cannot inspect config path {path}: {exc}") from exc
 
 
+def _read_config_bytes(path: Path, label: str) -> bytes:
+    if label == "system":
+        return read_system_config_bytes(path)
+    return protocol_json.read_bytes(path)
+
+
 def _read_config_object(path: Path, label: str) -> dict[str, Any] | None:
     try:
-        data = protocol_json.loads(protocol_json.read_bytes(path))
+        data = protocol_json.loads(_read_config_bytes(path, label))
     except FileNotFoundError:
         if config_file_missing(path):
             return None
@@ -316,6 +903,8 @@ def _read_config_object(path: Path, label: str) -> dict[str, Any] | None:
     except protocol_json.ProtocolJSONError as exc:
         raise MalformedConfig(f"Malformed JSON in {label} config {path}: invalid JSON document") from exc
     except OSError as exc:
+        if label == "system" and exc.errno == errno.ELOOP:
+            raise ConfigError(f"system_config_untrusted: Cannot read {label} config {path}: {exc}") from exc
         raise ConfigError(f"Cannot read {label} config {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{label.capitalize()} config must be a JSON object: {path}")
@@ -325,7 +914,18 @@ def _read_config_object(path: Path, label: str) -> dict[str, Any] | None:
 def _with_system_config(
     user_data: dict[str, Any], *, quiet: bool, locked_keys: set[str] | None = None
 ) -> dict[str, Any]:
+    raw_user_net = user_data.get("network")
+    if isinstance(raw_user_net, dict):
+        if "system_route_floor" in raw_user_net:
+            raise ConfigError(
+                "network_config_invalid: network.system_route_floor is system-only and cannot be set in user config"
+            )
+        if "system_sensitive_egress_floor" in raw_user_net:
+            raise ConfigError(
+                "network_config_invalid: network.system_sensitive_egress_floor is system-only and cannot be set in user config"
+            )
     path = system_config_path()
+    verify_system_config_custody(path)
     data = _read_config_object(path, "system")
     if data is None:
         return user_data
@@ -436,11 +1036,16 @@ def _apply_system_config(
     warning for callers that need a silent config read.
     """
     schema = system_data.get("schema_version")
-    if type(schema) is int and schema == 2:
+    if type(schema) is int and schema in (2, 3):
         from .agent_config import merge_system
         return merge_system(system_data, user_data, system_path, quiet)
+    if type(schema) is int and schema > max(SUPPORTED_SYSTEM_SCHEMA_VERSIONS):
+        raise ConfigError(
+            f"System config {system_path} uses unsupported schema_version {schema}; "
+            "this system policy requires a newer csk (downgrading is refused)"
+        )
     if not isinstance(schema, int) or isinstance(schema, bool) or schema != SCHEMA_VERSION:
-        raise ConfigError(f"System config {system_path} requires schema_version 1")
+        raise ConfigError(f"System config {system_path} requires schema_version 1, 2, or 3")
     if "security_posture" in system_data:
         raise ConfigError(_posture_field_error(f"System config {system_path}"))
     unknown = sorted(set(system_data) - MANAGER_KEYS - {"locked"})
@@ -484,17 +1089,41 @@ def _config_schema(data: dict[str, Any], path: Path) -> int:
         raise ConfigError("Global config is missing required field 'schema_version'")
     if not isinstance(schema, int) or isinstance(schema, bool):
         raise ConfigError(f"Global config field 'schema_version' must be an integer, got {schema!r}")
-    if schema not in (1, 2, 3, 5, 6, 9):
+    if schema not in SUPPORTED_CONFIG_SCHEMA_VERSIONS:
+        if schema > LATEST_SCHEMA_VERSION:
+            raise ConfigError(
+                f"Unsupported config schema_version {schema}; this config requires a newer csk "
+                "(downgrading csk is not supported)"
+            )
         raise ConfigError(
             f"Unsupported config schema_version {schema}; this config requires a newer csk"
         )
     if schema == 1 and "security_posture" in data:
         raise ConfigError(_posture_field_error(f"Global config {path}"))
+    if schema < 10:
+        for field_name in sorted(_SCHEMA_10_TOP_FIELDS):
+            if field_name in data:
+                raise ConfigError(
+                    f"Global config {path} field {field_name!r} requires configuration schema 10 or later "
+                    f"(got schema_version {schema}); upgrade schema_version to 10 before setting this field."
+                )
+        projects_pre = data.get("projects")
+        if isinstance(projects_pre, dict):
+            for alias, raw_proj in projects_pre.items():
+                if isinstance(raw_proj, dict):
+                    for pf in sorted(_SCHEMA_10_PROJECT_FIELDS):
+                        if pf in raw_proj:
+                            raise ConfigError(
+                                f"Global config {path} field 'projects.{alias}.{pf}' requires configuration schema 10 or later "
+                                f"(got schema_version {schema})."
+                            )
     allowed = set(MANAGER_KEYS)
     if schema >= 2:
         allowed.update(("environments", "security_posture"))
-    if schema == 9:
+    if schema >= 9:
         allowed.add("extensions")
+    if schema >= 10:
+        allowed.update(_SCHEMA_10_TOP_FIELDS)
     _reject_unknown_fields(data, allowed, "top level")
     return schema
 
@@ -509,7 +1138,7 @@ def parse_config(
         from .agent_config import validate_wire
         # Existing csk extension fields retain the schema-1 parsers below.
         changed = {"schema_version", "skills_root", "projects", "environments", "security_posture", "audit_registries"}
-        if schema == 9:
+        if schema >= 9:
             from .agent_machine_claude import declaration
             extensions = data.get("extensions", {})
             if not isinstance(extensions, dict):
@@ -517,7 +1146,18 @@ def parse_config(
             if "claude_env" in extensions:
                 declaration(extensions["claude_env"])
             changed.add("extensions")
-        validate_wire(f"manager-config-v{schema}", {k: v for k, v in data.items() if k in changed})
+        if schema >= 10:
+            changed.update(_SCHEMA_10_TOP_FIELDS)
+        wire_payload = {k: v for k, v in data.items() if k in changed}
+        if schema >= 10 and isinstance(wire_payload.get("network"), dict) and (
+            "system_route_floor" in wire_payload["network"]
+            or "system_sensitive_egress_floor" in wire_payload["network"]
+        ):
+            wire_net = dict(wire_payload["network"])
+            wire_net.pop("system_route_floor", None)
+            wire_net.pop("system_sensitive_egress_floor", None)
+            wire_payload["network"] = wire_net
+        validate_wire(f"manager-config-v{schema}", wire_payload)
     skills_root_raw = data.get("skills_root")
     if not isinstance(skills_root_raw, str) or not skills_root_raw or len(skills_root_raw) > 4096:
         raise ConfigError("Global config requires non-empty string field 'skills_root'")
@@ -585,6 +1225,19 @@ def parse_config(
         raise ConfigError("Global config field 'disable_builtin_registries' must be a boolean")
 
     experimental = _parse_experimental_config(data.get("experimental"))
+    network = _parse_network_config(data.get("network")) if schema >= 10 else NetworkConfig()
+    if posture == "hardened":
+        # Hardened posture is fail-closed: an absent allowlist admits nothing.
+        hardened_defaults: dict[str, Any] = {}
+        if network.allowed_gateway_origins is None:
+            hardened_defaults["allowed_gateway_origins"] = ()
+        if network.allowed_model_hosts is None:
+            hardened_defaults["allowed_model_hosts"] = ()
+        if hardened_defaults:
+            network = dataclasses.replace(network, **hardened_defaults)
+    catalogs = _parse_catalogs_config(data.get("catalogs")) if schema >= 10 else {}
+    defaults = _parse_defaults_config(data.get("defaults")) if schema >= 10 else DefaultsConfig()
+    permissions = _parse_permissions_config(data.get("permissions")) if schema >= 10 else PermissionsConfig()
 
     if "projects" not in data:
         raise ConfigError("Global config requires field 'projects'")
@@ -593,6 +1246,9 @@ def parse_config(
         raise ConfigError("Global config field 'projects' must be an object")
 
     projects: dict[str, ProjectConfig] = {}
+    project_allowed = {"path", "agents", "project_alias", "checkout_alias"}
+    if schema >= 10:
+        project_allowed |= _SCHEMA_10_PROJECT_FIELDS
     for alias, raw in projects_raw.items():
         if not isinstance(alias, str) or not identifiers.is_valid_identifier(alias):
             raise ConfigError(
@@ -601,9 +1257,16 @@ def parse_config(
             )
         if not isinstance(raw, dict):
             raise ConfigError(f"Global config {path} key 'projects.{alias}': Project {alias!r} config must be an object")
+        if schema < 10:
+            for pf in sorted(_SCHEMA_10_PROJECT_FIELDS):
+                if pf in raw:
+                    raise ConfigError(
+                        f"Global config {path} field 'projects.{alias}.{pf}' requires configuration schema 10 or later "
+                        f"(got schema_version {schema})."
+                    )
         _reject_unknown_fields(
             raw,
-            {"path", "agents", "project_alias", "checkout_alias"},
+            project_allowed,
             f"projects.{alias}",
         )
         project_path = raw.get("path")
@@ -627,12 +1290,60 @@ def parse_config(
                 f"Global config {path} key 'projects.{alias}.checkout_alias': "
                 f"Project {alias!r} field 'checkout_alias' must be a portable identifier when present"
             )
+        default_profile = raw.get("default_profile")
+        if default_profile is not None and (
+            not isinstance(default_profile, str) or not identifiers.is_valid_identifier(default_profile)
+        ):
+            raise ConfigError(
+                f"Global config {path} key 'projects.{alias}.default_profile': must be a portable identifier when present"
+            )
+        default_harness = raw.get("default_harness")
+        if default_harness is not None and (
+            not isinstance(default_harness, str) or default_harness not in _CANONICAL_HARNESS_IDS
+        ):
+            raise ConfigError(
+                f"Global config {path} key 'projects.{alias}.default_harness': must be a supported canonical harness ID"
+            )
+        project_gateway = raw.get("gateway")
+        if project_gateway is not None and (
+            not isinstance(project_gateway, str)
+            or (project_gateway != "direct" and not identifiers.is_valid_identifier(project_gateway))
+        ):
+            raise ConfigError(
+                f"Global config {path} key 'projects.{alias}.gateway': must be 'direct' or a portable identifier"
+            )
+        project_backend = raw.get("backend")
+        if project_backend is not None:
+            if (
+                not isinstance(project_backend, str)
+                or not project_backend.startswith("local:")
+                or not identifiers.is_valid_identifier(project_backend.removeprefix("local:"))
+            ):
+                raise ConfigError(
+                    f"Global config {path} key 'projects.{alias}.backend': must match 'local:<id>'"
+                )
+        if project_gateway is not None and project_backend is not None:
+            raise ConfigError(
+                f"network_route_conflict: projects.{alias} cannot set both 'gateway' and 'backend'"
+            )
+        if network.sensitive_egress and project_gateway == "direct":
+            if network.system_sensitive_egress_floor:
+                raise ConfigError(
+                    f"policy_widening_forbidden: projects.{alias}.gateway='direct' violates system network.sensitive_egress=true"
+                )
+            raise ConfigError(
+                f"network_route_conflict: projects.{alias}.gateway='direct' conflicts with network.sensitive_egress=true"
+            )
         projects[alias] = ProjectConfig(
             alias=alias,
             path=Path(project_path).expanduser(),
             agents=list(agents),
             project_alias=project_alias,
             checkout_alias=checkout_alias,
+            default_profile=default_profile,
+            default_harness=default_harness,
+            gateway=project_gateway,
+            backend=project_backend,
         )
 
     posture_sources: dict[str, str] = {}
@@ -676,6 +1387,10 @@ def parse_config(
         environments=environments,
         extensions=data.get("extensions", {}),
         security_posture=posture,
+        network=network,
+        catalogs=catalogs,
+        defaults=defaults,
+        permissions=permissions,
         experimental=experimental,
     )
 
@@ -683,7 +1398,7 @@ def parse_config(
 def _serialize_config(config: GlobalConfig) -> dict[str, Any]:
     data: dict[str, Any] = {
         "schema_version": config.schema_version,
-        **({"extensions": config.extensions} if config.schema_version == 9 else {}),
+        **({"extensions": config.extensions} if (config.schema_version == 9 or (config.schema_version >= 10 and config.extensions)) else {}),
         **({"security_posture": config.security_posture, "environments": config.environments} if config.schema_version >= 2 else {}),
         "skills_root": str(config.skills_root),
         "preferred_locale": config.preferred_locale,
@@ -696,10 +1411,30 @@ def _serialize_config(config: GlobalConfig) -> dict[str, Any]:
                 "agents": project.agents,
                 "project_alias": project.project_alias or alias,
                 "checkout_alias": project.checkout_alias or alias,
+                **(
+                    {
+                        **({"default_profile": project.default_profile} if project.default_profile is not None else {}),
+                        **({"default_harness": project.default_harness} if project.default_harness is not None else {}),
+                        **({"gateway": project.gateway} if project.gateway is not None else {}),
+                        **({"backend": project.backend} if project.backend is not None else {}),
+                    }
+                    if config.schema_version >= 10
+                    else {}
+                ),
             }
             for alias, project in config.projects.items()
         },
     }
+    if config.schema_version >= 10:
+        serialized_network = _serialize_network_config(config.network)
+        if serialized_network:
+            data["network"] = serialized_network
+        if config.catalogs:
+            data["catalogs"] = {k: dict(v) for k, v in config.catalogs.items()}
+        if not config.defaults.is_empty():
+            data["defaults"] = {"harness": config.defaults.harness}
+        if not config.permissions.is_empty():
+            data["permissions"] = {"allow_destructive_bypass": config.permissions.allow_destructive_bypass}
     audit = _serialize_audit_config(config.audit)
     default_mode = "strict" if config.security_posture == "hardened" else "advisory"
     for member, gate in (("mode", "audit-mode"), ("registry_policy", "registry-policy")):
@@ -874,6 +1609,268 @@ def _parse_experimental_config(raw: Any) -> ExperimentalConfig:
     return ExperimentalConfig(skillfile_sources=flag)
 
 
+def _parse_unique_nonempty_str_list(raw: Any, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if (
+        not _is_str_list(raw)
+        or any(not item.strip() or len(item) > 4096 for item in raw)
+        or len(set(raw)) != len(raw)
+    ):
+        raise ConfigError(f"Global config field '{field_name}' must be a list of unique non-empty strings")
+    return tuple(raw)
+
+
+def _parse_nullable_str_list(raw: Any, field_name: str) -> tuple[str, ...] | None:
+    """Parse an allowlist where ``null``/absent is unrestricted and ``[]`` admits nothing."""
+    if raw is None:
+        return None
+    return _parse_unique_nonempty_str_list(raw, field_name)
+
+
+def effective_allow_destructive_bypass(cfg: GlobalConfig) -> bool:
+    """Return the machine destructive-bypass ceiling (``false_wins``, default ``False``).
+
+    ``cfg`` must be the merged effective configuration: a System Policy
+    ``permissions.allow_destructive_bypass: false`` (locked or not) has already
+    forced the value to ``False`` during the merge.
+    """
+    return cfg.permissions.allow_destructive_bypass is True
+
+
+_BARE_ROOT_PATH_RE = re.compile(r"^(?:[\\/]+|[A-Za-z]:[\\/]*)$")
+
+
+def is_bare_filesystem_root(raw_root: str) -> bool:
+    """Return True if ``raw_root`` denotes a bare filesystem, drive, or UNC root (e.g. ``/``, ``C:\\``, ``\\\\server\\share``)."""
+    stripped = raw_root.strip()
+    if not stripped:
+        return True
+    if _BARE_ROOT_PATH_RE.fullmatch(stripped):
+        return True
+    if stripped.startswith(("\\\\?\\", "//?/", "\\\\.\\", "//./")):
+        rest = stripped[4:]
+        if not rest or _BARE_ROOT_PATH_RE.fullmatch(rest):
+            return True
+    win_norm = PureWindowsPath(ntpath.normpath(stripped))
+    if win_norm == win_norm.parent:
+        return True
+    expanded = Path(stripped).expanduser()
+    if expanded == expanded.parent:
+        return True
+    if expanded.is_absolute():
+        norm = Path(os.path.normpath(os.fspath(expanded)))
+        if norm == norm.parent:
+            return True
+    return False
+
+
+def is_absolute_allowed_root(raw_root: str) -> bool:
+    """Return True iff ``raw_root`` is an absolute path after ``~`` expansion without CWD resolution."""
+    if not raw_root or not raw_root.strip():
+        return False
+    return Path(raw_root).expanduser().is_absolute()
+
+
+def _parse_network_config(raw: Any) -> NetworkConfig:
+    if raw is None:
+        return NetworkConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("network_config_invalid: Global config field 'network' must be an object")
+    _reject_unknown_fields(
+        raw,
+        {
+            "route",
+            "gateway",
+            "gateways",
+            "allowed_gateway_origins",
+            "sensitive_egress",
+            "allow_local_models",
+            "allowed_model_fetchers",
+            "allowed_model_hosts",
+            "local_file_allowed_roots",
+            "allow_gateway_templates",
+            "gateway_aliases",
+            "gateway_bindings",
+            "internal_no_proxy_suffixes",
+            "system_route_floor",
+            "system_sensitive_egress_floor",
+        },
+        "network",
+    )
+    route = raw.get("route")
+    if route is not None and (not isinstance(route, str) or route not in {"direct", "gateway", "proxy", "auto"}):
+        raise ConfigError("network_config_invalid: network.route must be 'direct', 'gateway', 'proxy', 'auto', or null")
+    system_route_floor = raw.get("system_route_floor")
+    if system_route_floor is not None and (
+        not isinstance(system_route_floor, str)
+        or system_route_floor not in {"direct", "gateway", "proxy", "auto"}
+    ):
+        raise ConfigError(
+            "network_config_invalid: network.system_route_floor must be 'direct', 'gateway', 'proxy', 'auto', or null"
+        )
+    system_sensitive_egress_floor = raw.get("system_sensitive_egress_floor", False)
+    if not isinstance(system_sensitive_egress_floor, bool):
+        raise ConfigError(
+            "network_config_invalid: network.system_sensitive_egress_floor must be a boolean"
+        )
+    gateway = raw.get("gateway")
+    if gateway is not None and (not isinstance(gateway, str) or not identifiers.is_valid_identifier(gateway)):
+        raise ConfigError("network_config_invalid: network.gateway must be a portable identifier or null")
+    gateways_raw = raw.get("gateways", {})
+    if not isinstance(gateways_raw, dict):
+        raise ConfigError("network_config_invalid: network.gateways must be an object")
+    gateways: dict[str, dict[str, Any]] = {}
+    for gw_name, gw_obj in gateways_raw.items():
+        if not isinstance(gw_name, str) or not identifiers.is_valid_identifier(gw_name):
+            raise ConfigError(f"network_config_invalid: network.gateways key {gw_name!r} must be a portable identifier")
+        if not isinstance(gw_obj, dict):
+            raise ConfigError(f"network_config_invalid: network.gateways.{gw_name} must be an object")
+        gateways[gw_name] = dict(gw_obj)
+    allowed_origins = _parse_nullable_str_list(raw.get("allowed_gateway_origins"), "network.allowed_gateway_origins")
+    sensitive_egress = raw.get("sensitive_egress", False)
+    if not isinstance(sensitive_egress, bool):
+        raise ConfigError("network_config_invalid: network.sensitive_egress must be a boolean")
+    if sensitive_egress and route == "direct":
+        raise ConfigError("network_route_conflict: network.route='direct' conflicts with network.sensitive_egress=true")
+    allow_local_models = raw.get("allow_local_models")
+    if allow_local_models is not None and not isinstance(allow_local_models, bool):
+        raise ConfigError("network_config_invalid: network.allow_local_models must be a boolean or null")
+    raw_fetchers = raw.get("allowed_model_fetchers")
+    allowed_fetchers = (
+        DEFAULT_ALLOWED_MODEL_FETCHERS
+        if raw_fetchers is None
+        else _parse_unique_nonempty_str_list(raw_fetchers, "network.allowed_model_fetchers")
+    )
+    allowed_hosts = _parse_nullable_str_list(raw.get("allowed_model_hosts"), "network.allowed_model_hosts")
+    local_roots = _parse_unique_nonempty_str_list(raw.get("local_file_allowed_roots"), "network.local_file_allowed_roots")
+    for root_entry in local_roots:
+        if is_bare_filesystem_root(root_entry):
+            raise ConfigError(
+                f"network_config_invalid: network.local_file_allowed_roots entry {root_entry!r} "
+                "must not be a filesystem or drive root"
+            )
+        if not is_absolute_allowed_root(root_entry):
+            raise ConfigError(
+                f"network_config_invalid: network.local_file_allowed_roots entry {root_entry!r} "
+                "must be an absolute path"
+            )
+    allow_templates = raw.get("allow_gateway_templates")
+    if allow_templates is not None and not isinstance(allow_templates, bool):
+        raise ConfigError("network_config_invalid: network.allow_gateway_templates must be a boolean or null")
+    aliases_raw = raw.get("gateway_aliases", {})
+    if not isinstance(aliases_raw, dict):
+        raise ConfigError("network_config_invalid: network.gateway_aliases must be an object")
+    gateway_aliases: dict[str, str] = {}
+    for al_key, al_val in aliases_raw.items():
+        if (
+            not isinstance(al_key, str)
+            or not identifiers.is_valid_identifier(al_key)
+            or not isinstance(al_val, str)
+            or not identifiers.is_valid_identifier(al_val)
+        ):
+            raise ConfigError("network_config_invalid: network.gateway_aliases entries must map portable identifiers")
+        gateway_aliases[al_key] = al_val
+    bindings_raw = raw.get("gateway_bindings", {})
+    if not isinstance(bindings_raw, dict):
+        raise ConfigError("network_config_invalid: network.gateway_bindings must be an object")
+    internal_no_proxy_suffixes = _parse_unique_nonempty_str_list(
+        raw.get("internal_no_proxy_suffixes"),
+        "network.internal_no_proxy_suffixes",
+    )
+    return NetworkConfig(
+        route=route,
+        gateway=gateway,
+        gateways=gateways,
+        allowed_gateway_origins=allowed_origins,
+        sensitive_egress=sensitive_egress,
+        allow_local_models=allow_local_models,
+        allowed_model_fetchers=allowed_fetchers,
+        allowed_model_hosts=allowed_hosts,
+        local_file_allowed_roots=local_roots,
+        allow_gateway_templates=allow_templates,
+        gateway_aliases=gateway_aliases,
+        gateway_bindings=dict(bindings_raw),
+        internal_no_proxy_suffixes=internal_no_proxy_suffixes,
+        system_route_floor=system_route_floor,
+        system_sensitive_egress_floor=system_sensitive_egress_floor,
+    )
+
+
+def _serialize_network_config(network: NetworkConfig) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    if network.route is not None:
+        data["route"] = network.route
+    if network.gateway is not None:
+        data["gateway"] = network.gateway
+    if network.gateways:
+        data["gateways"] = {k: dict(v) for k, v in network.gateways.items()}
+    if network.allowed_gateway_origins is not None:
+        data["allowed_gateway_origins"] = list(network.allowed_gateway_origins)
+    if network.sensitive_egress:
+        data["sensitive_egress"] = True
+    if network.allow_local_models is not None:
+        data["allow_local_models"] = network.allow_local_models
+    if network.allowed_model_fetchers != DEFAULT_ALLOWED_MODEL_FETCHERS:
+        data["allowed_model_fetchers"] = list(network.allowed_model_fetchers)
+    if network.allowed_model_hosts is not None:
+        data["allowed_model_hosts"] = list(network.allowed_model_hosts)
+    if network.local_file_allowed_roots:
+        data["local_file_allowed_roots"] = list(network.local_file_allowed_roots)
+    if network.allow_gateway_templates is not None:
+        data["allow_gateway_templates"] = network.allow_gateway_templates
+    if network.gateway_aliases:
+        data["gateway_aliases"] = dict(network.gateway_aliases)
+    if network.gateway_bindings:
+        data["gateway_bindings"] = dict(network.gateway_bindings)
+    if network.internal_no_proxy_suffixes:
+        data["internal_no_proxy_suffixes"] = list(network.internal_no_proxy_suffixes)
+    return data
+
+
+def _parse_catalogs_config(raw: Any) -> dict[str, dict[str, Any]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("catalog_config_invalid: Global config field 'catalogs' must be an object")
+    parsed: dict[str, dict[str, Any]] = {}
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not identifiers.is_valid_identifier(name):
+            raise ConfigError(f"catalog_config_invalid: catalog name {name!r} must be a portable identifier")
+        if not isinstance(entry, dict):
+            raise ConfigError(f"catalog_config_invalid: catalogs.{name} must be an object")
+        parsed[name] = dict(entry)
+    return parsed
+
+
+def _parse_defaults_config(raw: Any) -> DefaultsConfig:
+    if raw is None:
+        return DefaultsConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("defaults_config_invalid: Global config field 'defaults' must be an object")
+    _reject_unknown_fields(raw, {"harness"}, "defaults")
+    harness = raw.get("harness")
+    if harness is not None and (not isinstance(harness, str) or harness not in _CANONICAL_HARNESS_IDS):
+        raise ConfigError(
+            "defaults_config_invalid: defaults.harness must be a supported canonical harness ID or null"
+        )
+    return DefaultsConfig(harness=harness)
+
+
+def _parse_permissions_config(raw: Any) -> PermissionsConfig:
+    if raw is None:
+        return PermissionsConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("permissions_config_invalid: Global config field 'permissions' must be an object")
+    _reject_unknown_fields(raw, {"allow_destructive_bypass"}, "permissions")
+    adb = raw.get("allow_destructive_bypass", False)
+    if not isinstance(adb, bool):
+        raise ConfigError(
+            "permissions_config_invalid: permissions.allow_destructive_bypass must be an explicit boolean"
+        )
+    return PermissionsConfig(allow_destructive_bypass=adb)
+
+
 def _parse_build_config(raw: Any) -> BuildConfig:
     if raw is None:
         return BuildConfig()
@@ -915,10 +1912,11 @@ def _write_json_atomic(
     descriptor, temporary_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=path.parent)
     temporary = Path(temporary_name)
     try:
-        try:
-            os.fchmod(descriptor, 0o600)
-        except (AttributeError, OSError):
-            pass
+        if sys.platform != "win32":
+            try:
+                os.fchmod(descriptor, 0o600)
+            except (AttributeError, OSError):
+                pass
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
             descriptor = -1
             handle.write(payload)

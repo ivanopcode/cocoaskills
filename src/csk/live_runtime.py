@@ -1,6 +1,8 @@
 """Persistent vendor sessions supervised by the station's exclusive writer."""
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
 import os
 import signal
 import subprocess
@@ -9,11 +11,18 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from . import gateway_sidecar
 from .agent_run import launch_plan
 from .live_agy import Agy
 from .live_protocol import ACP, Claude, Codex, Pi, Wire
 from .station_control import mail_descriptor
-from .station_runtime import apply_mail
+from .station_runtime import (
+    StationGatewayLease,
+    apply_mail,
+    resolve_station_network_route,
+    resolve_station_project_id,
+    run_station_cleanup,
+)
 from .station_store import StationError, database, require, state
 
 PROTOCOLS = {"claude-stream-json": ("claude_code", Claude), "codex-app-server": ("codex_cli", Codex),
@@ -21,8 +30,21 @@ PROTOCOLS = {"claude-stream-json": ("claude_code", Claude), "codex-app-server": 
 
 
 class LiveSession:
-    def __init__(self, record: dict[str, Any], fragment: dict[str, Any], path: Path, lease_fd: int):
+    def __init__(
+        self,
+        record: dict[str, Any],
+        fragment: dict[str, Any],
+        path: Path,
+        lease_fd: int,
+        *,
+        gateway_session: gateway_sidecar.GatewaySession | None = None,
+        auto_acquire_gateway: bool = False,
+    ):
         self.record, self.fragment, self.path, self.lease_fd = record, fragment, path, lease_fd
+        self.gateway_session: gateway_sidecar.GatewaySession | None = gateway_session
+        self._auto_acquire_gateway = auto_acquire_gateway
+        self._gateway_lease: StationGatewayLease | None = None
+        self._cleanup_callbacks: list[Callable[[], None]] = []
         self.child: subprocess.Popen[bytes] | None = None
         self.lifecycle = threading.RLock()
         self.phase = "starting"
@@ -32,6 +54,12 @@ class LiveSession:
         from .station_busy import BusyControl
         self.busy = BusyControl(path, record)
         self.protocol: Claude | Codex | Pi | ACP | Agy | None = None
+
+    def _ensure_gateway_session(self) -> None:
+        if self._auto_acquire_gateway and self.gateway_session is None:
+            self._gateway_lease = StationGatewayLease.acquire(self.path.parent.parent, self.record)
+            if self._gateway_lease is not None:
+                self.gateway_session = self._gateway_lease.session
 
     def capabilities(self) -> list[str]:
         modes = self.record.get("busy_modes", []) if isinstance(self.protocol, (Codex, Pi)) else []
@@ -57,8 +85,27 @@ class LiveSession:
         elif protocol is Pi and previous:
             args += ["--session", previous]
         selection: dict[str, Any] | None = {} if protocol in (ACP, Codex) else None
-        argv, env = launch_plan(self.path.parent.parent, self.fragment, model=self.record["agent"]["model"],
-                                effort=self.record["agent"]["effort"], managed=True, permissions="native", protocol_selection=selection)
+        if protocol is Codex and selection is not None:
+            existing_provider = self.record["agent"].get("provider")
+            if isinstance(existing_provider, str) and existing_provider:
+                selection["provider"] = existing_provider
+        self._ensure_gateway_session()
+        run_station_cleanup(self._cleanup_callbacks)
+        station_project_id = resolve_station_project_id(self.path.parent.parent, self.record)
+        argv, env = launch_plan(
+            self.path.parent.parent,
+            self.fragment,
+            model=self.record["agent"]["model"],
+            effort=self.record["agent"]["effort"],
+            managed=True,
+            station=True,
+            project_id=station_project_id,
+            permissions="native",
+            protocol_selection=selection,
+            gateway_session=self.gateway_session,
+            cleanup_callbacks=self._cleanup_callbacks,
+            cwd=Path(self.record["project"]),
+        )
         if protocol is not ACP:
             apply_mail(self.record, self.path, argv, env)
         servers = []
@@ -131,6 +178,8 @@ class LiveSession:
     def _close(self) -> bool:
         child = self.child
         if child is None:
+            with contextlib.suppress(Exception):
+                run_station_cleanup(self._cleanup_callbacks)
             return True
         if child.poll() is None:
             try:
@@ -148,19 +197,37 @@ class LiveSession:
                 if stream:
                     stream.close()
             self.child = None
+            with contextlib.suppress(Exception):
+                run_station_cleanup(self._cleanup_callbacks)
             return True
         return False
 
     def stop(self) -> bool:
         with self.lifecycle:
             self.stopping = True
-            return self._close()
+            try:
+                return self._close()
+            finally:
+                with contextlib.suppress(Exception):
+                    run_station_cleanup(self._cleanup_callbacks)
+                if self._gateway_lease is not None:
+                    self._gateway_lease.release()
+                    self._gateway_lease = None
 
 
 
 class AgySession(LiveSession):
     """Reserve a clean slot; start its private process when the first item arrives."""
     def start(self) -> None:
+        self._ensure_gateway_session()
+        route = resolve_station_network_route(self.path.parent.parent, self.record)
+        if route.route == "gateway":
+            if self.gateway_session is None:
+                raise StationError("gateway_session_required")
+            if route.gateway is None or self.gateway_session.gateway_id != route.gateway.id:
+                raise StationError("network_route_conflict")
+        elif self.gateway_session is not None:
+            raise StationError("network_route_conflict")
         self.phase = "available"
         self.previous: str | None = None
 
@@ -192,15 +259,51 @@ class AgySession(LiveSession):
             raise
 
 
-def open_runtime(record: dict[str, Any], fragment: dict[str, Any], path: Path, *, lease_fd: int) -> Any:
+def open_runtime(
+    record: dict[str, Any],
+    fragment: dict[str, Any],
+    path: Path,
+    *,
+    lease_fd: int,
+    gateway_session: gateway_sidecar.GatewaySession | None = None,
+    auto_acquire_gateway: bool = False,
+) -> Any:
     if record["runtime"] == "agy-stream-json":
-        return AgySession(record, fragment, path, lease_fd)
+        return AgySession(
+            record,
+            fragment,
+            path,
+            lease_fd,
+            gateway_session=gateway_session,
+            auto_acquire_gateway=auto_acquire_gateway,
+        )
     if record["runtime"] == "opencode-server":
         from .agent_opencode import open_runtime as server
-        return server(record, fragment, path, lease_fd=lease_fd)
+        return server(
+            record,
+            fragment,
+            path,
+            lease_fd=lease_fd,
+            gateway_session=gateway_session,
+            auto_acquire_gateway=auto_acquire_gateway,
+        )
     if record["runtime"] == "muse-msp":
         from .live_muse import MuseSession
-        return MuseSession(record, fragment, path, lease_fd)
+        return MuseSession(
+            record,
+            fragment,
+            path,
+            lease_fd,
+            gateway_session=gateway_session,
+            auto_acquire_gateway=auto_acquire_gateway,
+        )
     if record["runtime"] == "muse-session-message":
         raise StationError("station_muse_idle_evidence_stub")
-    return LiveSession(record, fragment, path, lease_fd)
+    return LiveSession(
+        record,
+        fragment,
+        path,
+        lease_fd,
+        gateway_session=gateway_session,
+        auto_acquire_gateway=auto_acquire_gateway,
+    )

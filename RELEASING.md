@@ -109,6 +109,28 @@ Homebrew reads use the repository in the API endpoint, for example
 `gh api repos/ivanopcode/homebrew-csk/commits?path=Formula/cocoaskills.rb&per_page=1`;
 `gh api` does not accept the `--repo` option.
 
+## Homebrew resource vendoring
+
+The runtime package declares pure-Python HTTP, TLS, and schema dependencies in
+`pyproject.toml`:
+
+- `jsonschema>=4.23,<5`
+- `referencing>=0.35,<1`
+- `h11>=0.16,<1` (requires `0.16+` for HTTP/1.1 framing hardening)
+- `httpcore>=1.0.9,<2` (admits `h11>=0.16`)
+- `truststore>=0.10,<1`
+- `httpx>=0.28,<1`
+
+When updating `Formula/cocoaskills.rb` in `ivanopcode/homebrew-csk` for a release
+that adds or updates runtime dependencies, regenerate the Homebrew `resource`
+stanzas (including transitive dependencies such as `anyio`, `certifi`, `idna`,
+`attrs`, `jsonschema-specifications`, and `rpds-py`) pinned to verified SHA-256
+digests matching the constraints above. Note that
+`.github/scripts/bump_homebrew_formula.py` currently expects a single `url` and
+a single `sha256` line in the formula file; when adding `resource` blocks, scope
+its regex replacement to the top-level formula stanza so automated bumps update
+only the package sdist entry and leave vendored resource digests intact.
+
 ## Publish only the mirror later
 
 When the owner authorizes the deferred mirror stage, run:

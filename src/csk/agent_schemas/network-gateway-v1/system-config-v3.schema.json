@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relux-works.github.io/curator-spec/schemas/network-gateway-v1/system-config-v3.schema.json",
+  "title": "CocoaSkills enforced system configuration schema 3",
+  "description": "System policy schema 3 extending system-config-v2 with leaf-level locks for network, catalogs, defaults, and permissions.",
+  "type": "object",
+  "required": [
+    "schema_version"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 3,
+      "type": "integer"
+    },
+    "locked": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "audit_registries",
+          "disable_builtin_registries",
+          "allowed_sources",
+          "audit",
+          "security_posture",
+          "catalogs",
+          "environments.overlays_allowed",
+          "environments.precedence",
+          "environments.mcp_package_allowlist",
+          "environments.passable_env_names",
+          "environments.require_current_profile",
+          "environments.transitive_system_modules",
+          "environments.isolation",
+          "environments.provider_directories",
+          "environments.source_signers",
+          "environments.require_source_signers",
+          "environments.permissions",
+          "network.route",
+          "network.gateway",
+          "network.allowed_gateway_origins",
+          "network.sensitive_egress",
+          "network.allow_local_models",
+          "network.allowed_model_fetchers",
+          "network.allowed_model_hosts",
+          "network.local_file_allowed_roots",
+          "network.allow_gateway_templates",
+          "network.gateways",
+          "network.gateway_aliases",
+          "network.internal_no_proxy_suffixes",
+          "permissions.allow_destructive_bypass",
+          "defaults.harness"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "skills_root": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/skills_root"
+    },
+    "default_agents": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/default_agents"
+    },
+    "preferred_locale": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/preferred_locale"
+    },
+    "adapter_mode": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/adapter_mode"
+    },
+    "worktree_alias_pattern": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/worktree_alias_pattern"
+    },
+    "projects": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/projects"
+    },
+    "allowed_sources": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/allowed_sources"
+    },
+    "disable_builtin_registries": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/disable_builtin_registries"
+    },
+    "audit": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/audit"
+    },
+    "audit_registries": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/audit_registries"
+    },
+    "security_posture": {
+      "enum": [
+        "hardened"
+      ]
+    },
+    "environments": {
+      "$ref": "../v1/system-config-v2.schema.json#/$defs/environments"
+    },
+    "network": {
+      "$ref": "manager-config-v10.schema.json#/$defs/network"
+    },
+    "catalogs": {
+      "$ref": "manager-config-v10.schema.json#/$defs/catalogs"
+    },
+    "defaults": {
+      "$ref": "manager-config-v10.schema.json#/$defs/defaults"
+    },
+    "permissions": {
+      "$ref": "manager-config-v10.schema.json#/$defs/permissions"
+    }
+  },
+  "additionalProperties": false
+}

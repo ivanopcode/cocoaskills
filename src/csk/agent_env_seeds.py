@@ -19,17 +19,41 @@ _ENV_VAR_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
 _ENV_VAR_REF_RE = re.compile(
     r"(?:\$\{[A-Z_][A-Z0-9_]*\}|\$[A-Z_][A-Z0-9_]*|\{env:[A-Z_][A-Z0-9_]*\})"
 )
+_LEGACY_GUARDRAIL_PROVIDER_ID_RE = re.compile(
+    r"^(?:csk[_-]gateway|"
+    r"(?:[a-z0-9_-]+[_-])?guardrails?(?:[_-][a-z0-9_-]+)?|"
+    r"(?:legacy|foreign|managed|corp)[_-](?:gateway|guardrail|proxy)(?:[_-][a-z0-9_-]+)?)$"
+)
+_LEGACY_GUARDRAIL_NAME_MARKERS = ("guardrail", "managedgateway")
+_LEGACY_GUARDRAIL_HEADER_PREFIXES = ("x-csk-cap", "x-guardrail-", "x-llm-guardrail-")
+_PI_ACTIVE_MODE_RECEIPT_KEYS = frozenset(
+    {
+        "mode",
+        "policy",
+        "native_sha256",
+        "baseline_exists",
+        "baseline_sha256",
+        "baseline_backup",
+        "baseline_receipt",
+    }
+)
+
+
+def _toml_escape_string(value: str) -> str:
+    # JSON escapes U+0000..U+001F, '"' and '\\'; TOML 1.0 basic strings also
+    # forbid unescaped U+007F (DEL), so escape it as \u007f.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _toml_key(key: str) -> str:
     if _TOML_BARE_KEY_RE.fullmatch(key):
         return key
-    return json.dumps(key, ensure_ascii=False)
+    return _toml_escape_string(key)
 
 
 def _toml(value: Any) -> str:
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return _toml_escape_string(value)
     if isinstance(value, bool):
         return str(value).lower()
     if isinstance(value, int):
@@ -104,6 +128,59 @@ def _no_literal_credentials(value: Any) -> None:
             _no_literal_credentials(child)
 
 
+def _is_legacy_guardrail_provider_table(provider_id: str, entry: Any) -> bool:
+    """Return whether a Codex ``model_providers.<id>`` table is a recognized legacy guardrail block."""
+    if not isinstance(provider_id, str) or not isinstance(entry, dict):
+        return False
+    base_url = entry.get("base_url")
+    has_base_url = isinstance(base_url, str) and bool(base_url.strip())
+    if _LEGACY_GUARDRAIL_PROVIDER_ID_RE.fullmatch(provider_id.lower()) is not None:
+        if has_base_url or any(
+            key in entry for key in ("wire_api", "name", "http_headers", "env_http_headers", "requires_openai_auth")
+        ):
+            return True
+    name = entry.get("name")
+    if has_base_url and isinstance(name, str):
+        normalized_name = re.sub(r"[^a-z0-9]", "", name.lower())
+        if any(marker in normalized_name for marker in _LEGACY_GUARDRAIL_NAME_MARKERS):
+            return True
+    headers = entry.get("http_headers")
+    if has_base_url and isinstance(headers, dict) and headers:
+        if all(
+            isinstance(hk, str) and hk.lower().startswith(_LEGACY_GUARDRAIL_HEADER_PREFIXES)
+            for hk in headers
+        ):
+            return True
+    return False
+
+
+def _strip_legacy_guardrail_blocks(data: dict[str, Any]) -> bool:
+    """Structurally strip recognized legacy foreign guardrail blocks from parsed Codex TOML."""
+    providers = data.get("model_providers")
+    if not isinstance(providers, dict):
+        return False
+    stripped_ids: set[str] = set()
+    for provider_id, entry in list(providers.items()):
+        if _is_legacy_guardrail_provider_table(provider_id, entry):
+            providers.pop(provider_id, None)
+            stripped_ids.add(provider_id)
+    if not stripped_ids:
+        return False
+    if not providers:
+        data.pop("model_providers", None)
+    selected_provider = data.get("model_provider")
+    if isinstance(selected_provider, str) and selected_provider in stripped_ids:
+        data.pop("model_provider", None)
+    profiles = data.get("profiles")
+    if isinstance(profiles, dict):
+        for profile_entry in profiles.values():
+            if isinstance(profile_entry, dict):
+                prof_provider = profile_entry.get("model_provider")
+                if isinstance(prof_provider, str) and prof_provider in stripped_ids:
+                    profile_entry.pop("model_provider", None)
+    return True
+
+
 def codex_seed(path: Path) -> tuple[bytes | None, list[str]]:
     if file_metadata(path) is None:
         return None, []
@@ -119,6 +196,8 @@ def codex_seed(path: Path) -> tuple[bytes | None, list[str]]:
     altered = "mcp_servers" in data or "projects" in data
     data.pop("mcp_servers", None)
     data.pop("projects", None)
+    if _strip_legacy_guardrail_blocks(data):
+        altered = True
     _no_literal_credentials(data)
     if altered:
         raw = dumps_toml(data).encode("utf-8")
@@ -126,13 +205,159 @@ def codex_seed(path: Path) -> tuple[bytes | None, list[str]]:
     return raw, names
 
 
+def _is_valid_direct_receipt(receipt: Any) -> bool:
+    if not isinstance(receipt, dict):
+        return False
+    keys = set(receipt.keys())
+    if keys == {"policy", "native_sha256"}:
+        return isinstance(receipt["policy"], str) and isinstance(receipt["native_sha256"], str)
+    if keys == {"mode", "policy", "native_sha256"} and receipt.get("mode") == "direct":
+        return isinstance(receipt["policy"], str) and isinstance(receipt["native_sha256"], str)
+    return False
+
+
+def _plan_pi_crash_reconciliation(
+    *,
+    root: Path,
+    home: Path,
+    state: Path,
+    provider_state: Path,
+    receipt: dict[str, Any],
+    expected_policy: str,
+    has_profile_providers: bool,
+    changes: dict[Path, bytes | None],
+) -> None:
+    """Plan transactional crash-reconciliation from stale ``pi`` gateway/local state back to ``direct``."""
+    from .agent_env import _bytes, _directory
+
+    if set(receipt.keys()) != _PI_ACTIVE_MODE_RECEIPT_KEYS:
+        raise ValueError("environment_provider_config_conflict")
+    baseline_exists = receipt["baseline_exists"]
+    active_sha = receipt["native_sha256"]
+    baseline_sha = receipt["baseline_sha256"]
+    baseline_backup = receipt["baseline_backup"]
+    baseline_receipt = receipt["baseline_receipt"]
+
+    if type(baseline_exists) is not bool or not isinstance(active_sha, str) or not active_sha:
+        raise ValueError("environment_provider_config_conflict")
+
+    models_path = home / "models.json"
+    _directory(root, models_path.parent)
+    current_bytes = _bytes(models_path)
+    if current_bytes is not None:
+        current_sha = hashlib.sha256(current_bytes).hexdigest()
+        allowed_shas = {active_sha}
+        if isinstance(baseline_sha, str):
+            allowed_shas.add(baseline_sha)
+        if current_sha not in allowed_shas:
+            raise ValueError("environment_provider_config_conflict")
+
+    if baseline_exists:
+        if (
+            not isinstance(baseline_sha, str)
+            or not baseline_sha
+            or not isinstance(baseline_backup, str)
+            or not baseline_backup
+            or "/" in baseline_backup
+            or "\\" in baseline_backup
+            or baseline_backup in {".", ".."}
+        ):
+            raise ValueError("environment_provider_config_conflict")
+        backup_path = state / baseline_backup
+        baseline_bytes = _bytes(backup_path)
+        if baseline_bytes is None or hashlib.sha256(baseline_bytes).hexdigest() != baseline_sha:
+            raise ValueError("environment_provider_config_conflict")
+        if current_bytes != baseline_bytes:
+            changes[models_path] = baseline_bytes
+        changes[backup_path] = None
+    else:
+        if baseline_sha is not None or baseline_backup is not None:
+            raise ValueError("environment_provider_config_conflict")
+        if current_bytes is not None:
+            changes[models_path] = None
+
+    if baseline_receipt is not None:
+        if (
+            not baseline_exists
+            or not _is_valid_direct_receipt(baseline_receipt)
+            or baseline_receipt["policy"] != expected_policy
+            or baseline_receipt["native_sha256"] != baseline_sha
+        ):
+            raise ValueError("environment_provider_config_conflict")
+        changes[provider_state] = wire(baseline_receipt)
+    else:
+        if has_profile_providers:
+            raise ValueError("environment_provider_config_conflict")
+        changes[provider_state] = None
+
+
+def _plan_codex_gui_crash_reconciliation(
+    *,
+    root: Path,
+    home: Path,
+    state: Path,
+    changes: dict[Path, bytes | None],
+) -> tuple[bool, bytes | None]:
+    """Plan transactional crash-reconciliation for a stale Codex Desktop gateway ``config.toml`` pin.
+
+    Returns ``(reconciled, effective_config_bytes)`` without mutating disk directly.
+    """
+    from .agent_env import _bytes, _directory
+
+    receipt_path = state / "codex-gui-provider-pin.json"
+    backup_path = state / "codex-config.toml.direct-baseline"
+    raw_receipt = _bytes(receipt_path)
+    if raw_receipt is None:
+        return False, None
+    try:
+        receipt = protocol_json.loads(raw_receipt)
+    except protocol_json.ProtocolJSONError as exc:
+        raise ValueError("environment_provider_config_conflict") from exc
+    if not isinstance(receipt, dict) or receipt.get("kind") != "codex-gui-provider-pin/1":
+        raise ValueError("environment_provider_config_conflict")
+    baseline_exists = receipt.get("baseline_exists")
+    active_sha = receipt.get("active_sha256")
+    baseline_sha = receipt.get("baseline_sha256")
+    if type(baseline_exists) is not bool or not isinstance(active_sha, str) or not active_sha:
+        raise ValueError("environment_provider_config_conflict")
+
+    config_path = home / "config.toml"
+    _directory(root, config_path.parent)
+    current_bytes = _bytes(config_path)
+    if current_bytes is not None:
+        current_sha = hashlib.sha256(current_bytes).hexdigest()
+        allowed_shas = {active_sha}
+        if isinstance(baseline_sha, str) and baseline_sha:
+            allowed_shas.add(baseline_sha)
+        if current_sha not in allowed_shas:
+            raise ValueError("environment_provider_config_conflict")
+
+    changes[receipt_path] = None
+    if baseline_exists:
+        if not isinstance(baseline_sha, str) or not baseline_sha:
+            raise ValueError("environment_provider_config_conflict")
+        baseline_bytes = _bytes(backup_path)
+        if baseline_bytes is None or hashlib.sha256(baseline_bytes).hexdigest() != baseline_sha:
+            raise ValueError("environment_provider_config_conflict")
+        if current_bytes != baseline_bytes:
+            changes[config_path] = baseline_bytes
+        changes[backup_path] = None
+        return True, baseline_bytes
+
+    if current_bytes is not None:
+        changes[config_path] = None
+    if _bytes(backup_path) is not None:
+        changes[backup_path] = None
+    return True, None
+
+
 def plan_seeds(root: Path, home: Path, state: Path, env_id: str, previous: dict[str, Any], marker: dict[str, Any],
-               data: dict[str, Any], source: Path) -> dict[Path, bytes]:
+               data: dict[str, Any], source: Path) -> dict[Path, bytes | None]:
     from .agent_env import _bytes, _directory
     from .agent_env_adapters import check_native_path
     check_native_path(env_id, source)
     seeds: dict[str, bytes] = {}
-    changes: dict[Path, bytes] = {}
+    changes: dict[Path, bytes | None] = {}
     if previous:
         for key in ("seeds", "seeded_projects", "codex_seed_record", "version", "codex_settings", "credential_source"):
             if key in previous and (key != "version" or previous[key] >= 3):
@@ -155,6 +380,15 @@ def plan_seeds(root: Path, home: Path, state: Path, env_id: str, previous: dict[
                 seeds[name] = raw
     elif env_id == "muse":
         seeds.update(data.get("muse_seeds", {}))
+    codex_gui_reconciled = False
+    codex_gui_restored_bytes: bytes | None = None
+    if previous and env_id == "codex_cli":
+        codex_gui_reconciled, codex_gui_restored_bytes = _plan_codex_gui_crash_reconciliation(
+            root=root,
+            home=home,
+            state=state,
+            changes=changes,
+        )
     providers = data.get("providers", {})
     provider_state = state / "provider-pin"
     old_digest = _bytes(provider_state)
@@ -166,13 +400,45 @@ def plan_seeds(root: Path, home: Path, state: Path, env_id: str, previous: dict[
             except protocol_json.ProtocolJSONError as exc:
                 raise ValueError("environment_provider_config_conflict") from exc
             native_name = {"opencode": "opencode.json", "codex_cli": "config.toml", "pi": "models.json"}.get(env_id)
-            if (not native_name or not isinstance(receipt, dict) or set(receipt) != {"policy", "native_sha256"}
-                    or receipt["policy"] != digest.decode()):
+            if not native_name or not isinstance(receipt, dict):
                 raise ValueError("environment_provider_config_conflict")
-            _directory(root, (home / native_name).parent)
-            contents = _bytes(home / native_name)
-            if contents is None or hashlib.sha256(contents).hexdigest() != receipt["native_sha256"]:
-                raise ValueError("environment_provider_config_conflict")
+            if env_id == "pi" and "mode" in receipt:
+                mode = receipt.get("mode")
+                if mode == "direct":
+                    if (
+                        not _is_valid_direct_receipt(receipt)
+                        or receipt["policy"] != digest.decode()
+                    ):
+                        raise ValueError("environment_provider_config_conflict")
+                    _directory(root, (home / native_name).parent)
+                    contents = _bytes(home / native_name)
+                    if contents is None or hashlib.sha256(contents).hexdigest() != receipt["native_sha256"]:
+                        raise ValueError("environment_provider_config_conflict")
+                elif mode in {"gateway", "local"}:
+                    _plan_pi_crash_reconciliation(
+                        root=root,
+                        home=home,
+                        state=state,
+                        provider_state=provider_state,
+                        receipt=receipt,
+                        expected_policy=digest.decode(),
+                        has_profile_providers=bool(providers.get(env_id)),
+                        changes=changes,
+                    )
+                else:
+                    raise ValueError("environment_provider_config_conflict")
+            else:
+                if (set(receipt) != {"policy", "native_sha256"}
+                        or receipt["policy"] != digest.decode()):
+                    raise ValueError("environment_provider_config_conflict")
+                _directory(root, (home / native_name).parent)
+                contents = (
+                    codex_gui_restored_bytes
+                    if env_id == "codex_cli" and codex_gui_reconciled
+                    else _bytes(home / native_name)
+                )
+                if contents is None or hashlib.sha256(contents).hexdigest() != receipt["native_sha256"]:
+                    raise ValueError("environment_provider_config_conflict")
         else:
             from .agent_models import provider_files
             generated = provider_files(data, env_id, seeds)

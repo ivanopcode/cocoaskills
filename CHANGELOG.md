@@ -7,8 +7,164 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added a repository `.gitleaks.toml` that keeps the default gitleaks rules
+  and allowlists only the generated SHA-256 fixture manifests and the
+  synthetic redaction matrix. Synthetic values in test sources carry
+  line-level `gitleaks:allow` markers.
+
+### Fixed
+
+- Raised the station Git root check bound from 5 to 30 seconds, so a slow
+  `git` start on a loaded host no longer refuses a valid project with
+  `station_project_check_timeout`.
+- The release CHANGELOG cut now moves the `[Unreleased]` compare link to the
+  new tag and adds the version link, refuses malformed link states, and keeps
+  CRLF line endings. Restored the missing compare links from 0.18.2 to 0.25.0.
+
+## [0.26.0] - 2026-12-14
+
+### Added
+
+- Managed network gateways (`csk gateway add|list|show|alias|sync|remove|login|logout|status`)
+  with per-session zero-daemon routing and OS Keychain custody:
+  - Ephemeral `127.0.0.1:0` HTTP/1.1 reverse proxy (`:p1`) backed by `h11>=0.16`
+    with a bounded 64 KiB raw header pre-scan, constant-time 64-hex `X-Csk-Cap`
+    capability tokens, strict method/origin-form/path validation, full-segment
+    `provider_prefixes` matching, `blocked_agent_path_prefixes`, redirect and
+    encoded-body refusal, and bounded-holdback KMP streaming token redaction.
+  - Phase-split CONNECT relay (`:p2` runtime CLI proxy with `Proxy-Authorization`,
+    TLS 1.2+ broker dialing, `zone_header` echo verification, fragmented
+    `ClientHello` SNI matching, and `run_allowed_hosts`/`blocked_hosts`/`unlisted_hosts`
+    policy; `:p2b` bounded-TTL login-window browser proxy restricted to
+    `login_allowed_hosts` and verified against the spawned isolated Chromium
+    child-PID tree via OS kernel APIs).
+  - Canonical RFC 8785 JCS Keychain slot custody with zero `argv` secrets across
+    macOS (native `Security.framework` via `ctypes`), Windows (`advapi32.dll`
+    immutable generation-tagged chunked manifests over 2,000 bytes with SHA-256),
+    and Linux (`secret-tool` plus documented Tier 1 `0600` file fallback refused
+    in `hardened` posture), paired with `0600` `state/gateways/<id>.epoch`
+    revocation tombstones bumped before Keychain deletion, orthogonal cross-process
+    locks, single-flight RFC 8628 OAuth 2.0 Device Flow refresh with subject/scope
+    binding, and zone health probes.
+  - Fenced session sidecar (`python -I -m csk.gateway_sidecar --control-fd <fd>`
+    on POSIX, `--control-stdio` on Windows) wired into station runtimes
+    (`station_runtime.py`, `live_runtime.py`, `agent_opencode.py`,
+    `live_muse.py`, and `station_gui.py`).
+- Configuration schema v10 (`manager-config-v10.schema.json`), enforced system
+  policy schema v3 (`system-config-v3.schema.json`) with leaf-level locks
+  covering `network.*`, `permissions.allow_destructive_bypass`,
+  `defaults.harness`, `environments.*`, and `catalogs`, root/owner/ACL custody
+  verification on system policy paths, and bit-for-bit preservation of
+  `v1/system-config-v2.schema.json`.
+- Per-project bindings (`default_profile`, `default_harness`, `gateway`, `backend`)
+  via `csk project set`, canonical physical-path lookup on `csk run .` and
+  `csk run <path>`, and reserved project aliases for `gateway`, `catalog`, and
+  `local-model`.
+- Single-file interactive-only operator launch defaults at
+  `~/.cocoaskills/launch-defaults.json` (schema v2) spanning global, profile,
+  and project scopes across the six canonical harnesses (`claude_code`,
+  `codex_cli`, `opencode`, `pi`, `muse`, `antigravity`), configured via
+  `csk config set` (`defaults.launch.*`, `environments.profiles.*.launch_defaults.*`,
+  `projects.*.launch_defaults.*`, `defaults.harness`) and skippable per run via
+  `--no-defaults`.
+- Supervised main-thread `Popen` runtime with foreground TTY process group
+  preservation, single `SIGINT`/`SIGQUIT` delivery, `pass_fds` lease inheritance,
+  Linux `setpriv --pdeathsig` / Windows Job Object lifecycle cleanup, combined
+  `0600` OS and corporate CA bundles, `NO_PROXY` with PSL-validated
+  `internal_no_proxy_suffixes`, `NODE_USE_ENV_PROXY=1`, interactive
+  `defaults.harness` cascade, `profile.providers` gateway allowlist mapping, and
+  unified adapters for all six harnesses (`claude`, `codex`, qualified `opencode`
+  `1.18.30` with upward repo provider gate and isolated `XDG_DATA_HOME`, `pi`
+  with `LOCK_EX` atomic `models.json` and baseline restore, and fail-closed
+  active-gateway rules for `muse` and `agy`).
+- Vendor login proxy support via `csk env login --browser-proxy` using `:p2` and
+  `:p2b` with cross-platform `codex login --device-auth` and POSIX
+  `open`/`xdg-open` + `BROWSER` opener shims to isolated Chromium for
+  `claude_code` and `opencode` (failing closed for `pi`, which has no CLI login
+  subcommand).
+- Git-backed catalog system (`csk catalog add|list|show|update|remove`) loading
+  root `catalog.json` under hardened zero-hook Git admission, `<catalog>/<entry>`
+  short names in `csk profile install`, `csk profile compose add`, and `csk skill`,
+  narrow `gateway_templates` validation (disabled by default in `hardened`
+  posture), live-system-first consumer-bound `gateway_slot` dependency injection
+  (`--bind-gateway`, `--confirm-gateway-digest`), non-mutating `csk catalog update`
+  drift detection, `csk gateway sync`, and opt-in
+  `--apply-recommended-launch-params`.
+- Hardware-aware local model catalog, confined fetchers, content-addressed model
+  store, closed inference engine compiler, and `csk local-model` CLI (`search`,
+  `recommend`, `install`, `add`, `list`, `show`, `start`, `stop`, `status`,
+  `remove`):
+  - Offline host hardware probing and variant ranking with zero telemetry and
+    explicit estimate labels.
+  - Confined model fetchers (`https` with `Range` resume and anti-SSRF redirect
+    checks, `huggingface` with pinned commits and cross-origin Bearer stripping,
+    `local_file` confined to `local_file_allowed_roots` with `O_NOFOLLOW`, and
+    opt-in hardened `bittorrent` via `aria2c` requiring allowlisted `https://`
+    trackers, rejecting WebSeed/exact-source parameters, and disabled under
+    `sensitive_egress=true`), zero-trust `0700` staging, SHA-256 plus
+    `curator-model-bundle-sha256/2` verification, CAS blob store at
+    `~/.cocoaskills/models/blobs/sha256/<hex64>`, and five-root garbage-collection
+    protection on `csk local-model remove --purge-blobs`.
+  - Closed typed `launch_presets` (`low_mem`, `medium_ctx`, `max_context`) and
+    zero-shell engine compiler for `llama.cpp`, `strata`, `mlx-lm`, `vllm`, and
+    `ollama`; hardened `llama-server` on short-path (`<= 96` B) `0700` UDS (or
+    Windows loopback) with `0600` `--api-key-file`, `--offline`, `--no-webui`,
+    and `--no-slots` fronted by a per-session `X-Csk-Cap` loopback guard;
+    `LLAMA_ARG_*`/`LLAMA_API_KEY`/`DYLD_*`/`LD_*` scrubbing; `operator_extra_args`
+    allowlisting and `hardened`/`sensitive_egress` refusal; and content-addressed
+    engine binary closures in `hardened` posture.
+  - `managed_shared` kernel-incarnation holder leases with atomic `acquire`/`drain`
+    coordination, dead-holder crash reaper, `stop` refusal on active holders
+    without `--force`, `csk run --backend local:<id>` across Claude Code, Codex
+    CLI (`openai_responses`), OpenCode, and `pi`, fail-closed `sensitive_egress`
+    and locked-gateway local-model policy floors, and honest Tier 1 label
+    `"no cloud model fallback (cooperative)"`.
+- Managed Desktop GUI hosts (`claude-desktop`, `codex-desktop`,
+  `opencode-desktop`) on macOS and Linux (Windows GUI stations gated fail-closed
+  with `gui_host_platform_unsupported` until Windows station IPC/home lands)
+  wired to fenced `gateway_sidecar.py` (`:p1` plus OS-API loopback
+  peer-UID-verified `:p2` with honest `tier1-cooperative-loopback-uid`
+  containment framing, `hardened` posture refusal `gateway_gui_unsupported`,
+  per-build qualification, and dedicated `gui_connect_allowed_hosts[]`),
+  direct-spawn singleton PID/image checks, fail-closed sidecar revocation on
+  unrouted relaunch/clean exit/stop timeout, pre-created/verified `0700`
+  `userData`, loopback-callback-safe `--proxy-bypass-list`, Codex Desktop
+  `CODEX_ELECTRON_USER_DATA_PATH` + `csk-login-shell` proxy pin + cross-surface
+  `config.toml` crash recovery, OpenCode Desktop merged `OPENCODE_CONFIG_CONTENT`
+  + utility-process verification, and Linux `~/.pki/nssdb` corporate CA guidance
+  in `station status` metadata.
+- Strictly offline `csk doctor` rows for `gateways`, `catalogs`, `local_models`,
+  and deprecated `legacy_claude_env`, plus operator guide
+  [`docs/network-gateway-and-models.md`](docs/network-gateway-and-models.md).
+
+### Changed
+
+- Added runtime dependencies `h11>=0.16,<1` (CVE-2025-43859 fix),
+  `httpcore>=1.0.9,<2`, `truststore>=0.10,<1`, and `httpx>=0.28,<1`.
+- Deprecated `extensions.claude_env` in `config.json` as a read-only fallback
+  superseded by `~/.cocoaskills/launch-defaults.json` (schema v2) and flagged by
+  `csk doctor`.
+- Made `agent_models.check_catalogue()` strictly offline and non-spawning during
+  `csk run --check`.
+
 ### Security
 
+- Fixed `_scrub_child_env` ordering in `agent_run.py` so denylist, proxy, route,
+  CA, and escalation variables are scrubbed before checking `admitted`, refusing
+  `network_route_conflict` if a profile requests a managed route variable, and
+  refusing `env_reserved_name` on explicit CLI `--env` overrides of managed route
+  or proxy variables.
+- Gated `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1` behind the
+  distinct typed `allow_destructive_bypass` capability (requiring `yolo`
+  permissions, explicit approval, interactive operator TTY, and per-build
+  qualification), refusing policy widening with `policy_widening_forbidden` and
+  scrubbing ambient escalation variables even in `direct` mode.
+- Expanded `native_args` guards across harnesses: blocked `--settings` and
+  `--setting-sources` in Claude Code, `--auto` in OpenCode, `features.*` and
+  provider/URL overrides in Codex CLI, `--approve`/`-a` in `pi`, and
+  `--remote-agent`/`--remote-control` in `agy`.
 - Blocked dangerous native override arguments in `csk run` (`agent_run.py`):
   - Codex `-p`/`--profile` and `-c`/`--config` overrides for `profiles.*`,
     `mcp_servers.*`, `projects.*`, `model_providers.*`, `openai_base_url`,
@@ -30,6 +186,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Structurally stripped legacy foreign guardrail blocks (provider table and
+  top-level `model_provider`) in `codex_seed()` while preserving rejection of
+  unknown literal secrets.
 - Replaced inline-table dumping in `codex_seed()` with a standard TOML 1.0
   table serializer and switched `agent_models.provider_files()` to structural
   `model_providers` merging, preventing `TOMLDecodeError` when seeding a
@@ -43,19 +202,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `-- --model ...` or attached `-m<val>` flags on provider-backed profiles,
   and hardened `agent_models.check_catalogue()` to parse `-c`/`--config`
   strictly before `--` with a 15-second `codex app-server` RPC timeout.
-- Raised the station Git root check bound from 5 to 30 seconds, so a slow
-  `git` start on a loaded host no longer refuses a valid project with
-  `station_project_check_timeout`.
-- The release CHANGELOG cut now moves the `[Unreleased]` compare link to the
-  new tag and adds the version link, refuses malformed link states, and keeps
-  CRLF line endings. Restored the missing compare links from 0.18.2 to 0.25.0.
-
-### Added
-
-- Added a repository `.gitleaks.toml` that keeps the default gitleaks rules
-  and allowlists only the generated SHA-256 fixture manifests and the
-  synthetic redaction matrix. Synthetic values in test sources carry
-  line-level `gitleaks:allow` markers.
 
 ## [0.25.0] - 2026-12-10
 
@@ -1552,7 +1698,8 @@ Initial public release.
 - `csk status` with stable labels: `up-to-date`, `missing`, `update-available`,
   `content-drift`, `error`.
 
-[Unreleased]: https://github.com/ivanopcode/cocoaskills/compare/v0.25.0...main
+[Unreleased]: https://github.com/ivanopcode/cocoaskills/compare/v0.26.0...main
+[0.26.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.2...v0.24.0

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import errno
 import json
 from pathlib import Path
 from typing import Any
 
-from . import agent_config, config, protocol_json, status
+from . import agent_config, config, launch_defaults, protocol_json, status
 from .identifiers import is_valid_identifier
 from .locking import GlobalLock, ManagerHomeLock
 from .terminal import terminal_text
@@ -58,6 +59,10 @@ _TOP_LEVEL_KEYS = frozenset(
         "git",
         "environments",
         "projects",
+        "network",
+        "catalogs",
+        "defaults",
+        "permissions",
     }
 )
 
@@ -93,7 +98,50 @@ _SET_AUDIT_KEYS = frozenset(
 
 _SET_BUILDS_KEYS = frozenset({"go_future_families"})
 _SET_GIT_KEYS = frozenset({"https_ca_bundle"})
-_NULLABLE_KEYS = frozenset({"preferred_locale", "audit.model", "git.https_ca_bundle"})
+_SET_NETWORK_KEYS = frozenset(
+    {
+        "route",
+        "gateway",
+        "sensitive_egress",
+        "allow_local_models",
+        "allowed_model_fetchers",
+        "allowed_model_hosts",
+        "allowed_gateway_origins",
+        "local_file_allowed_roots",
+        "allow_gateway_templates",
+        "internal_no_proxy_suffixes",
+    }
+)
+_SET_DEFAULTS_KEYS = frozenset({"harness"})
+_SET_PERMISSIONS_KEYS = frozenset({"allow_destructive_bypass"})
+_NULLABLE_KEYS = frozenset(
+    {
+        "preferred_locale",
+        "audit.model",
+        "git.https_ca_bundle",
+        "network.route",
+        "network.gateway",
+        "network.allow_local_models",
+        "network.allow_gateway_templates",
+        "network.allowed_gateway_origins",
+        "network.allowed_model_hosts",
+        "defaults.harness",
+    }
+)
+_CSV_LIST_KEYS = frozenset(
+    {
+        "default_agents",
+        "allowed_sources",
+        "network.allowed_model_fetchers",
+        "network.allowed_model_hosts",
+        "network.allowed_gateway_origins",
+        "network.local_file_allowed_roots",
+        "network.internal_no_proxy_suffixes",
+    }
+)
+_LAUNCH_DEFAULTS_SCALAR_FIELDS = frozenset(
+    {"args", "permissions", "allow_destructive_bypass", "model", "effort"}
+)
 
 _FORBIDDEN_KEY_FRAGMENTS = ("token", "secret", "password", "build_ssh", "build_https")
 
@@ -126,9 +174,13 @@ def _read_raw_doc(path: Path) -> dict[str, Any] | None:
 def _read_system_doc() -> dict[str, Any] | None:
     path = config.system_config_path()
     try:
-        raw = protocol_json.read_bytes(path)
+        raw = config.read_system_config_bytes(path)
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise config.ConfigError(f"system_config_untrusted: System config must not be a symlink: {path}") from exc
+        raise config.ConfigError(f"Cannot read system config {path}: {exc}") from exc
     loaded = protocol_json.loads(raw)
     return dict(loaded) if isinstance(loaded, dict) else None
 
@@ -164,11 +216,38 @@ def _effective_mapping(cfg: config.GlobalConfig) -> dict[str, Any]:
         "git": {
             "https_ca_bundle": cfg.git.https_ca_bundle,
         },
+        "network": {
+            "route": cfg.network.route,
+            "gateway": cfg.network.gateway,
+            "allowed_gateway_origins": (
+                None if cfg.network.allowed_gateway_origins is None else list(cfg.network.allowed_gateway_origins)
+            ),
+            "sensitive_egress": cfg.network.sensitive_egress,
+            "allow_local_models": cfg.network.allow_local_models,
+            "allowed_model_fetchers": list(cfg.network.allowed_model_fetchers),
+            "allowed_model_hosts": (
+                None if cfg.network.allowed_model_hosts is None else list(cfg.network.allowed_model_hosts)
+            ),
+            "local_file_allowed_roots": list(cfg.network.local_file_allowed_roots),
+            "allow_gateway_templates": cfg.network.allow_gateway_templates,
+            "internal_no_proxy_suffixes": list(cfg.network.internal_no_proxy_suffixes),
+        },
+        "catalogs": deepcopy(cfg.catalogs),
+        "defaults": {
+            "harness": cfg.defaults.harness,
+        },
+        "permissions": {
+            "allow_destructive_bypass": cfg.permissions.allow_destructive_bypass,
+        },
         "environments": deepcopy(cfg.environments),
         "projects": {
             alias: {
                 "path": str(proj.path),
                 "agents": list(proj.agents),
+                **({"default_profile": proj.default_profile} if proj.default_profile is not None else {}),
+                **({"default_harness": proj.default_harness} if proj.default_harness is not None else {}),
+                **({"gateway": proj.gateway} if proj.gateway is not None else {}),
+                **({"backend": proj.backend} if proj.backend is not None else {}),
             }
             for alias, proj in sorted(cfg.projects.items())
         },
@@ -184,7 +263,11 @@ def _provenance_for_key(
     locks = set(raw_locks) if isinstance(raw_locks, list) else set()
     parts = key.split(".")
     top = parts[0]
-    if key in locks or top in locks or (top == "environments" and len(parts) >= 2 and f"environments.{parts[1]}" in locks):
+    if (
+        key in locks
+        or top in locks
+        or (top in {"environments", "network", "defaults", "permissions"} and len(parts) >= 2 and f"{top}.{parts[1]}" in locks)
+    ):
         return "lock"
     if _nested_has(user_doc, parts):
         return "user"
@@ -214,6 +297,8 @@ def _canonical_key(raw_key: str) -> str:
     if not raw_key or any(part == "" for part in raw_key.split(".")):
         raise ValueError("config_key_unknown")
     parts = raw_key.split(".")
+    if parts[0] == "permissions" and (len(parts) == 1 or parts[1] not in _SET_PERMISSIONS_KEYS):
+        return "environments." + raw_key
     if parts[0] in KNOWN_ENV_KNOBS and parts[0] not in _TOP_LEVEL_KEYS:
         return "environments." + raw_key
     return raw_key
@@ -226,9 +311,241 @@ def _parse_cli_value(key: str, raw_value: str) -> Any:
         parsed = protocol_json.loads(raw_value)
     except protocol_json.ProtocolJSONError:
         parsed = raw_value
-    if key in {"default_agents", "allowed_sources"} and isinstance(parsed, str):
+    if key in _CSV_LIST_KEYS and isinstance(parsed, str):
         return [item.strip() for item in parsed.split(",") if item.strip()]
     return parsed
+
+
+def _parse_env_cli_string(raw_value: str) -> str:
+    """Parse an environment variable value for launch-defaults (always returns str)."""
+    stripped = raw_value.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        try:
+            decoded = protocol_json.loads(stripped)
+        except protocol_json.ProtocolJSONError:
+            return raw_value
+        if isinstance(decoded, str):
+            return decoded
+    return raw_value
+
+
+def _parse_launch_defaults_key(parts: list[str]) -> tuple[str, str | None, str, str, str | None] | None:
+    """Parse a dotted key targeting ~/.cocoaskills/launch-defaults.json, or return None."""
+    if len(parts) >= 2 and parts[0] == "defaults" and parts[1] == "launch":
+        if len(parts) == 5 and parts[3] == "env":
+            harness = launch_defaults.normalize_harness_id(parts[2])
+            return ("defaults", None, harness, "env", parts[4])
+        if len(parts) == 4 and parts[3] in _LAUNCH_DEFAULTS_SCALAR_FIELDS:
+            harness = launch_defaults.normalize_harness_id(parts[2])
+            return ("defaults", None, harness, parts[3], None)
+        raise ValueError("config_key_unknown")
+    if len(parts) >= 4 and parts[0] == "environments" and parts[1] == "profiles" and parts[3] == "launch_defaults":
+        profile = parts[2]
+        if not is_valid_identifier(profile):
+            raise config.ConfigError("environment_knob_invalid")
+        if len(parts) == 7 and parts[5] == "env":
+            harness = launch_defaults.normalize_harness_id(parts[4])
+            return ("profiles", profile, harness, "env", parts[6])
+        if len(parts) == 6 and parts[5] in _LAUNCH_DEFAULTS_SCALAR_FIELDS:
+            harness = launch_defaults.normalize_harness_id(parts[4])
+            return ("profiles", profile, harness, parts[5], None)
+        raise ValueError("config_key_unknown")
+    if len(parts) >= 3 and parts[0] == "projects" and parts[2] == "launch_defaults":
+        project_id = parts[1]
+        if not is_valid_identifier(project_id):
+            raise config.ConfigError("environment_knob_invalid")
+        if len(parts) == 6 and parts[4] == "env":
+            harness = launch_defaults.normalize_harness_id(parts[3])
+            return ("projects", project_id, harness, "env", parts[5])
+        if len(parts) == 5 and parts[4] in _LAUNCH_DEFAULTS_SCALAR_FIELDS:
+            harness = launch_defaults.normalize_harness_id(parts[3])
+            return ("projects", project_id, harness, parts[4], None)
+        raise ValueError("config_key_unknown")
+    return None
+
+
+def _get_launch_defaults_value(
+    key: str,
+    parsed_key: tuple[str, str | None, str, str, str | None],
+) -> tuple[str, Any, str]:
+    scope_kind, scope_name, harness, field_name, env_key = parsed_key
+    csk_home = config.config_path().parent
+    store = launch_defaults.load_launch_defaults(csk_home)
+    if scope_kind == "defaults":
+        entry = store.defaults.get(harness)
+    elif scope_kind == "profiles":
+        assert scope_name is not None
+        entry = store.profiles.get(scope_name, {}).get(harness)
+    else:
+        assert scope_name is not None
+        entry = store.projects.get(scope_name, {}).get(harness)
+    if entry is None:
+        raise ValueError("config_key_not_found")
+    if field_name == "env":
+        assert env_key is not None
+        if env_key not in entry.env:
+            raise ValueError("config_key_not_found")
+        return key, entry.env[env_key], "user"
+    if field_name == "args":
+        if not entry.args:
+            raise ValueError("config_key_not_found")
+        return key, list(entry.args), "user"
+    val = getattr(entry, field_name)
+    if val is None:
+        raise ValueError("config_key_not_found")
+    return key, val, "user"
+
+
+def _set_launch_defaults_value(
+    key: str,
+    parsed_key: tuple[str, str | None, str, str, str | None],
+    raw_value: str,
+) -> tuple[str, Any]:
+    scope_kind, scope_name, harness, field_name, env_key = parsed_key
+    path = config.config_path()
+    csk_home = path.parent
+    _check_path_safe(path)
+    # Pre-validate store path and existing file before taking ManagerHomeLock.
+    launch_defaults.load_launch_defaults(csk_home)
+    profile_arg = scope_name if scope_kind == "profiles" else None
+    project_arg = scope_name if scope_kind == "projects" else None
+
+    if field_name == "env":
+        assert env_key is not None
+        str_val = _parse_env_cli_string(raw_value)
+        validated_key, validated_val = launch_defaults.validate_launch_env_entry(env_key, str_val)
+        with ManagerHomeLock(csk_home):
+            _check_path_safe(path)
+            launch_defaults.set_default_env(
+                csk_home,
+                harness,
+                validated_key,
+                validated_val,
+                profile=profile_arg,
+                project_id=project_arg,
+            )
+        return key, validated_val
+
+    if field_name == "args":
+        try:
+            parsed_args = protocol_json.loads(raw_value)
+        except protocol_json.ProtocolJSONError as exc:
+            raise launch_defaults.LaunchDefaultsError(
+                "defaults_config_invalid", "args must be a valid JSON array of strings"
+            ) from exc
+        validated_args = launch_defaults.validate_launch_args(harness, parsed_args)
+        with ManagerHomeLock(csk_home):
+            _check_path_safe(path)
+            launch_defaults.set_default_args(
+                csk_home,
+                harness,
+                validated_args,
+                profile=profile_arg,
+                project_id=project_arg,
+            )
+        return key, list(validated_args)
+
+    if field_name == "permissions":
+        normalized_perm = launch_defaults.normalize_permission_value(_parse_env_cli_string(raw_value))
+        if normalized_perm == "bypass" and agent_config.is_profile_permissions_locked_native(profile_arg):
+            raise config.ConfigError(
+                "policy_widening_forbidden: environments.permissions is locked to native by system policy"
+            )
+        with ManagerHomeLock(csk_home):
+            _check_path_safe(path)
+            launch_defaults.set_default_permissions(
+                csk_home,
+                harness,
+                normalized_perm,
+                profile=profile_arg,
+                project_id=project_arg,
+            )
+        return key, normalized_perm
+
+    if field_name == "allow_destructive_bypass":
+        try:
+            parsed_bool = protocol_json.loads(raw_value)
+        except protocol_json.ProtocolJSONError as exc:
+            raise launch_defaults.LaunchDefaultsError(
+                "defaults_config_invalid", "allow_destructive_bypass must be true or false"
+            ) from exc
+        if not isinstance(parsed_bool, bool):
+            raise launch_defaults.LaunchDefaultsError(
+                "defaults_config_invalid", "allow_destructive_bypass must be an explicit boolean"
+            )
+        if parsed_bool and (
+            agent_config.is_destructive_bypass_locked_false()
+            or agent_config.is_profile_permissions_locked_native(profile_arg)
+        ):
+            raise config.ConfigError(
+                "policy_widening_forbidden: allow_destructive_bypass is forbidden by system policy"
+            )
+        if parsed_bool and not config.effective_allow_destructive_bypass(config.load_config(path, quiet=True)):
+            # false_wins: the machine/System ceiling must explicitly grant destructive bypass.
+            raise config.ConfigError(
+                "policy_widening_forbidden: allow_destructive_bypass requires "
+                "permissions.allow_destructive_bypass=true in the machine configuration"
+            )
+        with ManagerHomeLock(csk_home):
+            _check_path_safe(path)
+            launch_defaults.set_allow_destructive_bypass(
+                csk_home,
+                harness,
+                parsed_bool,
+                profile=profile_arg,
+                project_id=project_arg,
+            )
+        return key, parsed_bool
+
+    if field_name == "model":
+        str_val = _parse_env_cli_string(raw_value)
+        launch_defaults._validate_model_or_effort(str_val, "model")
+        with ManagerHomeLock(csk_home):
+            _check_path_safe(path)
+            saved = launch_defaults.set_default_model(
+                csk_home, harness, str_val, profile=profile_arg, project_id=project_arg
+            )
+        return key, saved
+
+    if field_name == "effort":
+        str_val = _parse_env_cli_string(raw_value)
+        launch_defaults._validate_model_or_effort(str_val, "effort")
+        with ManagerHomeLock(csk_home):
+            _check_path_safe(path)
+            saved = launch_defaults.set_default_effort(
+                csk_home, harness, str_val, profile=profile_arg, project_id=project_arg
+            )
+        return key, saved
+
+    raise ValueError("config_key_unknown")
+
+
+def _unset_launch_defaults_value(
+    key: str,
+    parsed_key: tuple[str, str | None, str, str, str | None],
+) -> str:
+    scope_kind, scope_name, harness, field_name, env_key = parsed_key
+    path = config.config_path()
+    csk_home = path.parent
+    _check_path_safe(path)
+    # Pre-check key presence before acquiring ManagerHomeLock.
+    _get_launch_defaults_value(key, parsed_key)
+    profile_arg = scope_name if scope_kind == "profiles" else None
+    project_arg = scope_name if scope_kind == "projects" else None
+    with ManagerHomeLock(csk_home):
+        _check_path_safe(path)
+        if field_name == "env":
+            assert env_key is not None
+            removed = launch_defaults.unset_default_env(
+                csk_home, harness, env_key, profile=profile_arg, project_id=project_arg
+            )
+        else:
+            removed = launch_defaults.unset_default_field(
+                csk_home, harness, field_name, profile=profile_arg, project_id=project_arg
+            )
+    if not removed:
+        raise ValueError("config_key_not_found")
+    return key
 
 
 def get_value(raw_key: str) -> tuple[str, Any, str]:
@@ -236,6 +553,9 @@ def get_value(raw_key: str) -> tuple[str, Any, str]:
     _check_path_safe(config.config_path())
     key = _canonical_key(raw_key)
     parts = key.split(".")
+    ld_key = _parse_launch_defaults_key(parts)
+    if ld_key is not None:
+        return _get_launch_defaults_value(key, ld_key)
     if parts[0] not in _TOP_LEVEL_KEYS:
         raise ValueError("config_key_unknown")
     cfg = config.load_config(quiet=True)
@@ -262,9 +582,12 @@ def _reject_unknown_or_forbidden_key(key: str) -> None:
 
 
 def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
-    """Set one machine config or environment knob with full validation."""
+    """Set one machine config, launch-defaults v2, or environment knob with full validation."""
     key = _canonical_key(raw_key)
     parts = key.split(".")
+    ld_key = _parse_launch_defaults_key(parts)
+    if ld_key is not None:
+        return _set_launch_defaults_value(key, ld_key, raw_value)
     path = config.config_path()
     if parts[0] == "environments":
         if len(parts) < 2 or not parts[1]:
@@ -277,6 +600,10 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
         _check_path_safe(path)
         locks = agent_config.system_locks()
         if f"environments.{knob}" in locks or key in locks:
+            if knob == "permissions":
+                raise config.ConfigError(
+                    "policy_widening_forbidden: environments.permissions is locked to native by system policy"
+                )
             raise config.ConfigError("environment_knob_locked")
         value = _parse_cli_value(key, raw_value)
         if not names:
@@ -311,6 +638,9 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
         (parts[0] == "audit" and parts[1] in _SET_AUDIT_KEYS)
         or (parts[0] == "builds" and parts[1] in _SET_BUILDS_KEYS)
         or (parts[0] == "git" and parts[1] in _SET_GIT_KEYS)
+        or (parts[0] == "network" and parts[1] in _SET_NETWORK_KEYS)
+        or (parts[0] == "defaults" and parts[1] in _SET_DEFAULTS_KEYS)
+        or (parts[0] == "permissions" and parts[1] in _SET_PERMISSIONS_KEYS)
     ):
         top_key, sub_key = parts[0], parts[1]
     else:
@@ -320,9 +650,15 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
     _check_path_safe(path)
     locks = agent_config.system_locks()
     if key in locks or top_key in locks:
+        if top_key in {"network", "permissions", "defaults"}:
+            raise config.ConfigError(f"policy_widening_forbidden: {key} is locked by system policy")
         raise config.ConfigError("environment_knob_locked")
 
     value = _parse_cli_value(key, raw_value)
+    if key == "defaults.harness" and value is not None:
+        if not isinstance(value, str):
+            raise launch_defaults.LaunchDefaultsError("defaults_config_invalid", "defaults.harness must be a string or null")
+        value = launch_defaults.normalize_harness_id(value)
 
     def _build_scalar_document() -> tuple[bytes | None, int, dict[str, Any]]:
         existing_raw = _read_raw_bytes(path)
@@ -340,6 +676,8 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
             previous_schema = int(document.get("schema_version", 1))
         if top_key == "security_posture":
             document["schema_version"] = max(previous_schema, 2)
+        elif top_key in {"network", "catalogs", "defaults", "permissions"}:
+            document["schema_version"] = max(previous_schema, 10)
         if sub_key is None:
             if value is None and key in _NULLABLE_KEYS:
                 document.pop(top_key, None)
@@ -351,6 +689,8 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
                 raise config.ConfigError(f"Global config field '{top_key}' must be an object")
             if value is None and key in _NULLABLE_KEYS:
                 section.pop(sub_key, None)
+                if not section and top_key in {"network", "defaults", "permissions"}:
+                    document.pop(top_key, None)
             else:
                 section[sub_key] = value
         config.parse_config(document, path)
@@ -362,8 +702,9 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
     with GlobalLock(path.parent):
         _check_path_safe(path)
         existing_raw, previous_schema, document = _build_scalar_document()
-        if existing_raw is not None and previous_schema == 1 and int(document.get("schema_version", 1)) >= 2:
-            agent_config._backup(path, existing_raw)
+        new_schema = int(document.get("schema_version", 1))
+        if existing_raw is not None and new_schema > previous_schema:
+            agent_config._backup(path, existing_raw, previous_schema=previous_schema)
         config._write_json_atomic(path, document)
     return key, value
 
@@ -372,6 +713,9 @@ def unset_value(raw_key: str) -> str:
     """Remove one user-configured setting, honoring system locks and validation."""
     key = _canonical_key(raw_key)
     parts = key.split(".")
+    ld_key = _parse_launch_defaults_key(parts)
+    if ld_key is not None:
+        return _unset_launch_defaults_value(key, ld_key)
     path = config.config_path()
     _check_path_safe(path)
     locks = agent_config.system_locks()
@@ -426,6 +770,9 @@ def unset_value(raw_key: str) -> str:
         (parts[0] == "audit" and parts[1] in _SET_AUDIT_KEYS)
         or (parts[0] == "builds" and parts[1] in _SET_BUILDS_KEYS)
         or (parts[0] == "git" and parts[1] in _SET_GIT_KEYS)
+        or (parts[0] == "network" and parts[1] in _SET_NETWORK_KEYS)
+        or (parts[0] == "defaults" and parts[1] in _SET_DEFAULTS_KEYS)
+        or (parts[0] == "permissions" and parts[1] in _SET_PERMISSIONS_KEYS)
     ):
         top_key, sub_key = parts[0], parts[1]
     elif key in {"skills_root", "schema_version"}:
@@ -434,6 +781,8 @@ def unset_value(raw_key: str) -> str:
         raise ValueError("config_key_unknown")
 
     if key in locks or top_key in locks:
+        if top_key in {"network", "permissions", "defaults"}:
+            raise config.ConfigError(f"policy_widening_forbidden: {key} is locked by system policy")
         raise config.ConfigError("environment_knob_locked")
 
     def _build_unset_scalar_document() -> dict[str, Any]:
@@ -481,6 +830,12 @@ def effective_report() -> dict[str, Any]:
         sources[f"builds.{sub}"] = _provenance_for_key(f"builds.{sub}", user_doc, system_doc)
     for sub in sorted(values["git"]):
         sources[f"git.{sub}"] = _provenance_for_key(f"git.{sub}", user_doc, system_doc)
+    for sub in sorted(values["network"]):
+        sources[f"network.{sub}"] = _provenance_for_key(f"network.{sub}", user_doc, system_doc)
+    for sub in sorted(values["defaults"]):
+        sources[f"defaults.{sub}"] = _provenance_for_key(f"defaults.{sub}", user_doc, system_doc)
+    for sub in sorted(values["permissions"]):
+        sources[f"permissions.{sub}"] = _provenance_for_key(f"permissions.{sub}", user_doc, system_doc)
     for sub in sorted(values["environments"]):
         sources[f"environments.{sub}"] = _provenance_for_key(f"environments.{sub}", user_doc, system_doc)
     return {
@@ -513,7 +868,7 @@ def render_effective_text(report: dict[str, Any]) -> str:
     ):
         val = json.dumps(values[key], ensure_ascii=False) if isinstance(values[key], (list, dict, bool)) or values[key] is None else str(values[key])
         lines.append(f"  {key} = {terminal_text(val)} ({sources.get(key, 'default')})")
-    for section_name in ("audit", "builds", "git"):
+    for section_name in ("audit", "builds", "git", "network", "defaults", "permissions"):
         section = values.get(section_name, {})
         if isinstance(section, dict) and section:
             lines.append(f"  {section_name}:")

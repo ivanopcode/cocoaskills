@@ -1,12 +1,15 @@
 """Profile-owned model choices. Credential references stay inert during projection."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import re
+import sys
 import tomllib
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import model_backend
 from .mcp_declarations import _check_env_name, _url_problem
 
 ENVIRONMENTS = {"claude_code", "codex_cli", "opencode", "pi", "muse", "antigravity"}
@@ -127,27 +130,61 @@ def provider_selection(env_id: str, model: str | None, group: dict[str, Any]) ->
     return None, model
 
 
-def _option(argv: list[str], names: tuple[str, ...]) -> str | None:
+def _option(argv: list[str], names: tuple[str, ...], *, env_id: str | None = None) -> str | None:
+    options, _ = model_backend.split_harness_options(env_id, argv)
+    canonical = model_backend._canonical_env_id_or_none(env_id)
+    skip_value_flags = (
+        model_backend._HARNESS_VALUE_FLAGS.get(canonical, model_backend._DEFAULT_HARNESS_VALUE_FLAGS)
+        - set(names)
+    )
+    optional_value_flags = model_backend._HARNESS_OPTIONAL_VALUE_FLAGS.get(canonical, frozenset())
     short_flags = tuple(n for n in names if len(n) == 2 and n.startswith("-") and not n.startswith("--"))
     value = None
-    for index, arg in enumerate(argv):
-        if arg == "--":
-            break
+    index = 0
+    while index < len(options):
+        arg = options[index]
         if arg in names:
-            if index + 1 == len(argv):
+            if index + 1 >= len(options):
                 raise ValueError("environment_model_check_failed")
-            value = argv[index + 1]
+            value = options[index + 1]
+            index += 2
         elif any(arg.startswith(n + "=") for n in names):
             value = arg.split("=", 1)[1]
+            index += 1
         elif short_flags and len(arg) > 2 and not arg.startswith("--") and arg.startswith(short_flags):
             value = arg[2:]
+            index += 1
+        elif (
+            canonical == "opencode"
+            and "-m" in short_flags
+            and (clustered := model_backend._opencode_clustered_model_parts(arg)) is not None
+        ):
+            _, has_eq, eq_val = clustered
+            if has_eq:
+                value = eq_val
+                index += 1
+            else:
+                if index + 1 >= len(options):
+                    raise ValueError("environment_model_check_failed")
+                value = options[index + 1]
+                index += 2
+        elif arg in skip_value_flags:
+            if arg in optional_value_flags and index + 1 < len(options) and options[index + 1].startswith("-"):
+                index += 1
+            else:
+                index += 2
+        elif canonical == "opencode" and model_backend._opencode_is_clustered_non_model_value_flag(arg):
+            index += 2
+        else:
+            index += 1
     return value
 
 
 def _codex_model_provider_setting(argv: list[str]) -> str | None:
     """Extract the last ``-c``/``--config`` ``model_provider=...`` setting before ``--``."""
     setting: str | None = None
-    options = argv[: argv.index("--")] if "--" in argv else argv
+    options, _ = model_backend.split_harness_options("codex_cli", argv)
+    skip_value_flags = model_backend._CODEX_VALUE_FLAGS - {"-c", "--config"}
     index = 0
     while index < len(options):
         token = options[index]
@@ -164,6 +201,8 @@ def _codex_model_provider_setting(argv: list[str]) -> str | None:
         elif len(token) > 2 and token.startswith("-c") and not token.startswith("--"):
             candidate = token[2:].lstrip("=")
             index += 1
+        elif token in skip_value_flags:
+            index += 2
         else:
             index += 1
         if candidate is not None:
@@ -199,6 +238,67 @@ def _codex_catalogue(wire: Any, model: str) -> bool:
     raise ValueError("environment_model_check_failed")
 
 
+def _extract_codex_provider_name(argv: list[str], explicit_provider: str | None) -> str | None:
+    if explicit_provider is not None:
+        return explicit_provider
+    setting = _codex_model_provider_setting(argv[1:])
+    if setting is None:
+        return None
+    raw_val = setting.partition("=")[2].strip()
+    if not raw_val:
+        return None
+    try:
+        parsed = json.loads(raw_val)
+    except ValueError:
+        return raw_val.strip("\"'")
+    return parsed if isinstance(parsed, str) else None
+
+
+def _check_catalogue_offline(
+    env_id: str,
+    argv: list[str],
+    *,
+    provider: str | None = None,
+    profile_data: Mapping[str, Any] | None = None,
+) -> bool:
+    """Strictly offline, zero-spawn, zero-network model validation for ``csk run --check``."""
+    model = _option(argv[1:], ("--model", "-m"), env_id=env_id)
+    if not model:
+        return False
+    if not _name(model, r"[a-zA-Z0-9][a-zA-Z0-9_./:@+\-]*"):
+        raise ValueError("environment_model_check_failed")
+    if env_id == "pi":
+        pi_provider = _option(argv[1:], ("--provider",), env_id=env_id)
+        if pi_provider is not None:
+            if not _name(pi_provider, r"[A-Za-z0-9][a-zA-Z0-9_.-]*"):
+                raise ValueError("environment_model_check_failed")
+            if "/" not in model:
+                model = pi_provider + "/" + model
+    group: Mapping[str, Any] = {}
+    if isinstance(profile_data, Mapping):
+        providers_map = profile_data.get("providers", {})
+        if isinstance(providers_map, Mapping):
+            raw_group = providers_map.get(env_id, {})
+            if isinstance(raw_group, Mapping):
+                group = raw_group
+    if not group:
+        return False
+    if env_id == "codex_cli":
+        selected_provider = _extract_codex_provider_name(argv, provider)
+        if selected_provider and selected_provider in group:
+            declared = group[selected_provider].get("models", ())
+            if model in declared:
+                return True
+            raise ValueError("environment_model_check_failed")
+    prov, sep, bare = model.partition("/")
+    if sep and prov in group:
+        declared = group[prov].get("models", ())
+        if bare in declared:
+            return True
+        raise ValueError("environment_model_check_failed")
+    return False
+
+
 def check_catalogue(
     env_id: str,
     argv: list[str],
@@ -206,7 +306,11 @@ def check_catalogue(
     fragment: dict[str, Any],
     *,
     provider: str | None = None,
+    offline: bool = False,
+    profile_data: Mapping[str, Any] | None = None,
 ) -> bool:
+    if offline or environ.get("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST") == "1" or "CSK_GATEWAY_CAP" in environ:
+        return _check_catalogue_offline(env_id, argv, provider=provider, profile_data=profile_data)
     import os
     import selectors
     import signal
@@ -214,13 +318,13 @@ def check_catalogue(
     import time
     from .live_protocol import Wire
 
-    model = _option(argv[1:], ("--model","-m"))
+    model = _option(argv[1:], ("--model", "-m"), env_id=env_id)
     args = {"opencode": ["models"], "pi":["--list-models"], "muse":["exec","--list-models"], "antigravity":["models"],
             "codex_cli":["app-server"]}.get(env_id)
     if not model or not args:
         return False
     if env_id == "pi":
-        pi_provider = _option(argv[1:], ("--provider",))
+        pi_provider = _option(argv[1:], ("--provider",), env_id=env_id)
         if pi_provider:
             model = pi_provider + "/" + model
     if env_id == "antigravity":
@@ -270,14 +374,20 @@ def check_catalogue(
             if proc.stdout:
                 proc.stdout.close()
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                if sys.platform != "win32":
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.terminate()
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    if sys.platform != "win32":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
                     proc.wait()
         if not valid:
             raise ValueError("environment_model_check_failed")
