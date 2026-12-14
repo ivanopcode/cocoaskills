@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-14
+
 ### Added
 
 - Managed network gateways (`csk gateway add|list|show|alias|sync|remove|login|logout|status`)
@@ -1680,7 +1682,13 @@ Initial public release.
 - `csk status` with stable labels: `up-to-date`, `missing`, `update-available`,
   `content-drift`, `error`.
 
-[Unreleased]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.0...main
+[Unreleased]: https://github.com/ivanopcode/cocoaskills/compare/v0.26.0...main
+[0.26.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.25.0...v0.26.0
+[0.25.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.24.1...v0.25.0
+[0.24.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.24.0...v0.24.1
+[0.24.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.2...v0.24.0
+[0.23.2]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.1...v0.23.2
+[0.23.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.21.1...v0.22.0
