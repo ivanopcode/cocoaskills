@@ -46,13 +46,23 @@ def validate_projection(value: Any) -> dict[str,str]:
     return selected
 
 
-def apply(root: Path, env_id: str, child_env: dict[str,str]) -> None:
+def apply(
+    root: Path,
+    env_id: str,
+    child_env: dict[str, str],
+    *,
+    precedence_keys: frozenset[str] = frozenset(),
+) -> None:
     path = config.config_path()
     machine = config.load_config(path if path.parent == root else root / "config.json", quiet=True)
     if set(machine.extensions) - {"claude_env"}:
         raise config.ConfigError("machine_extension_runtime_unsupported")
     if env_id == "claude_code":
-        child_env.update(declaration(machine.extensions.get("claude_env", {})))
+        legacy = declaration(machine.extensions.get("claude_env", {}))
+        skip_upper = frozenset(k.upper() for k in precedence_keys)
+        for key, value in legacy.items():
+            if key.upper() not in skip_upper:
+                child_env[key] = value
 
 
 @contextmanager
@@ -127,10 +137,11 @@ def _action(args: argparse.Namespace) -> int:
         doc: dict[str,Any] = protocol_json.loads(old) if old else {"schema_version":1,"skills_root":str(path.parent / "skills"),"projects":{}}
         edits = {}
         previous = doc["schema_version"]
-        doc["schema_version"] = 9
+        target_schema = max(previous, 9) if type(previous) is int else 9
+        doc["schema_version"] = target_schema
         doc.setdefault("extensions", {})["claude_env"] = group
         config.parse_config(doc, path)
-        if old is not None and previous != 9:
+        if old is not None and previous != target_schema:
             backup = path.with_name(path.name + ".schema-" + str(previous) + ".bak")
             try:
                 existing_backup = protocol_json.read_bytes(backup, follow_symlinks=False)

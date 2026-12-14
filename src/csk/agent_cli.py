@@ -7,6 +7,9 @@ import sys
 
 from . import config
 from .exit_codes import EXIT_USAGE, classify_exception, format_error_line
+from .gateway_connect import ConnectRelayError
+from .gateway_proxy import GatewayProxyError
+from .gateway_sidecar import GatewaySidecarError
 from .locking import LockError
 from .transactions import TransactionError
 
@@ -95,7 +98,16 @@ def main(argv: list[str], *, non_interactive: bool = False) -> int:
             from .agent_leases import usage
             usage(argv)
         return exc.code if isinstance(exc.code, int) else EXIT_USAGE
-    except (ValueError, OSError, config.ConfigError, LockError, TransactionError) as exc:
+    except (
+        ValueError,
+        OSError,
+        config.ConfigError,
+        LockError,
+        TransactionError,
+        GatewaySidecarError,
+        ConnectRelayError,
+        GatewayProxyError,
+    ) as exc:
         exit_code, default_code = classify_exception(exc)
         print(format_error_line(exc, default_code), file=sys.stderr)
         return exit_code

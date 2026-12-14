@@ -369,7 +369,7 @@ class _ExclusiveFileLock:
                             "protocol": _LOCK_PROTOCOL,
                             "pid": _LEGACY_PID_GUARD,
                             "owner_pid": os.getpid(),
-                            "created_at": time.time(),
+                            "created_at": int(time.time()),
                             "token": self._token,
                         }
                         _write_lock_fd(fd, payload)
@@ -1033,17 +1033,28 @@ def _read_lock(path: Path) -> dict[str, object] | None:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
+        from ctypes import wintypes
 
         process_query_limited_information = 0x1000
         still_active = 259
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is not None:
+            kernel32 = win_dll("kernel32", use_last_error=True)
+        else:
+            kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
         handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
         if not handle:
             return False
         try:
-            exit_code = ctypes.c_ulong()
+            exit_code = wintypes.DWORD(0)
             if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return exit_code.value == still_active
             return True

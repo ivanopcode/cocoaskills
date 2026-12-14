@@ -76,7 +76,7 @@ def _registry(executable: str, env: dict[str, str], cwd: str) -> set[str]:
 
 
 @contextlib.contextmanager
-def bind(path: Path, rec: dict[str, Any], fragment: dict[str, Any], argv: list[str], env: dict[str, str], *, suffix: list[str] | None = None) -> Iterator[None]:
+def bind(path: Path, rec: dict[str, Any], fragment: dict[str, Any], argv: list[str], env: dict[str, str], *, suffix: list[str] | None = None) -> Iterator[int]:
     station_args = [argv[0]]
     apply_mail(rec, path, station_args, env)
     argv[1:1] = station_args[1:]
@@ -107,7 +107,7 @@ def bind(path: Path, rec: dict[str, Any], fragment: dict[str, Any], argv: list[s
                 put(db, "native_pin", fragment["profile"]["lock_sha256"])
                 put(db, "native_prior_sessions", json.dumps(sorted(before)))
         os.set_inheritable(fd, True)
-        yield
+        yield fd
 
 
 def deliver(rec: dict[str, Any], path: Path, session_uuid: str, text: str, mode: str, request_id: str | None = None) -> dict[str, str]:

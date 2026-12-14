@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
+import contextlib
 import http.client
 import os
 import re
@@ -9,43 +11,96 @@ import secrets
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from . import protocol_json
+from . import gateway_sidecar, protocol_json
 from .agent_run import launch_plan
-from .station_runtime import NoStart, apply_mail
+from .station_runtime import (
+    NoStart,
+    StationGatewayLease,
+    apply_mail,
+    resolve_station_project_id,
+    run_station_cleanup,
+)
 from .station_store import StationError, require
 
 
 class OpenCodeServer:
-    def __init__(self, rec: dict[str, Any], frag: dict[str, Any], path: Path, lease_fd: int):
+    def __init__(
+        self,
+        rec: dict[str, Any],
+        frag: dict[str, Any],
+        path: Path,
+        lease_fd: int,
+        *,
+        gateway_session: gateway_sidecar.GatewaySession | None = None,
+        auto_acquire_gateway: bool = False,
+    ):
         require(rec["agent"]["env_id"] == "opencode", "station_runtime_mismatch")
         from .agent_native_opencode import Observer
         self.record = rec
         self.path = path
         self.observer = Observer()
         self.project = rec["project"]
+        self.gateway_session: gateway_sidecar.GatewaySession | None = gateway_session
+        self._gateway_lease: StationGatewayLease | None = None
+        self._cleanup_callbacks: list[Callable[[], None]] = []
         selection: dict[str, Any] = {}
-        cmd, self.env = launch_plan(path.parent.parent, frag, model=rec["agent"].get("model"),
-            effort=rec["agent"].get("effort"), managed=True, permissions="native", native_args=[], protocol_selection=selection)
-        self.cmd = [cmd[0], "serve", "--hostname", "127.0.0.1", "--port", "0"]
-        self.model: dict[str, str] | None = None
-        # Selection belongs to the prompt, never to the server process CLI.
-        require(len(cmd) == 1, "station_opencode_model_unsupported")
-        self.variant = selection.get("effort")
-        selected = selection.get("model")
-        if selected:
-            require("/" in selected, "station_opencode_model_unsupported")
-            provider, model = selected.split("/", 1)
-            require(bool(provider and model), "station_opencode_model_unsupported")
-            self.model = {"providerID": provider, "modelID": model}
-        apply_mail(rec, path, self.cmd, self.env)
-        self.env["OPENCODE_SERVER_USERNAME"] = "opencode"
-        self.env["OPENCODE_SERVER_PASSWORD"] = secrets.token_urlsafe(32)
+        try:
+            if auto_acquire_gateway and self.gateway_session is None:
+                self._gateway_lease = StationGatewayLease.acquire(path.parent.parent, rec)
+                if self._gateway_lease is not None:
+                    self.gateway_session = self._gateway_lease.session
+            station_project_id = resolve_station_project_id(path.parent.parent, rec)
+            cmd, self.env = launch_plan(
+                path.parent.parent,
+                frag,
+                model=rec["agent"].get("model"),
+                effort=rec["agent"].get("effort"),
+                managed=True,
+                station=True,
+                project_id=station_project_id,
+                permissions="native",
+                native_args=[],
+                protocol_selection=selection,
+                gateway_session=self.gateway_session,
+                cleanup_callbacks=self._cleanup_callbacks,
+                cwd=Path(self.project),
+            )
+            self.cmd = [cmd[0], "serve", "--hostname", "127.0.0.1", "--port", "0"]
+            self.model: dict[str, str] | None = None
+            # Selection belongs to the prompt, never to the server process CLI.
+            require(len(cmd) == 1, "station_opencode_model_unsupported")
+            raw_provider_id = selection.get("provider_id")
+            self.provider_id: str | None = (
+                raw_provider_id if isinstance(raw_provider_id, str) and raw_provider_id else None
+            )
+            self.variant = selection.get("effort")
+            selected = selection.get("model")
+            if selected:
+                if "/" in selected:
+                    provider, model = selected.split("/", 1)
+                    require(bool(provider and model), "station_opencode_model_unsupported")
+                    self.model = {"providerID": provider, "modelID": model}
+                elif self.provider_id:
+                    self.model = {"providerID": self.provider_id, "modelID": selected}
+                else:
+                    raise StationError("station_opencode_model_unsupported")
+            apply_mail(rec, path, self.cmd, self.env)
+            self.env["OPENCODE_SERVER_USERNAME"] = "opencode"
+            self.env["OPENCODE_SERVER_PASSWORD"] = secrets.token_urlsafe(32)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                run_station_cleanup(self._cleanup_callbacks)
+            if self._gateway_lease is not None:
+                self._gateway_lease.release()
+                self._gateway_lease = None
+            raise
         self.lease = lease_fd
         self.port: int | None = None
         self.process: subprocess.Popen[bytes] | None = None
@@ -194,38 +249,76 @@ class OpenCodeServer:
             self.turn.release()
 
     def stop(self) -> bool:
-        self.healthy = False
-        proc = self.process
-        if proc is None:
-            return True
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            if proc.poll() is not None:
-                break
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                break
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                continue
-            try:
-                os.killpg(proc.pid, 0)
-            except ProcessLookupError:
-                break
-        proc.poll()
-        if self.drain is not None:
-            self.drain.join(timeout=1)
-            if self.drain.is_alive():
-                return False
-        if proc.stdout:
-            proc.stdout.close()
         try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
+            self.healthy = False
+            proc = self.process
+            if proc is None:
+                return True
+            if sys.platform != "win32" and hasattr(os, "killpg"):
+                kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+                sigs: tuple[int, ...] = (signal.SIGTERM, kill_sig) if kill_sig != signal.SIGTERM else (signal.SIGTERM,)
+                for sig in sigs:
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except ProcessLookupError:
+                        break
+            else:
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                            proc.wait(timeout=2)
+            proc.poll()
+            if self.drain is not None:
+                self.drain.join(timeout=1)
+                if self.drain.is_alive():
+                    return False
+            if proc.stdout:
+                proc.stdout.close()
+            if sys.platform != "win32" and hasattr(os, "killpg"):
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    return proc.returncode is not None
+                return False
             return proc.returncode is not None
-        return False
+        finally:
+            with contextlib.suppress(Exception):
+                run_station_cleanup(self._cleanup_callbacks)
+            if self._gateway_lease is not None:
+                self._gateway_lease.release()
+                self._gateway_lease = None
 
 
-def open_runtime(record: dict[str, Any], fragment: dict[str, Any], path: Path, lease_fd: int) -> OpenCodeServer:
-    return OpenCodeServer(record, fragment, path, lease_fd)
+def open_runtime(
+    record: dict[str, Any],
+    fragment: dict[str, Any],
+    path: Path,
+    lease_fd: int,
+    *,
+    gateway_session: gateway_sidecar.GatewaySession | None = None,
+    auto_acquire_gateway: bool = False,
+) -> OpenCodeServer:
+    return OpenCodeServer(
+        record,
+        fragment,
+        path,
+        lease_fd,
+        gateway_session=gateway_session,
+        auto_acquire_gateway=auto_acquire_gateway,
+    )

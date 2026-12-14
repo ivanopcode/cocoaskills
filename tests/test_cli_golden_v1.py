@@ -374,7 +374,7 @@ def test_cli_v1_golden_byte_identical(
                 (b"{bootstrap,init,skill,",
                  b"{bootstrap,init,ignore-mode,skill,"),
                 (b"status,gc,add",
-                 b"status,gc,recover,doctor,completion,schema,profile,env,run,agents,cache,add"),
+                 b"status,gc,recover,doctor,completion,schema,profile,env,run,gateway,catalog,local-model,agents,cache,add"),
                 (b"    skill               Inspect and validate skill repositories.\n",
                  b"    ignore-mode         Show or migrate project-local ignore placement.\n"
                  b"    skill               Inspect and validate skill repositories.\n"),
@@ -400,6 +400,12 @@ def test_cli_v1_golden_byte_identical(
                  b"    profile             Install, update, inspect, and roll back agent profiles\n"
                  b"    env                 Inspect, materialize, and repair managed agent homes\n"
                  b"    run                 Launch a managed agent harness\n"
+                 b"    gateway             Manage authenticated network gateways and credential\n"
+                 b"                        custody.\n"
+                 b"    catalog             Manage Git-backed skill, profile, gateway template,\n"
+                 b"                        and model catalogs.\n"
+                 b"    local-model         Search, recommend, install, and manage local model\n"
+                 b"                        backends.\n"
                  b"    agents              Show overview of managed agent commands (compatibility\n"
                  b"                        alias).\n"
                  b"    cache               Manage cached snapshots.\n"
@@ -425,11 +431,14 @@ def test_cli_v1_golden_byte_identical(
                  b"  csk config show        show config path and content\n"
                  b"  csk shell-init         print or install shell hook code\n",
                  b"Primary commands:\n"
-                 b"  csk project <cmd>      init, add, install, update, status, remove, trust, resolve\n"
+                 b"  csk project <cmd>      init, add, set, install, update, status, remove, trust, resolve\n"
                  b"  csk profile <cmd>      install, update, rollback, list, status, remove, exec, compose\n"
                  b"  csk config <cmd>       get, set, unset, effective, show, build-ssh, build-https\n"
                  b"  csk env <cmd>          status, materialize, repair\n"
                  b"  csk run [target]       launch a managed harness (--harness claude|codex|...)\n"
+                 b"  csk gateway <cmd>      add, list, show, alias, sync, remove, login, logout, status\n"
+                 b"  csk catalog <cmd>      add, list, show, update, remove\n"
+                 b"  csk local-model <cmd>  search, recommend, install, add, list, show, start, stop, status, remove\n"
                  b"  csk skill check <dir>  validate one skill directory\n"
                  b"  csk audit [target]     run deterministic security audit\n"
                  b"  csk doctor             read-only machine health summary\n"
@@ -488,6 +497,41 @@ def test_cli_v1_golden_byte_identical(
             stderr=released.stderr, version=released.version,
             terminal_width=released.terminal_width,
         )
+    if slug == "add-help":
+        old_open = b"(--tag TAG"
+        old_close = b"--revision REVISION)"
+        assert released.stdout.count(old_open) == 1 and released.stdout.count(old_close) == 1
+        released = CLIOutput(
+            exit_code=released.exit_code,
+            stdout=released.stdout.replace(old_open, b"[--tag TAG").replace(old_close, b"--revision REVISION]"),
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
+    if slug == "skill-help":
+        old = (
+            b"usage: csk skill [-h] {check} ...\n\n"
+            b"positional arguments:\n"
+            b"  {check}\n"
+            b"    check     Validate one skill directory without requiring csk config.\n\n"
+            b"options:\n"
+            b"  -h, --help  show this help message and exit\n"
+        )
+        new = (
+            b"usage: csk skill [-h] {check,add} ...\n\n"
+            b"positional arguments:\n"
+            b"  {check,add}\n"
+            b"    check      Validate one skill directory without requiring csk config.\n"
+            b"    add        Add a skill declaration (supporting <catalog>/<skill> short\n"
+            b"               names).\n\n"
+            b"options:\n"
+            b"  -h, --help   show this help message and exit\n"
+        )
+        assert released.stdout == old
+        released = CLIOutput(
+            exit_code=released.exit_code, stdout=new,
+            stderr=released.stderr, version=released.version,
+            terminal_width=released.terminal_width,
+        )
     if slug == "project-help":
         old = (
             b"usage: csk project [-h] {add,resolve} ...\n\n"
@@ -501,9 +545,9 @@ def test_cli_v1_golden_byte_identical(
         )
         new = (
             b"usage: csk project [-h]\n"
-            b"                   {init,add,install,update,status,remove,trust,resolve} ...\n\n"
+            b"                   {init,add,install,update,status,remove,set,trust,resolve} ...\n\n"
             b"positional arguments:\n"
-            b"  {init,add,install,update,status,remove,trust,resolve}\n"
+            b"  {init,add,install,update,status,remove,set,trust,resolve}\n"
             b"    init                Create project Skillfile.json and local Git exclude\n"
             b"                        block.\n"
             b"    add                 Add project to global config and create Skillfile.json\n"
@@ -514,6 +558,8 @@ def test_cli_v1_golden_byte_identical(
             b"    status              Show manifest vs installed state.\n"
             b"    remove              Remove a registered project from global config without\n"
             b"                        deleting checkout files.\n"
+            b"    set                 Update machine-local profile, harness, or model-route\n"
+            b"                        bindings for a registered project.\n"
             b"    trust               Manage workspace trust grants for project paths.\n"
             b"    resolve             Resolve a project alias/path without installing.\n\n"
             b"options:\n"

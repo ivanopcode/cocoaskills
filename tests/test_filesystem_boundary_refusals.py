@@ -112,10 +112,24 @@ _V0250_OUT_OF_SCOPE_CLI: dict[tuple[str, ...], str] = {
     ("project", "update"): "delegates to _cmd_update (git fetch paths non-named)",
     ("project", "status"): "delegates inline to status in _dispatch",
     ("project", "remove"): "config write in non-named config.py",
+    ("project", "set"): "config write in non-named config.py",
     ("project", "trust", "add"): "workspace trust in non-named agent_env.py",
     ("project", "trust", "list"): "workspace trust in non-named agent_env.py",
     ("project", "trust", "remove"): "workspace trust in non-named agent_env.py",
     ("project", "trust", "unbind"): "workspace trust in non-named agent_env.py",
+    **{
+        ("gateway", op): "managed network gateway path in non-named gateway_cli.py"
+        for op in ("add", "alias", "list", "login", "logout", "remove", "show", "status", "sync")
+    },
+    **{
+        ("catalog", op): "managed catalog path in non-named catalog.py"
+        for op in ("add", "list", "remove", "show", "update")
+    },
+    **{
+        ("local-model", op): "managed local model path in non-named local_models.py"
+        for op in ("add", "install", "list", "recommend", "remove", "search", "show", "start", "status", "stop")
+    },
+    ("skill", "add"): "skill declaration add path delegating to manifest/global_install/catalog",
     **{
         leaf: "managed agent environment path in non-named agent_env.py"
         for leaf in (
@@ -493,6 +507,7 @@ CLI_HANDLER_MAP: dict[tuple[str, ...], tuple[str, ...]] = {
             else ("_cmd_install",) if leaf == ("project", "install")
             else ("_cmd_update",) if leaf == ("project", "update")
             else ("_cmd_project_remove",) if leaf == ("project", "remove")
+            else ("_cmd_project_set",) if leaf == ("project", "set")
             else ()
         )
         for leaf in _V0250_OUT_OF_SCOPE_CLI
@@ -646,23 +661,25 @@ def _leaf_branch_calls(leaf: tuple[str, ...]) -> set[str]:
 
     cli_path = Path(cli.__file__)
     tree = ast.parse(cli_path.read_text(encoding="utf-8"), filename=str(cli_path))
-    searches: list[tuple[str, set[str]]] = []
+    searches: list[tuple[str, set[str], bool]] = []
     if leaf[0] == "global":
-        searches = [("_dispatch", {"global"}), ("_dispatch_global", {leaf[1]})]
+        searches = [("_dispatch", {"global"}, False), ("_dispatch_global", {leaf[1]}, False)]
     elif leaf[0] in {"env", "profile"}:
-        searches = [("_dispatch", {leaf[0]})]
-    elif leaf[0] in {"project", "config"} and len(leaf) >= 2:
-        searches = [("_dispatch", {leaf[1]})]
+        searches = [("_dispatch", {leaf[0]}, False)]
+    elif leaf[0] == "project" and len(leaf) >= 2 and leaf[1] in {"install", "update", "status"}:
+        searches = [("_dispatch", {leaf[1]}, False)]
+    elif leaf[0] in {"project", "config", "skill"} and len(leaf) >= 2:
+        searches = [("_dispatch", {leaf[0], leaf[1]}, True)]
     elif len(leaf) > 2:
-        searches = [("_dispatch", {leaf[1]})]
+        searches = [("_dispatch", {leaf[1]}, False)]
     else:
-        searches = [("_dispatch", {leaf[0]})]
+        searches = [("_dispatch", {leaf[0]}, False)]
     calls: set[str] = set()
     found = False
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
             continue
-        for func_name, wanted in searches:
+        for func_name, wanted, match_all in searches:
             if node.name != func_name:
                 continue
             for sub in ast.walk(node):
@@ -673,7 +690,7 @@ def _leaf_branch_calls(leaf: tuple[str, ...]) -> set[str]:
                     for const in ast.walk(sub.test)
                     if isinstance(const, ast.Constant) and isinstance(const.value, str)
                 }
-                if not (lits & wanted):
+                if not (wanted.issubset(lits) if match_all else bool(lits & wanted)):
                     continue
                 found = True
                 for call in ast.walk(sub):

@@ -48,19 +48,34 @@ def test_run_native_receipt(tmp_path, role):
     (src / "agent-models.json").write_text(json.dumps({"schema_version": 1, "models": {"claude_code": {"model": "profile-model"}}}))
     (mgr / "launch-defaults.json").write_text(json.dumps({"schema_version": 1, "defaults": {
         "claude_code": {"model": "machine-model", "effort": "medium"}}}))
-    executable(tmp_path, "claude", "import os,sys,json\nprint(json.dumps([sys.argv[1:],os.environ['CLAUDE_CONFIG_DIR']]))\nsys.exit(17)")
+    executable(tmp_path, "claude", "import os,sys,json\nfrom pathlib import Path\na=sys.argv[1:]\n"
+               "pin=json.loads(Path(a[1]).read_text()) if a[:1]==['--settings'] else None\n"
+               "print(json.dumps([a,os.environ['CLAUDE_CONFIG_DIR'],pin]))\nsys.exit(17)")
     command(env, "profile", "install", str(src), cwd=tmp_path)
     row = command(env, "run", "claude_code", "--profile", "dev", "--permissions", "native", "--", "two words", check=False, cwd=tmp_path)
     assert row.returncode == 17, row.stderr
-    argv, home = json.loads(row.stdout)
-    assert argv == ["--model", "profile-model", "--effort", "medium", "two words"]
+    argv, home, pin = json.loads(row.stdout)
+    # Every Claude launch carries the managed --settings escalation pin first.
+    assert argv[0] == "--settings" and not Path(argv[1]).exists()
+    assert pin == {"env": {"CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS": ""}}
+    assert argv[2:] == ["--model", "profile-model", "--effort", "medium", "two words"]
     assert Path(home).is_relative_to(mgr)
     row = command(env, "run", "claude_code", "--profile", "dev", "--effort", "low", "--", "--model", "user", check=False, cwd=tmp_path)
     assert row.returncode == 17
-    assert json.loads(row.stdout)[0] == ["--effort", "low", "--model", "user"]
+    assert json.loads(row.stdout)[0][2:] == ["--effort", "low", "--model", "user"]
     Path(env["CSK_SYSTEM_CONFIG"]).write_text(json.dumps({"schema_version": 2, "locked": ["environments.permissions"],
                                                           "environments": {"permissions": {"dev": "native"}}}))
+    # A child process never inherits owner custody from ambient PYTEST_CURRENT_TEST, so the
+    # user-owned temp system config is refused as untrusted before exec ...
     row = command(env, "run", "claude_code", "--profile", "dev", "--permissions", "yolo", check=False, cwd=tmp_path)
+    assert row.returncode == 3 and "system_config_untrusted" in row.stderr and not row.stdout
+    # ... and with the explicit in-process test-mode hook the locked permissions refusal still applies.
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    hooked = [sys.executable, "-I", "-c",
+              f"import runpy,sys; sys.path.insert(0,{source!r}); from csk import config; "
+              "config.set_system_config_test_mode(True); runpy.run_module('csk.__main__',run_name='__main__')",
+              "run", "claude_code", "--profile", "dev", "--permissions", "yolo"]
+    row = subprocess.run(hooked, env=env, cwd=tmp_path, text=True, capture_output=True, timeout=20)
     assert row.returncode == 3 and "environment_permissions_locked" in row.stderr and not row.stdout
 
 

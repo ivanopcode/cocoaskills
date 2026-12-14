@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
+import contextlib
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -16,12 +20,17 @@ from . import agent_config, config, protocol_json
 from .agent_profiles_graph import declaration, graph, read_manifest
 from .agent_profiles_store import (
     Package, ProfileError, checked_dir, digest, fields, ident, protected,
-    record, render, save, scan, write_tree,
+    record, render, save, scan, validate_gateway_mode, validate_gateway_slot,
+    write_tree,
 )
+from .identifiers import is_valid_identifier
 from .locking import ManagerHomeLock
 from .terminal import terminal_text
 
 HEX = re.compile(r"[a-f0-9]{64}")
+DIGEST_SHA256_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
+_RESERVED_GATEWAY_IDS = frozenset({"direct", "inherit", "auto", "none", "local"})
+_RECOMMENDED_PARAM_FLAT_KEYS = frozenset({"env", "model", "effort", "args"})
 
 
 def _locations(home: Path, *, create: bool = False) -> tuple[Path, Path, Path]:
@@ -106,8 +115,27 @@ def _registration(regs: Path, name: str, *, path: Path | None = None) -> dict[st
 def validate_registration(raw: Any, name: str) -> dict[str, Any]:
     """Validate the identity and lock pointer shared by current and retained registrations."""
     ident(name)
-    fields(raw, {"name", "source", "overlays", "lock", "entries", "imported"}, {"command_fragment", "previous"}, "environment_store_untrusted")
+    fields(
+        raw,
+        {"name", "source", "overlays", "lock", "entries", "imported"},
+        {"command_fragment", "previous", "gateway", "gateway_slot", "gateway_mode", "catalog"},
+        "environment_store_untrusted",
+    )
     if raw["name"] != name or not isinstance(raw["lock"], str) or not HEX.fullmatch(raw["lock"]) or not isinstance(raw["entries"], list):
+        raise ProfileError("environment_store_untrusted")
+    if "gateway" in raw and (not isinstance(raw["gateway"], str) or not is_valid_identifier(raw["gateway"])):
+        raise ProfileError("environment_store_untrusted")
+    if "gateway_slot" in raw:
+        try:
+            validate_gateway_slot(raw["gateway_slot"], "environment_store_untrusted")
+        except ProfileError:
+            raise ProfileError("environment_store_untrusted") from None
+    if "gateway_mode" in raw:
+        try:
+            validate_gateway_mode(raw["gateway_mode"], "environment_store_untrusted")
+        except ProfileError:
+            raise ProfileError("environment_store_untrusted") from None
+    if "catalog" in raw and (not isinstance(raw["catalog"], str) or not is_valid_identifier(raw["catalog"])):
         raise ProfileError("environment_store_untrusted")
     return dict(raw)
 
@@ -221,6 +249,7 @@ def project_verified(csk_home: Path, cfg: config.GlobalConfig, policy: dict[str,
     root = next(p for p in ordered if p.member["name"] == lock["root"])
     if root.source != meta["source"]:
         raise ProfileError("environment_store_untrusted")
+    _validate_overlay_gateway_boundaries(packages, lock["root"])
     marker = {"name": name, "root": lock["root"], "lock_sha256": meta["lock"]}
     if root.source.get("local") == "default":
         marker["kind"] = "local"
@@ -283,12 +312,46 @@ def project_verified(csk_home: Path, cfg: config.GlobalConfig, policy: dict[str,
             if not isinstance(attested,list) or any(not isinstance(rel,str) or rel not in p.files for rel in attested):
                 raise ProfileError("environment_store_untrusted")
             skill_modes[p.member["name"]] = set(attested)
-    return dict(name=name, pin=pin, lock=lock, command_fragment=command_fragment, skill_executables=skill_modes,
-                root_modules=roots, muse_seeds=muse_seeds, root_context=root_context, system_prompt=system_prompt,
-                marker_profile=marker, precedence=precedence, members=members, mcp=mcp,
-                skills={p.member["name"]: store / digest(p.files) for p in packages if p.member["kind"] == "skill" and p.member["name"] in active_skills
-                    and not (root.source.get("local") == "default" and
-                             root.source["skills"].get(p.member["name"], {}).get("mode") == "runtime")}, **settings)
+    result: dict[str, Any] = dict(
+        name=name,
+        pin=pin,
+        lock=lock,
+        command_fragment=command_fragment,
+        skill_executables=skill_modes,
+        root_modules=roots,
+        muse_seeds=muse_seeds,
+        root_context=root_context,
+        system_prompt=system_prompt,
+        marker_profile=marker,
+        precedence=precedence,
+        members=members,
+        mcp=mcp,
+        skills={
+            p.member["name"]: store / digest(p.files)
+            for p in packages
+            if p.member["kind"] == "skill"
+            and p.member["name"] in active_skills
+            and not (
+                root.source.get("local") == "default"
+                and root.source["skills"].get(p.member["name"], {}).get("mode") == "runtime"
+            )
+        },
+        **settings,
+    )
+    if "gateway_slot" in root.manifest:
+        result["gateway_slot"] = root.manifest["gateway_slot"]
+        result["gateway_mode"] = root.manifest.get("gateway_mode", "required")
+    elif "gateway_slot" in meta:
+        result["gateway_slot"] = meta["gateway_slot"]
+        result["gateway_mode"] = meta.get("gateway_mode", "required")
+    if "recommended_launch_params" in root.manifest:
+        result["recommended_launch_params"] = root.manifest["recommended_launch_params"]
+    bound_gateway = meta.get("gateway") or cfg.network.gateway_bindings.get(name)
+    if isinstance(bound_gateway, str) and bound_gateway:
+        result["gateway"] = bound_gateway
+    if "catalog" in meta:
+        result["catalog"] = meta["catalog"]
+    return result
 
 
 def model_settings(csk_home: Path, profile: str) -> dict[str, Any]:
@@ -348,6 +411,581 @@ def verify_command_root(csk_home: Path, fragment: dict[str, Any], *, profile_dat
         raise ProfileError("profile_command_root_invalid") from exc
 
 
+def _parse_bind_gateway_args(raw_entries: Sequence[str] | None) -> dict[str, str]:
+    """Parse repeatable ``--bind-gateway <slot>=<local_gw>`` bindings strictly."""
+    bindings: dict[str, str] = {}
+    if not raw_entries:
+        return bindings
+    for entry in raw_entries:
+        if not isinstance(entry, str) or "=" not in entry:
+            raise ProfileError("gateway_config_invalid", "expected --bind-gateway <slot>=<local_gateway>")
+        slot_raw, _, gw_raw = entry.partition("=")
+        slot = validate_gateway_slot(slot_raw, "gateway_config_invalid")
+        if not gw_raw or not is_valid_identifier(gw_raw) or gw_raw.lower() in _RESERVED_GATEWAY_IDS:
+            raise ProfileError("gateway_config_invalid", "invalid local gateway identifier in --bind-gateway")
+        if slot in bindings and bindings[slot] != gw_raw:
+            raise ProfileError("gateway_config_invalid", f"conflicting --bind-gateway entries for slot {slot!r}")
+        bindings[slot] = gw_raw
+    return bindings
+
+
+def _validate_confirm_gateway_digest(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or DIGEST_SHA256_RE.fullmatch(raw) is None:
+        raise ProfileError("gateway_digest_invalid", "expected --confirm-gateway-digest sha256:<64-hex>")
+    return raw
+
+
+def _validate_overlay_gateway_boundaries(packages: Sequence[Package], root_name: str) -> None:
+    """Enforce that overlays and transitive contexts stay strictly content-only regarding gateways."""
+    for pkg in packages:
+        if pkg.member.get("kind") != "context":
+            continue
+        if pkg.member.get("name") == root_name:
+            continue
+        if "gateway_slot" in pkg.manifest or "gateway_mode" in pkg.manifest:
+            raise ProfileError(
+                "profile_overlay_gateway_forbidden",
+                f"overlay or dependency context {pkg.member['name']!r} cannot declare gateway_slot or gateway_mode",
+            )
+
+
+def _manifest_gateway_spec(manifest: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    slot = manifest.get("gateway_slot")
+    if slot is None:
+        return None, None
+    mode = manifest.get("gateway_mode", "required")
+    return str(slot), str(mode)
+
+
+def _check_gateway_slot_update_immutability(
+    old_manifest: Mapping[str, Any],
+    new_manifest: Mapping[str, Any],
+) -> None:
+    """Refuse silent mutation of gateway_slot or gateway_mode during profile update."""
+    old_spec = _manifest_gateway_spec(old_manifest)
+    new_spec = _manifest_gateway_spec(new_manifest)
+    if old_spec != new_spec:
+        raise ProfileError(
+            "gateway_slot_mutation_forbidden",
+            "profile update cannot mutate gateway_slot or gateway_mode; re-install explicitly to rebind",
+        )
+
+
+def _format_recommended_launch_params(profile_name: str, params: Mapping[str, Any]) -> str:
+    """Format validated non-privilege recommended_launch_params safely for operator review."""
+    if not params:
+        return ""
+    lines = [
+        f"Recommended launch parameters for profile {terminal_text(profile_name)} (not applied automatically):"
+    ]
+    is_flat = bool(set(params) & _RECOMMENDED_PARAM_FLAT_KEYS)
+    sections: list[tuple[str, Mapping[str, Any]]] = [
+        ("default", params) if is_flat else (harness, entry)
+        for harness, entry in ([("default", params)] if is_flat else sorted(params.items()))
+    ]
+    for section_name, entry in sections:
+        lines.append(f"  [{terminal_text(section_name)}]")
+        if "model" in entry:
+            lines.append(f"    model = {terminal_text(entry['model'])}")
+        if "effort" in entry:
+            lines.append(f"    effort = {terminal_text(entry['effort'])}")
+        if "env" in entry and isinstance(entry["env"], Mapping):
+            for key, val in sorted(entry["env"].items()):
+                lines.append(f"    env.{terminal_text(key)} = {terminal_text(val)}")
+        if "args" in entry and isinstance(entry["args"], Sequence) and not isinstance(entry["args"], (str, bytes)):
+            rendered_args = " ".join(terminal_text(tok) for tok in entry["args"])
+            lines.append(f"    args = {rendered_args}")
+    lines.append(
+        "  To opt in, run `csk config set environments.profiles."
+        f"{terminal_text(profile_name)}.launch_defaults.<harness>....` "
+        "or re-run install with `--apply-recommended-launch-params`."
+    )
+    return "\n".join(lines)
+
+
+def _plan_recommended_launch_params_apply(
+    home: Path,
+    cfg: config.GlobalConfig,
+    profile_name: str,
+    params: Mapping[str, Any],
+) -> dict[Path, bytes]:
+    """Plan an atomic update to launch-defaults.json for explicitly opted-in non-privilege params."""
+    if not params:
+        return {}
+    from . import launch_defaults
+
+    store = launch_defaults.load_launch_defaults(home)
+    is_flat = bool(set(params) & _RECOMMENDED_PARAM_FLAT_KEYS)
+    if is_flat:
+        targets = [h for h in cfg.default_agents if h in launch_defaults.CANONICAL_HARNESS_IDS]
+        if not targets:
+            targets = sorted(launch_defaults.CANONICAL_HARNESS_IDS)
+        per_harness: dict[str, Mapping[str, Any]] = {h: params for h in targets}
+    else:
+        per_harness = {str(h): entry for h, entry in params.items() if isinstance(entry, Mapping)}
+
+    profiles_copy: dict[str, dict[str, launch_defaults.LaunchDefaultsEntry]] = {
+        prof: dict(entries) for prof, entries in store.profiles.items()
+    }
+    prof_entries = profiles_copy.setdefault(profile_name, {})
+    for harness_id, rec_entry in sorted(per_harness.items()):
+        canonical = launch_defaults.normalize_harness_id(harness_id)
+        existing = prof_entries.get(canonical, launch_defaults.LaunchDefaultsEntry())
+        merged_env = dict(existing.env)
+        if "env" in rec_entry and isinstance(rec_entry["env"], Mapping):
+            merged_env.update(launch_defaults.validate_launch_env(rec_entry["env"]))
+        merged_args = (
+            launch_defaults.validate_launch_args(canonical, rec_entry["args"])
+            if "args" in rec_entry
+            else existing.args
+        )
+        merged_model = (
+            launch_defaults._validate_model_or_effort(rec_entry["model"], "model")
+            if "model" in rec_entry
+            else existing.model
+        )
+        merged_effort = (
+            launch_defaults._validate_model_or_effort(rec_entry["effort"], "effort")
+            if "effort" in rec_entry
+            else existing.effort
+        )
+        # Never set or widen permissions / allow_destructive_bypass from manifest recommendations.
+        prof_entries[canonical] = launch_defaults.LaunchDefaultsEntry(
+            model=merged_model,
+            effort=merged_effort,
+            permissions=existing.permissions,
+            allow_destructive_bypass=existing.allow_destructive_bypass,
+            env=merged_env,
+            args=merged_args,
+        )
+    updated_store = launch_defaults.LaunchDefaultsStore(
+        schema_version=launch_defaults.SCHEMA_VERSION,
+        defaults=dict(store.defaults),
+        profiles=profiles_copy,
+        projects={proj: dict(entries) for proj, entries in store.projects.items()},
+    )
+    payload = (json.dumps(updated_store.to_dict(), sort_keys=True, indent=2) + "\n").encode("utf-8")
+    return {launch_defaults.launch_defaults_path(home): payload}
+
+
+def _plan_config_network_edits(
+    home: Path,
+    *,
+    admit_gateway: tuple[str, dict[str, Any]] | None = None,
+    profile_gateway_binding: tuple[str, str | None] | None = None,
+    existing_changes: Mapping[Path, Any] | None = None,
+) -> dict[Path, bytes]:
+    """Plan atomic schema-10 config.json edits for admitted gateway and/or profile gateway binding."""
+    if admit_gateway is None and profile_gateway_binding is None:
+        return {}
+    path = config.config_path()
+    if path.parent != home:
+        path = home / "config.json"
+    agent_config._check_config_path_safe(path)
+    raw: bytes | None = None
+    if existing_changes and path in existing_changes and isinstance(existing_changes[path], (bytes, bytearray)):
+        raw = bytes(existing_changes[path])
+        document = protocol_json.loads(raw)
+    elif not config.config_file_missing(path):
+        raw = protocol_json.read_bytes(path, follow_symlinks=False)
+        document = protocol_json.loads(raw)
+    else:
+        document = {
+            "schema_version": config.LATEST_SCHEMA_VERSION,
+            "projects": {},
+            "skills_root": str(path.parent / "skills"),
+        }
+    if not isinstance(document, dict):
+        raise ProfileError("config_invalid", "config.json must be a JSON object")
+    previous = document.get("schema_version", 1)
+    document["schema_version"] = max(int(previous), config.LATEST_SCHEMA_VERSION)
+    network = document.setdefault("network", {})
+    if not isinstance(network, dict):
+        raise ProfileError("network_config_invalid", "config.json#network must be an object")
+    if admit_gateway is not None:
+        gw_id, gw_payload = admit_gateway
+        gateways = network.setdefault("gateways", {})
+        if not isinstance(gateways, dict):
+            raise ProfileError("network_config_invalid", "config.json#network.gateways must be an object")
+        gateways[gw_id] = dict(gw_payload)
+    if profile_gateway_binding is not None:
+        prof_name, bound_gw = profile_gateway_binding
+        bindings = network.setdefault("gateway_bindings", {})
+        if not isinstance(bindings, dict):
+            raise ProfileError("network_config_invalid", "config.json#network.gateway_bindings must be an object")
+        if bound_gw is None:
+            bindings.pop(prof_name, None)
+            if not bindings:
+                network.pop("gateway_bindings", None)
+        else:
+            bindings[prof_name] = bound_gw
+    if not network:
+        document.pop("network", None)
+    try:
+        config.parse_config(document, path)
+        config.validate_effective_config(document, path, quiet=True)
+    except config.ConfigError as exc:
+        from .exit_codes import extract_error_code
+
+        code = extract_error_code(exc) or "config_invalid"
+        raise ProfileError(code, str(exc)) from exc
+    changes: dict[Path, bytes] = {path: (json.dumps(document, sort_keys=True, indent=2) + "\n").encode("utf-8")}
+    if raw is not None and previous == 1:
+        backup = path.with_name(path.name + ".schema-1.bak")
+        if not config.config_file_missing(backup):
+            if protocol_json.read_bytes(backup, follow_symlinks=False) != raw:
+                raise ProfileError("config_backup_conflict")
+        else:
+            changes[backup] = raw
+    return changes
+
+
+def _resolve_profile_source(
+    home: Path,
+    cfg: config.GlobalConfig,
+    raw_source: str,
+    req: dict[str, Any],
+) -> tuple[dict[str, Any], Any]:
+    """Resolve a profile source (``<catalog>/<profile>``, Git URL, or local path)."""
+    from . import catalog
+
+    if catalog.looks_like_catalog_ref(raw_source, cfg):
+        resolved = catalog.resolve_catalog_entry(cfg, home, raw_source, kind="profile")
+        assert isinstance(resolved.entry, catalog.CatalogProfileEntry)
+        src = resolved.entry.to_profile_declaration(resolved.catalog_tree_root)
+        if req:
+            if "path" in src:
+                raise ProfileError("profile_install_ref_conflict")
+            if {"range", "tag", "revision"} & req.keys():
+                for ref_key in ("range", "tag", "revision", "branch"):
+                    src.pop(ref_key, None)
+            src.update(req)
+        return src, resolved
+    return declaration(raw_source, req), None
+
+
+def _resolve_overlay_row(
+    home: Path,
+    cfg: config.GlobalConfig,
+    args: argparse.Namespace,
+    *,
+    is_add: bool,
+) -> tuple[str, dict[str, Any]]:
+    """Resolve an overlay source (``<catalog>/<overlay>``, Git URL, or local path)."""
+    from . import catalog
+
+    raw_source = args.source
+    if catalog.looks_like_catalog_ref(raw_source, cfg):
+        resolved = catalog.resolve_catalog_entry(cfg, home, raw_source, kind="overlay")
+        assert isinstance(resolved.entry, catalog.CatalogOverlayEntry)
+        decl = resolved.entry.to_overlay_declaration(resolved.catalog_tree_root)
+        source = str(decl["source"])
+        if not is_add:
+            return source, {"source": source}
+        row = dict(decl)
+        cli_refs = {k: getattr(args, k) for k in ("revision", "tag", "range") if getattr(args, k, None) is not None}
+        if cli_refs:
+            if Path(source).is_absolute():
+                raise ProfileError("profile_install_ref_conflict")
+            for ref_key in ("revision", "tag", "range", "branch"):
+                row.pop(ref_key, None)
+            row.update(cli_refs)
+        if getattr(args, "directory", None) is not None:
+            row["directory"] = args.directory
+        if getattr(args, "weight", None) is not None:
+            row["weight"] = args.weight
+        return source, row
+
+    source = raw_source
+    if Path(source).is_absolute() or source.startswith(("./", "../")):
+        source = str(Path(source).absolute())
+    row = {
+        "source": source,
+        **{
+            k: getattr(args, k)
+            for k in ("weight", "revision", "tag", "range", "directory")
+            if getattr(args, k, None) is not None
+        },
+    }
+    return source, row
+
+
+def _effective_slot_requirement(
+    root_manifest: Mapping[str, Any],
+    resolved_cat: Any,
+) -> tuple[str | None, str, Any]:
+    """Compute effective ``(gateway_slot, gateway_mode, candidate_template)`` for a profile."""
+    from . import catalog
+
+    manifest_slot, manifest_mode = _manifest_gateway_spec(root_manifest)
+    cat_slot: str | None = None
+    cat_mode: str | None = None
+    cat_tpl_name: str | None = None
+    if resolved_cat is not None and isinstance(resolved_cat.entry, catalog.CatalogProfileEntry):
+        cat_slot = resolved_cat.entry.gateway_slot
+        cat_mode = resolved_cat.entry.gateway_mode
+        cat_tpl_name = resolved_cat.entry.gateway_template
+
+    if manifest_slot is not None and cat_slot is not None and manifest_slot != cat_slot:
+        raise ProfileError(
+            "gateway_slot_incompatible",
+            f"profile manifest gateway_slot {manifest_slot!r} conflicts with catalog gateway_slot {cat_slot!r}",
+        )
+    slot = manifest_slot or cat_slot
+    if slot is None:
+        return None, "required", None
+
+    # Monotonic: if either side declares "required" (or omits mode), effective mode is "required".
+    if manifest_mode == "required" or cat_mode == "required" or (manifest_mode is None and cat_mode is None):
+        mode = "required"
+    else:
+        mode = "optional"
+
+    template = None
+    if resolved_cat is not None:
+        tpl_key = cat_tpl_name or slot
+        template = resolved_cat.manifest.gateway_templates.get(tpl_key)
+    return slot, mode, template
+
+
+def _reverify_slot_under_lock(
+    home: Path,
+    cfg: config.GlobalConfig,
+    resolution: Any,
+    *,
+    catalog_id: str,
+    profile_name: str,
+    slot: str,
+    gateway_mode: str,
+    template: Any,
+    bind_gateways: Mapping[str, str],
+    confirm_digest: str | None,
+) -> tuple[Any, tuple[str, dict[str, Any]] | None, dict[Path, bytes]]:
+    """Re-verify live System Policy and template digest under ``ManagerHomeLock`` before atomic commit."""
+    from . import catalog
+
+    effective_confirm = (
+        resolution.template_digest
+        if resolution.source_kind in {"catalog_template", "operator_alias"} and resolution.template_digest is not None
+        else confirm_digest
+    )
+    rechecked_res = catalog.resolve_gateway_slot(
+        cfg,
+        home,
+        catalog_id=catalog_id,
+        profile_name=profile_name,
+        slot=slot,
+        gateway_mode=gateway_mode,
+        template=template,
+        bind_gateways=bind_gateways,
+        confirm_gateway_digest=effective_confirm,
+        non_interactive=True,
+        dry_run=False,
+        commit=False,
+        lock_held=True,
+    )
+    admit_gateway: tuple[str, dict[str, Any]] | None = None
+    extra_changes: dict[Path, bytes] = {}
+
+    if rechecked_res.source_kind == "catalog_template" and rechecked_res.bound and rechecked_res.gateway_id is not None:
+        from . import gateway_config
+
+        sys_net, sys_locks, _ = catalog._read_live_system_policy()
+        if catalog._is_route_locked_direct(cfg, sys_net, sys_locks):
+            raise catalog.CatalogError(
+                "policy_widening_forbidden",
+                "network.route became system-locked to 'direct' before template commit",
+            )
+        profiles_map, aliases_map = gateway_config.load_gateways_from_config(cfg)
+        live_locked, _ = catalog._system_locked_gateway_info(cfg, sys_net, sys_locks, profiles_map, aliases_map)
+        if live_locked is not None:
+            raise catalog.CatalogError(
+                "policy_widening_forbidden",
+                f"gateway policy became system-locked ({live_locked.id!r}) before template commit",
+            )
+        live_allowed = catalog._effective_allowed_gateway_origins(cfg, sys_net)
+        records = catalog.load_catalog_records(cfg)
+        if catalog_id not in {"_direct", "_local"}:
+            if catalog_id not in records:
+                raise catalog.CatalogError(
+                    "catalog_unknown",
+                    f"catalog {catalog_id!r} was removed before gateway template commit",
+                )
+            if rechecked_res.pending_template is None or rechecked_res.template_digest is None:
+                raise catalog.CatalogError(
+                    "gateway_template_drift",
+                    f"gateway template metadata missing before commit for catalog {catalog_id!r}",
+                )
+            reverified = catalog.reverify_gateway_template_under_lock(
+                home,
+                catalog_id,
+                rechecked_res.pending_template.name,
+                rechecked_res.template_digest,
+                posture=cfg.security_posture,
+                allowed_origins=live_allowed,
+            )
+            admit_payload = reverified.to_admitted_gateway_dict(rechecked_res.gateway_id)
+        else:
+            assert rechecked_res.admitted_gateway_payload is not None
+            admit_payload = dict(rechecked_res.admitted_gateway_payload)
+        admit_gateway = (rechecked_res.gateway_id, admit_payload)
+
+    if rechecked_res.receipt is not None and rechecked_res.source_kind in {
+        "operator_bind",
+        "operator_alias",
+        "catalog_template",
+    }:
+        extra_changes.update(catalog.plan_catalog_binding_write(home, rechecked_res.receipt))
+
+    return rechecked_res, admit_gateway, extra_changes
+
+
+def _check_update_live_gateway_policy(
+    home: Path,
+    cfg: config.GlobalConfig,
+    old_reg: Mapping[str, Any],
+    root_manifest: Mapping[str, Any],
+    profile_name: str,
+) -> None:
+    """Ensure live System Policy lock & allowed origins still permit an updated profile's slot."""
+    slot, mode = _manifest_gateway_spec(root_manifest)
+    if slot is None and isinstance(old_reg.get("gateway_slot"), str):
+        slot = str(old_reg["gateway_slot"])
+        mode = str(old_reg.get("gateway_mode", "required"))
+    if slot is None:
+        return
+    from . import catalog, gateway_config
+
+    cat_id = str(old_reg.get("catalog") or "_direct")
+    sys_net, sys_locks, _ = catalog._read_live_system_policy()
+    if catalog._is_route_locked_direct(cfg, sys_net, sys_locks):
+        if mode == "required" or catalog.get_catalog_binding(home, cat_id, profile_name, slot) is not None:
+            raise catalog.CatalogError(
+                "gateway_slot_incompatible",
+                f"system-locked network.route='direct' is incompatible with gateway slot {slot!r}",
+            )
+        return
+    profiles_map, aliases_map = gateway_config.load_gateways_from_config(cfg)
+    allowed_origins = catalog._effective_allowed_gateway_origins(cfg, sys_net)
+    locked_gw, sys_locked_aliases = catalog._system_locked_gateway_info(
+        cfg, sys_net, sys_locks, profiles_map, aliases_map
+    )
+    if locked_gw is not None:
+        compatible = locked_gw.id == slot or slot in sys_locked_aliases
+        if not compatible and (mode == "required" or catalog.get_catalog_binding(home, cat_id, profile_name, slot) is not None):
+            raise catalog.CatalogError(
+                "gateway_slot_incompatible",
+                f"system-locked gateway {locked_gw.id!r} is incompatible with slot {slot!r}",
+            )
+        if compatible:
+            catalog._assert_profile_origins_allowed(locked_gw, allowed_origins, context=f"gateway.{locked_gw.id}")
+        return
+    bound_gw_id = old_reg.get("gateway") or cfg.network.gateway_bindings.get(profile_name)
+    if isinstance(bound_gw_id, str) and bound_gw_id in profiles_map:
+        catalog._assert_profile_origins_allowed(
+            profiles_map[bound_gw_id],
+            allowed_origins,
+            context=f"gateway.{bound_gw_id}",
+        )
+
+
+@dataclass
+class _PreLockConsent:
+    """Snapshot of pre-lock identity and gateway consent to re-verify under ManagerHomeLock."""
+
+    profile_name: str | None
+    manifest_digest: str | None
+    slot: str | None
+    slot_mode: str | None
+    catalog_id: str
+    resolved_cat: Any
+    pre_slot_res: Any
+    bind_gateways: Mapping[str, str]
+    confirm_digest: str | None
+    final_slot_res: Any = None
+
+
+def _manifest_digest_for_pkg(pkg: Package) -> str:
+    raw = pkg.files.get("agent-context.json")
+    if raw is not None:
+        return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(protocol_json.canonical_bytes(pkg.manifest)).hexdigest()
+
+
+def _preflight_binding_source(
+    source: str,
+    alias: str | None,
+    envs: list[str],
+    binding_id: str | None,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Validate workspace-trust binding preconditions and read minimal manifest metadata pre-lock."""
+    from .agent_env_adapters import ADAPTERS
+    from .agent_env_bind import _check_local_path
+    from .agent_env_trust import _repository, checked_directory
+
+    if not envs:
+        if binding_id:
+            raise ValueError("workspace_trust_environment_unsupported")
+        return (ident(alias) if alias and is_valid_identifier(alias) else None), None, None, None
+    if any(env not in ADAPTERS for env in envs) or len(set(envs)) != len(envs):
+        raise ValueError("workspace_trust_environment_unsupported")
+    src = Path(source)
+    _check_local_path(src)
+    if str(src) != source:
+        raise ValueError("workspace_trust_path_invalid")
+    if binding_id and not is_valid_identifier(binding_id):
+        raise ValueError("workspace_trust_binding_invalid")
+
+    if sys.platform == "win32":
+        return (ident(alias) if alias and is_valid_identifier(alias) else None), None, None, None
+
+    with contextlib.ExitStack() as stack:
+        try:
+            srcfd = stack.enter_context(checked_directory(src))
+        except FileNotFoundError as exc:
+            raise ValueError("workspace_trust_path_missing") from exc
+        except OSError as exc:
+            raise ValueError("workspace_trust_path_invalid") from exc
+        repo = _repository(srcfd, src)
+        if repo is None:
+            raise ValueError("workspace_trust_repository_required")
+        repo_root = Path(repo["root"])
+        _check_local_path(repo_root)
+        if not src.is_relative_to(repo_root):
+            raise ValueError("workspace_trust_repository_unverifiable")
+        rootfd = stack.enter_context(checked_directory(repo_root))
+        if _repository(rootfd, repo_root) != repo:
+            raise ValueError("workspace_trust_repository_unverifiable")
+
+        pre_name: str | None = ident(alias) if alias and is_valid_identifier(alias) else None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open("agent-context.json", flags, dir_fd=srcfd)
+        except OSError:
+            return pre_name, None, None, None
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return pre_name, None, None, None
+            content = protocol_json._read_bounded(handle, 1048576)
+        if len(content) > 1048576:
+            return pre_name, None, None, None
+        try:
+            raw_doc = protocol_json.loads(content)
+        except (ValueError, protocol_json.ProtocolJSONError):
+            return pre_name, None, None, None
+        if not isinstance(raw_doc, dict):
+            return pre_name, None, None, None
+        manifest_digest = hashlib.sha256(content).hexdigest()
+        if pre_name is None:
+            raw_name = raw_doc.get("name")
+            if isinstance(raw_name, str) and is_valid_identifier(raw_name):
+                pre_name = ident(raw_name)
+        slot, slot_mode = _manifest_gateway_spec(raw_doc)
+        return pre_name, manifest_digest, slot, slot_mode
+
+
 def _resolve_and_finalize_lock(
     home: Path,
     cfg: config.GlobalConfig,
@@ -373,6 +1011,7 @@ def _resolve_and_finalize_lock(
         raise ProfileError("profile_audit_blocked", str(exc)) from exc
     for notice in notices:
         print(notice, file=sys.stderr)
+    _validate_overlay_gateway_boundaries(packages, lock["root"])
     from .agent_profiles_skills import derive, hash_value
     plan, _ = derive(home, packages)
     if plan:
@@ -384,13 +1023,71 @@ def _resolve_and_finalize_lock(
     return packages, lock, plan
 
 
-def _publish(home: Path, cfg: config.GlobalConfig, source: dict[str, Any], alias: str | None,
-             overlays: list[dict[str, Any]] | None, *, held: ManagerHomeLock, extra: dict[Path, bytes] | None = None, imported: bool = False, confirm: bool = False, updating: bool = False) -> str:
+def _publish(
+    home: Path,
+    cfg: config.GlobalConfig,
+    source: dict[str, Any],
+    alias: str | None,
+    overlays: list[dict[str, Any]] | None,
+    *,
+    held: ManagerHomeLock,
+    extra: dict[Path, Any] | None = None,
+    imported: bool = False,
+    confirm: bool = False,
+    updating: bool = False,
+    catalog_id: str | None = None,
+    gateway_slot: str | None = None,
+    gateway_mode: str | None = None,
+    bound_gateway: str | None = None,
+    admit_gateway: tuple[str, dict[str, Any]] | None = None,
+    apply_recommended_launch_params: bool = False,
+    slot_consent: _PreLockConsent | None = None,
+    extra_atomic_changes: Mapping[Path, Any] | None = None,
+) -> str:
     packages, lock, plan = _resolve_and_finalize_lock(home, cfg, source, overlays, updating=updating)
+    root_pkg = next(p for p in packages if p.member["kind"] == "context" and p.member["name"] == lock["root"])
     name = ident(alias or lock["root"])
     from .agent_env_bind import BindingEdits
     if isinstance(extra, BindingEdits) and extra.profile != name:
         raise ProfileError("workspace_trust_binding_conflict")
+    if slot_consent is not None:
+        locked_digest = _manifest_digest_for_pkg(root_pkg)
+        locked_slot, locked_mode, locked_tpl = _effective_slot_requirement(
+            root_pkg.manifest, slot_consent.resolved_cat
+        )
+        if slot_consent.profile_name is not None and name != slot_consent.profile_name:
+            raise ProfileError("workspace_trust_binding_conflict")
+        if slot_consent.manifest_digest is not None and locked_digest != slot_consent.manifest_digest:
+            raise ProfileError("workspace_trust_binding_conflict")
+        if locked_slot != slot_consent.slot or (
+            locked_slot is not None and locked_mode != (slot_consent.slot_mode or "required")
+        ):
+            raise ProfileError("workspace_trust_binding_conflict")
+        if locked_slot is not None and slot_consent.pre_slot_res is not None:
+            final_slot_res, reverify_admit, reverify_atomic = _reverify_slot_under_lock(
+                home,
+                cfg,
+                slot_consent.pre_slot_res,
+                catalog_id=slot_consent.catalog_id,
+                profile_name=name,
+                slot=locked_slot,
+                gateway_mode=locked_mode,
+                template=locked_tpl,
+                bind_gateways=slot_consent.bind_gateways,
+                confirm_digest=slot_consent.confirm_digest,
+            )
+            slot_consent.final_slot_res = final_slot_res
+            gateway_slot = locked_slot
+            gateway_mode = locked_mode
+            bound_gateway = (
+                final_slot_res.gateway_id
+                if final_slot_res.bound and final_slot_res.gateway_id is not None
+                else None
+            )
+            admit_gateway = reverify_admit
+            merged_atomic: dict[Path, Any] = dict(extra_atomic_changes or {})
+            merged_atomic.update(reverify_atomic)
+            extra_atomic_changes = merged_atomic
     if overlays is None:
         overlays = cfg.environments.get("overlays", {}).get(name, [])
     regs, store, locks = _locations(home, create=True)
@@ -409,6 +1106,19 @@ def _publish(home: Path, cfg: config.GlobalConfig, source: dict[str, Any], alias
         if old["source"] != source:
             raise ProfileError("profile_name_taken")
         ensure_profile_idle(home, name)
+        if updating:
+            old_root_entry = next(
+                r for r in old["entries"] if r["kind"] == "context" and r["name"] == before["lock"]["root"]
+            )
+            old_root_member = next(
+                m for m in before["lock"]["members"] if m["kind"] == "context" and m["name"] == before["lock"]["root"]
+            )
+            old_root_files, old_root_dirs = scan(store / old_root_entry["digest"])
+            old_root_manifest = read_manifest(
+                "context", old_root_files, old_root_dirs, path="state_sha256" in old_root_member
+            )
+            _check_gateway_slot_update_immutability(old_root_manifest, root_pkg.manifest)
+            _check_update_live_gateway_policy(home, cfg, old, root_pkg.manifest, name)
         inspect_delta(old, before["lock"], packages, store, confirm=confirm)
     entries = []
     for p in packages:
@@ -470,25 +1180,73 @@ def _publish(home: Path, cfg: config.GlobalConfig, source: dict[str, Any], alias
             raise ProfileError("profile_command_root_invalid")
         if commands:
             verify(home,name,sha,commands,full=True,expected=expected_exports)
-    value = {"name": name, "source": source, "overlays": overlays, "imported": imported or bool(old and old["imported"]), "lock": sha, "entries": entries}
+    value: dict[str, Any] = {
+        "name": name,
+        "source": source,
+        "overlays": overlays,
+        "imported": imported or bool(old and old["imported"]),
+        "lock": sha,
+        "entries": entries,
+    }
     if commands:
         value["command_fragment"] = commands
     if old and old["lock"] != sha:
         value["previous"] = old["lock"]
     elif old and old.get("previous"):
         value["previous"] = old["previous"]
+    root_slot, root_mode = _manifest_gateway_spec(root_pkg.manifest)
+    if gateway_slot is not None:
+        root_slot = gateway_slot
+        root_mode = gateway_mode or root_mode or "required"
+    elif root_slot is None and old and old.get("gateway_slot"):
+        root_slot = str(old["gateway_slot"])
+        root_mode = str(old.get("gateway_mode", "required"))
+    if root_slot is not None:
+        value["gateway_slot"] = root_slot
+        assert root_mode is not None
+        value["gateway_mode"] = root_mode
+    effective_gateway = bound_gateway if bound_gateway is not None else (old.get("gateway") if old else None)
+    if root_slot is not None and root_mode == "required" and not (isinstance(effective_gateway, str) and effective_gateway):
+        raise ProfileError(
+            "gateway_slot_unbound",
+            f"required gateway slot {root_slot!r} is unbound",
+        )
+    if isinstance(effective_gateway, str) and effective_gateway:
+        value["gateway"] = effective_gateway
+    effective_catalog = catalog_id if catalog_id is not None else (old.get("catalog") if old else None)
+    if isinstance(effective_catalog, str) and effective_catalog:
+        value["catalog"] = effective_catalog
     if retained:
-        if {k: v for k,v in value.items() if k != "previous"} != {k: v for k,v in retained.items() if k != "previous"}:
+        ignored = {"previous", "gateway"}
+        if {k: v for k, v in value.items() if k not in ignored} != {k: v for k, v in retained.items() if k not in ignored}:
             raise ProfileError("profile_generation_conflict")
     else:
         save(history / sha, value)
     from .agent_env import publish_activation
     changes: dict[Path, Any] = dict(extra or {})
+    if extra_atomic_changes:
+        changes.update(extra_atomic_changes)
+    if admit_gateway is not None or (bound_gateway is not None and not updating):
+        changes.update(
+            _plan_config_network_edits(
+                home,
+                admit_gateway=admit_gateway,
+                profile_gateway_binding=(name, bound_gateway) if bound_gateway is not None and not updating else None,
+                existing_changes=changes,
+            )
+        )
+    recommended = root_pkg.manifest.get("recommended_launch_params")
+    if apply_recommended_launch_params and isinstance(recommended, Mapping) and recommended and not updating:
+        changes.update(_plan_recommended_launch_params_apply(home, cfg, name, recommended))
     if value != old:
         changes[regs / (name + ".json")] = protocol_json.canonical_bytes(value)
     if isinstance(extra, BindingEdits):
         extra.recheck()
     publish_activation(home, [], held, changes, binding_grant=isinstance(extra, BindingEdits) and bool(extra))
+    if not updating and isinstance(recommended, Mapping) and recommended and not apply_recommended_launch_params:
+        rendered = _format_recommended_launch_params(name, recommended)
+        if rendered:
+            print(rendered, file=sys.stderr)
     return name
 
 
@@ -634,20 +1392,24 @@ def _profile_status_rows(home: Path, selected: str | None) -> list[dict[str, Any
                 raise ProfileError("environment_store_untrusted")
             retained = ["sha256:" + pin for pin in pins]
         previous = meta.get("previous")
-        rows.append(
-            {
-                "name": name,
-                "pin": view["pin"],
-                "previous": ("sha256:" + previous) if isinstance(previous, str) else None,
-                "retained_generations": retained,
-                "current": knobs.get("current_profile") == name,
-                "scopes": sorted(k for k, v in scoped.items() if v == name),
-                "source": meta["source"],
-                "overlays": meta["overlays"],
-                "members": view["members"],
-                "has_commands": bool(view.get("command_fragment")),
-            }
-        )
+        row_data: dict[str, Any] = {
+            "name": name,
+            "pin": view["pin"],
+            "previous": ("sha256:" + previous) if isinstance(previous, str) else None,
+            "retained_generations": retained,
+            "current": knobs.get("current_profile") == name,
+            "scopes": sorted(k for k, v in scoped.items() if v == name),
+            "source": meta["source"],
+            "overlays": meta["overlays"],
+            "members": view["members"],
+            "has_commands": bool(view.get("command_fragment")),
+        }
+        if "gateway" in view:
+            row_data["gateway"] = view["gateway"]
+        if "gateway_slot" in view:
+            row_data["gateway_slot"] = view["gateway_slot"]
+            row_data["gateway_mode"] = view.get("gateway_mode", "required")
+        rows.append(row_data)
     return rows
 
 
@@ -665,6 +1427,10 @@ def _render_profile_status_text(rows: list[dict[str, Any]]) -> str:
         lines.append(f"{terminal_text(row['name'])}: {row['pin'][:19]}{terminal_text(suffix)}")
         if row["previous"]:
             lines.append(f"  previous: {row['previous'][:19]}")
+        if row.get("gateway"):
+            lines.append(f"  gateway: {terminal_text(row['gateway'])}")
+        elif row.get("gateway_slot"):
+            lines.append(f"  gateway_slot: {terminal_text(row['gateway_slot'])} ({terminal_text(row.get('gateway_mode', 'required'))})")
         lines.append(f"  generations: {len(row['retained_generations'])}")
         lines.append(f"  members: {len(row['members'])}")
     return "\n".join(lines)
@@ -673,11 +1439,14 @@ def _render_profile_status_text(rows: list[dict[str, Any]]) -> str:
 def _dry_run_install(home: Path, cfg: config.GlobalConfig, args: argparse.Namespace) -> int:
     if args.use:
         _scope(cfg, None)
+    bind_gateways = _parse_bind_gateway_args(getattr(args, "bind_gateway", []))
+    confirm_digest = _validate_confirm_gateway_digest(getattr(args, "confirm_gateway_digest", None))
     req = {k: getattr(args, k) for k in ("range", "tag", "revision", "directory") if getattr(args, k)}
-    src = declaration(args.source, req)
+    src, resolved_cat = _resolve_profile_source(home, cfg, args.source, req)
     overlay_map = dict(cfg.environments.get("overlays", {}))
     overlays = overlay_map.get(args.alias, []) if args.alias else None
     packages, lock, _ = _resolve_and_finalize_lock(home, cfg, src, overlays, updating=False)
+    root_pkg = next(p for p in packages if p.member["kind"] == "context" and p.member["name"] == lock["root"])
     name = ident(args.alias or lock["root"])
     pin = "sha256:" + _pin(lock)
     try:
@@ -689,7 +1458,28 @@ def _dry_run_install(home: Path, cfg: config.GlobalConfig, args: argparse.Namesp
         existing = None
     if existing is not None and existing["source"] != src:
         raise ProfileError("profile_name_taken")
-    payload = {
+
+    slot, slot_mode, candidate_tpl = _effective_slot_requirement(root_pkg.manifest, resolved_cat)
+    slot_res = None
+    if slot is not None:
+        from . import catalog
+
+        slot_res = catalog.resolve_gateway_slot(
+            cfg,
+            home,
+            catalog_id=(resolved_cat.catalog if resolved_cat is not None else "_direct"),
+            profile_name=name,
+            slot=slot,
+            gateway_mode=slot_mode,
+            template=candidate_tpl,
+            bind_gateways=bind_gateways,
+            confirm_gateway_digest=confirm_digest,
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            dry_run=True,
+            commit=False,
+        )
+
+    payload: dict[str, Any] = {
         "dry_run": True,
         "action": "install",
         "name": name,
@@ -698,10 +1488,28 @@ def _dry_run_install(home: Path, cfg: config.GlobalConfig, args: argparse.Namesp
         "changed": existing is None or existing["lock"] != pin[7:],
         "members": len(packages),
     }
+    if resolved_cat is not None:
+        payload["catalog"] = resolved_cat.catalog
+    if slot is not None:
+        payload["gateway_slot"] = slot
+        payload["gateway_mode"] = slot_mode
+    if slot_res is not None:
+        payload["gateway_resolution"] = slot_res.to_dict()
+        if slot_res.gateway_id is not None:
+            payload["gateway"] = slot_res.gateway_id
+    recommended = root_pkg.manifest.get("recommended_launch_params")
+    if isinstance(recommended, Mapping) and recommended:
+        payload["recommended_launch_params"] = dict(recommended)
     if getattr(args, "json", False):
         print(json.dumps(payload, sort_keys=True))
     else:
         print(f"dry-run: install profile {terminal_text(name)} ({pin[:19]})")
+        if slot_res is not None and slot_res.diff_text:
+            print(slot_res.diff_text, file=sys.stderr)
+        if isinstance(recommended, Mapping) and recommended:
+            rendered = _format_recommended_launch_params(name, recommended)
+            if rendered:
+                print(rendered, file=sys.stderr)
     return 0
 
 
@@ -711,7 +1519,7 @@ def _dry_run_update(home: Path, cfg: config.GlobalConfig, args: argparse.Namespa
     knobs = cfg.environments
     overlay_map = dict(knobs.get("overlays", {}))
     try:
-        regs, _, _ = _locations(home)
+        regs, store, _ = _locations(home)
     except FileNotFoundError as exc:
         if args.all:
             if getattr(args, "json", False):
@@ -724,7 +1532,21 @@ def _dry_run_update(home: Path, cfg: config.GlobalConfig, args: argparse.Namespa
     plans: list[dict[str, Any]] = []
     for name in names:
         r = _registration(regs, name)
-        _, lock, _ = _resolve_and_finalize_lock(home, cfg, r["source"], overlay_map.get(name, []), updating=True)
+        before = load_profile(home, name, _reconciling=True)
+        packages, lock, _ = _resolve_and_finalize_lock(home, cfg, r["source"], overlay_map.get(name, []), updating=True)
+        root_pkg = next(p for p in packages if p.member["kind"] == "context" and p.member["name"] == lock["root"])
+        old_root_entry = next(
+            row for row in r["entries"] if row["kind"] == "context" and row["name"] == before["lock"]["root"]
+        )
+        old_root_member = next(
+            m for m in before["lock"]["members"] if m["kind"] == "context" and m["name"] == before["lock"]["root"]
+        )
+        old_root_files, old_root_dirs = scan(store / old_root_entry["digest"])
+        old_root_manifest = read_manifest(
+            "context", old_root_files, old_root_dirs, path="state_sha256" in old_root_member
+        )
+        _check_gateway_slot_update_immutability(old_root_manifest, root_pkg.manifest)
+        _check_update_live_gateway_policy(home, cfg, r, root_pkg.manifest, name)
         planned = _pin(lock)
         plans.append(
             {
@@ -841,6 +1663,270 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
         return 0
 
 
+def _install_with_binding(
+    home: Path,
+    args: argparse.Namespace,
+    bind_gateways: Mapping[str, str],
+    confirm_digest: str | None,
+    binding_envs: list[str],
+    binding_id: str | None,
+) -> int:
+    # Run workspace-trust preflight BEFORE any pre-lock source/graph/consent work so
+    # symlink, non-repository, remote, and unsupported-environment errors fail first.
+    pre_name, pre_manifest_digest, slot, raw_slot_mode = _preflight_binding_source(
+        getattr(args, "source", ""),
+        args.alias,
+        binding_envs,
+        binding_id,
+    )
+    slot_mode = raw_slot_mode or "required"
+    req = {k: getattr(args, k) for k in ("range", "tag", "revision", "directory") if getattr(args, k)}
+    pre_src: dict[str, Any] | None = None
+    pre_resolved_cat: Any = None
+    pre_slot_res = None
+    slot_catalog_id = "_direct"
+    if slot is not None:
+        pre_cfg = _load_config(home)
+        if args.use:
+            _scope(pre_cfg, None)
+        pre_src, pre_resolved_cat = _resolve_profile_source(home, pre_cfg, args.source, req)
+        if pre_name is not None:
+            # Fail fast on name collision before prompting operator for gateway admission consent.
+            try:
+                pre_regs, _, _ = _locations(home)
+                pre_old = _registration(pre_regs, pre_name)
+            except (FileNotFoundError, ProfileError) as exc:
+                if isinstance(exc, ProfileError) and exc.code != "profile_unknown":
+                    raise
+                pre_old = None
+            if pre_old is not None and pre_old["source"] != pre_src:
+                raise ProfileError("profile_name_taken")
+        slot_catalog_id = pre_resolved_cat.catalog if pre_resolved_cat is not None else "_direct"
+        candidate_tpl = None
+        if pre_resolved_cat is not None:
+            candidate_tpl = pre_resolved_cat.manifest.gateway_templates.get(slot)
+        from . import catalog
+
+        pre_slot_res = catalog.resolve_gateway_slot(
+            pre_cfg,
+            home,
+            catalog_id=slot_catalog_id,
+            profile_name=pre_name or ident(args.alias or "profile"),
+            slot=slot,
+            gateway_mode=slot_mode,
+            template=candidate_tpl,
+            bind_gateways=bind_gateways,
+            confirm_gateway_digest=confirm_digest,
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            dry_run=False,
+            commit=False,
+            lock_held=False,
+        )
+
+    with ManagerHomeLock(home) as lock:
+        from .transactions import TransactionEngine
+        TransactionEngine(home).require_recovered(lock)
+        cfg = _load_config(home)
+        if args.use:
+            _scope(cfg, None)
+        src, resolved_cat = _resolve_profile_source(home, cfg, args.source, req)
+        if pre_src is not None and src != pre_src:
+            raise ProfileError("workspace_trust_binding_conflict")
+        overlay_map = dict(cfg.environments.get("overlays", {}))
+        overlays = overlay_map.get(args.alias, []) if args.alias else None
+        consent = _PreLockConsent(
+            profile_name=pre_name,
+            manifest_digest=pre_manifest_digest,
+            slot=slot,
+            slot_mode=(slot_mode if slot is not None else None),
+            catalog_id=(resolved_cat.catalog if resolved_cat is not None else slot_catalog_id),
+            resolved_cat=resolved_cat,
+            pre_slot_res=pre_slot_res,
+            bind_gateways=bind_gateways,
+            confirm_digest=confirm_digest,
+            final_slot_res=pre_slot_res,
+        )
+        from .agent_env_bind import binding
+        with binding(home, getattr(args, "source", ""), args.alias, binding_envs, binding_id) as grants:
+            name = _publish(
+                home,
+                cfg,
+                src,
+                args.alias,
+                overlays,
+                held=lock,
+                extra=grants,
+                imported=False,
+                confirm=getattr(args, "confirm_system_delta", False),
+                catalog_id=(resolved_cat.catalog if resolved_cat is not None else None),
+                gateway_slot=slot,
+                gateway_mode=(slot_mode if slot is not None else None),
+                apply_recommended_launch_params=bool(
+                    getattr(args, "apply_recommended_launch_params", False)
+                ),
+                slot_consent=consent,
+            )
+        final_slot_res = consent.final_slot_res
+        if args.use:
+            _activate(home, name, _load_config(home), None, lock, takeover=args.takeover)
+        if getattr(args, "json", False):
+            loaded = load_profile(home, name)
+            out_payload: dict[str, Any] = {"name": name, "pin": loaded["pin"], "action": "installed"}
+            if resolved_cat is not None:
+                out_payload["catalog"] = resolved_cat.catalog
+            if "gateway" in loaded:
+                out_payload["gateway"] = loaded["gateway"]
+            if slot is not None:
+                out_payload["gateway_slot"] = slot
+                out_payload["gateway_mode"] = slot_mode
+            if final_slot_res is not None:
+                out_payload["gateway_resolution"] = final_slot_res.to_dict()
+            if "recommended_launch_params" in loaded:
+                out_payload["recommended_launch_params"] = loaded["recommended_launch_params"]
+            print(json.dumps(out_payload, sort_keys=True))
+        else:
+            if (
+                final_slot_res is not None
+                and final_slot_res.source_kind in {"catalog_template", "operator_alias"}
+                and confirm_digest is not None
+                and final_slot_res.diff_text
+            ):
+                print(final_slot_res.diff_text, file=sys.stderr)
+            print(name)
+        return 0
+
+
+def _install_command(
+    home: Path,
+    args: argparse.Namespace,
+    bind_gateways: Mapping[str, str],
+    confirm_digest: str | None,
+) -> int:
+    binding_envs = list(getattr(args, "binding_envs", []))
+    binding_id = getattr(args, "binding_id", None)
+    if binding_envs or binding_id:
+        return _install_with_binding(home, args, bind_gateways, confirm_digest, binding_envs, binding_id)
+
+    pre_cfg = _load_config(home)
+    if args.use:
+        _scope(pre_cfg, None)
+    req = {k: getattr(args, k) for k in ("range", "tag", "revision", "directory") if getattr(args, k)}
+    pre_src, resolved_cat = _resolve_profile_source(home, pre_cfg, args.source, req)
+    pre_overlay_map = dict(pre_cfg.environments.get("overlays", {}))
+    pre_overlays = pre_overlay_map.get(args.alias, []) if args.alias else None
+    pre_packages, pre_lock, pre_plan = _resolve_and_finalize_lock(
+        home, pre_cfg, pre_src, pre_overlays, updating=False
+    )
+    pre_root = next(
+        p for p in pre_packages if p.member["kind"] == "context" and p.member["name"] == pre_lock["root"]
+    )
+    pre_name = ident(args.alias or pre_lock["root"])
+    pre_manifest_digest = _manifest_digest_for_pkg(pre_root)
+    # Fail fast on name collision before prompting operator for gateway admission consent.
+    try:
+        pre_regs, _, _ = _locations(home)
+        pre_old = _registration(pre_regs, pre_name)
+    except (FileNotFoundError, ProfileError) as exc:
+        if isinstance(exc, ProfileError) and exc.code != "profile_unknown":
+            raise
+        pre_old = None
+    if pre_old is not None and pre_old["source"] != pre_src:
+        raise ProfileError("profile_name_taken")
+
+    slot, slot_mode, candidate_tpl = _effective_slot_requirement(pre_root.manifest, resolved_cat)
+    slot_catalog_id = resolved_cat.catalog if resolved_cat is not None else "_direct"
+    pre_slot_res = None
+    if slot is not None:
+        from . import catalog
+
+        pre_slot_res = catalog.resolve_gateway_slot(
+            pre_cfg,
+            home,
+            catalog_id=slot_catalog_id,
+            profile_name=pre_name,
+            slot=slot,
+            gateway_mode=slot_mode,
+            template=candidate_tpl,
+            bind_gateways=bind_gateways,
+            confirm_gateway_digest=confirm_digest,
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            dry_run=False,
+            commit=False,
+            lock_held=False,
+        )
+
+    with ManagerHomeLock(home) as lock:
+        from .transactions import TransactionEngine
+        TransactionEngine(home).require_recovered(lock)
+        cfg = _load_config(home)
+        if args.use:
+            _scope(cfg, None)
+        src, locked_resolved_cat = _resolve_profile_source(home, cfg, args.source, req)
+        if src != pre_src:
+            raise ProfileError("workspace_trust_binding_conflict")
+        overlay_map = dict(cfg.environments.get("overlays", {}))
+        overlays = overlay_map.get(args.alias, []) if args.alias else None
+        consent = _PreLockConsent(
+            profile_name=pre_name,
+            manifest_digest=pre_manifest_digest,
+            slot=slot,
+            slot_mode=(slot_mode if slot is not None else None),
+            catalog_id=(locked_resolved_cat.catalog if locked_resolved_cat is not None else slot_catalog_id),
+            resolved_cat=locked_resolved_cat,
+            pre_slot_res=pre_slot_res,
+            bind_gateways=bind_gateways,
+            confirm_digest=confirm_digest,
+            final_slot_res=pre_slot_res,
+        )
+        name = _publish(
+            home,
+            cfg,
+            src,
+            args.alias,
+            overlays,
+            held=lock,
+            extra={},
+            imported=False,
+            confirm=getattr(args, "confirm_system_delta", False),
+            catalog_id=(locked_resolved_cat.catalog if locked_resolved_cat is not None else None),
+            gateway_slot=slot,
+            gateway_mode=(slot_mode if slot is not None else None),
+            apply_recommended_launch_params=bool(
+                getattr(args, "apply_recommended_launch_params", False)
+            ),
+            slot_consent=consent,
+        )
+        final_slot_res = consent.final_slot_res
+        resolved_cat = locked_resolved_cat
+        if args.use:
+            _activate(home, name, _load_config(home), None, lock, takeover=args.takeover)
+        if getattr(args, "json", False):
+            loaded = load_profile(home, name)
+            out_payload: dict[str, Any] = {"name": name, "pin": loaded["pin"], "action": "installed"}
+            if resolved_cat is not None:
+                out_payload["catalog"] = resolved_cat.catalog
+            if "gateway" in loaded:
+                out_payload["gateway"] = loaded["gateway"]
+            if slot is not None:
+                out_payload["gateway_slot"] = slot
+                out_payload["gateway_mode"] = slot_mode
+            if final_slot_res is not None:
+                out_payload["gateway_resolution"] = final_slot_res.to_dict()
+            if "recommended_launch_params" in loaded:
+                out_payload["recommended_launch_params"] = loaded["recommended_launch_params"]
+            print(json.dumps(out_payload, sort_keys=True))
+        else:
+            if (
+                final_slot_res is not None
+                and final_slot_res.source_kind in {"catalog_template", "operator_alias"}
+                and confirm_digest is not None
+                and final_slot_res.diff_text
+            ):
+                print(final_slot_res.diff_text, file=sys.stderr)
+            print(name)
+        return 0
+
+
 def command(args: argparse.Namespace) -> int:
     op = args.profile_action
     if op == "generations" and args.generation_action == "inspect-draft":
@@ -877,6 +1963,12 @@ def command(args: argparse.Namespace) -> int:
     if op in ("install", "import", "update"):
         from .agent_profiles_graph import require_profile_install_posture
         require_profile_install_posture(_load_config(home))
+    if op == "install":
+        bind_gateways = _parse_bind_gateway_args(getattr(args, "bind_gateway", []))
+        confirm_digest = _validate_confirm_gateway_digest(getattr(args, "confirm_gateway_digest", None))
+    else:
+        bind_gateways = {}
+        confirm_digest = None
     if op == "install" and getattr(args, "dry_run", False):
         return _dry_run_install(home, _load_config(home), args)
     if op == "update" and getattr(args, "dry_run", False):
@@ -951,6 +2043,9 @@ def command(args: argparse.Namespace) -> int:
                 child = subprocess.Popen([str(target), *argv[1:]], env=inherited, pass_fds=fds)
             result = child.wait()
         return 128 - result if result < 0 else result
+    if op == "install":
+        return _install_command(home, args, bind_gateways, confirm_digest)
+
     with ManagerHomeLock(home) as lock:
         from .transactions import TransactionEngine
         TransactionEngine(home).require_recovered(lock)
@@ -978,23 +2073,28 @@ def command(args: argparse.Namespace) -> int:
             else:
                 _activate(home, ident(args.name), cfg, args.env, lock, takeover=args.takeover)
             return 0
-        if op in ("install", "import"):
+        if op == "import":
             if args.use:
                 _scope(cfg, None)
-            if op == "install":
-                req = {k: getattr(args, k) for k in ("range", "tag", "revision", "directory") if getattr(args, k)}
-                src = declaration(args.source, req)
-            else:
-                args.alias = ident(args.alias or "imported")
-                src = _import(home, cfg, args.alias, args.allow_lossy)
+            args.alias = ident(args.alias or "imported")
+            src = _import(home, cfg, args.alias, args.allow_lossy)
             overlays = overlay_map.get(args.alias, []) if args.alias else None
             from .agent_env_bind import binding
             with binding(home, getattr(args, "source", ""), args.alias, getattr(args, "binding_envs", []),
                          getattr(args, "binding_id", None)) as grants:
-                name = _publish(home, cfg, src, args.alias, overlays, held=lock, extra=grants,
-                                imported=op == "import", confirm=getattr(args, "confirm_system_delta", False))
+                name = _publish(
+                    home,
+                    cfg,
+                    src,
+                    args.alias,
+                    overlays,
+                    held=lock,
+                    extra=grants,
+                    imported=True,
+                    confirm=getattr(args, "confirm_system_delta", False),
+                )
             if args.use:
-                _activate(home, name, cfg, None, lock, takeover=args.takeover)
+                _activate(home, name, _load_config(home), None, lock, takeover=args.takeover)
             if getattr(args, "json", False):
                 print(json.dumps({"name": name, "pin": load_profile(home, name)["pin"], "action": "installed"}, sort_keys=True))
             else:
@@ -1040,17 +2140,14 @@ def command(args: argparse.Namespace) -> int:
                 return 0
             if "environments.overlays" in agent_config.system_locks() or not knobs.get("overlays_allowed", True):
                 raise ProfileError("environment_knob_locked")
-            source = args.source
-            if Path(source).is_absolute() or source.startswith(("./", "../")):
-                source = str(Path(source).absolute())
+            source, row = _resolve_overlay_row(home, cfg, args, is_add=(args.action == "add"))
             if args.action == "add":
-                row = {"source": source, **{k: getattr(args, k) for k in ("weight", "revision", "tag", "range", "directory") if getattr(args, k) is not None}}
                 if row not in rows:
                     rows.append(row)
-            elif not any(row["source"] == source for row in rows):
+            elif not any(existing_row["source"] == source for existing_row in rows):
                 raise ProfileError("environment_composition_invalid")
             else:
-                rows = [row for row in rows if row["source"] != source]
+                rows = [existing_row for existing_row in rows if existing_row["source"] != source]
             knob = agent_config.plan_knob("overlays", {**overlay_map, name: rows})
             _publish(home, cfg, r["source"], name, rows, held=lock, extra=knob)
             return 0
@@ -1065,10 +2162,20 @@ def command(args: argparse.Namespace) -> int:
                     raise ProfileError("profile_in_use")
             from .agent_env import publish_activation
             from .agent_env_bind import retire
+            from . import catalog
             changes: dict[Path, Any] = dict(retire(home, profile=name))
+            changes.update(catalog.plan_catalog_bindings_removal_for_profile(home, name))
             if name in overlay_map:
                 del overlay_map[name]
                 changes.update(agent_config.plan_knob("overlays", overlay_map))
+            if name in cfg.network.gateway_bindings:
+                changes.update(
+                    _plan_config_network_edits(
+                        home,
+                        profile_gateway_binding=(name, None),
+                        existing_changes=changes,
+                    )
+                )
             if not orphan:
                 changes[regs / (name + ".json")] = None
             if args.purge:
@@ -1107,7 +2214,7 @@ def register_profile(subparsers: Any) -> None:
         for flag in ("range", "tag", "revision"):
             group.add_argument("--" + flag)
         parser.add_argument("--directory")
-    p = commands.add_parser("install", help="Install a profile from a Git URL or local path")
+    p = commands.add_parser("install", help="Install a profile from a Git URL, catalog reference, or local path")
     p.add_argument("source")
     p.add_argument("--env", dest="binding_envs", action="append", default=[], help="Bind the exact local repository to this environment (repeatable)")
     p.add_argument("--binding-id", help="Idempotent local binding request identity")
@@ -1115,6 +2222,27 @@ def register_profile(subparsers: Any) -> None:
     p.add_argument("--use", action="store_true")
     p.add_argument("--takeover", action="store_true")
     p.add_argument("--confirm-system-delta", action="store_true")
+    p.add_argument(
+        "--bind-gateway",
+        dest="bind_gateway",
+        action="append",
+        default=[],
+        metavar="SLOT=GATEWAY",
+        help="Bind a profile gateway_slot to an existing local gateway (repeatable)",
+    )
+    p.add_argument(
+        "--confirm-gateway-digest",
+        dest="confirm_gateway_digest",
+        default=None,
+        metavar="DIGEST",
+        help="Confirm gateway template admission matching this sha256:<hex64> digest",
+    )
+    p.add_argument(
+        "--apply-recommended-launch-params",
+        dest="apply_recommended_launch_params",
+        action="store_true",
+        help="Opt in to writing validated non-privilege recommended_launch_params to launch-defaults.json",
+    )
     p.add_argument("--dry-run", action="store_true", help="Validate and plan installation without writing")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
     source_flags(p)

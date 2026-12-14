@@ -1,0 +1,644 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relux-works.github.io/curator-spec/schemas/network-gateway-v1/manager-config-v10.schema.json",
+  "title": "CocoaSkills manager configuration schema 10",
+  "description": "Schema 9 plus top-level network, catalogs, defaults, permissions, and per-project default_profile/default_harness/gateway/backend bindings.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "skills_root",
+    "projects"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 10,
+      "type": "integer"
+    },
+    "skills_root": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/skills_root"
+    },
+    "default_agents": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/default_agents"
+    },
+    "preferred_locale": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/preferred_locale"
+    },
+    "adapter_mode": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/adapter_mode"
+    },
+    "worktree_alias_pattern": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/worktree_alias_pattern"
+    },
+    "projects": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "../v1/common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/projectV10"
+      }
+    },
+    "allowed_sources": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/allowed_sources"
+    },
+    "audit": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/audit"
+    },
+    "audit_registries": {
+      "type": "array",
+      "items": {
+        "$ref": "../v1/manager-config-v3.schema.json#/$defs/registry"
+      }
+    },
+    "disable_builtin_registries": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/disable_builtin_registries"
+    },
+    "git": {
+      "$ref": "#/$defs/git"
+    },
+    "builds": {
+      "$ref": "#/$defs/builds"
+    },
+    "build_ssh": {
+      "$ref": "#/$defs/buildSsh"
+    },
+    "build_https": {
+      "$ref": "#/$defs/buildHttps"
+    },
+    "experimental": {
+      "$ref": "#/$defs/experimental"
+    },
+    "security_posture": {
+      "enum": [
+        "permissive",
+        "hardened"
+      ],
+      "default": "permissive"
+    },
+    "environments": {
+      "$ref": "#/$defs/environmentsV10"
+    },
+    "extensions": {
+      "$ref": "#/$defs/extensions"
+    },
+    "network": {
+      "$ref": "#/$defs/network"
+    },
+    "catalogs": {
+      "$ref": "#/$defs/catalogs"
+    },
+    "defaults": {
+      "$ref": "#/$defs/defaults"
+    },
+    "permissions": {
+      "$ref": "#/$defs/permissions"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "canonicalHarness": {
+      "enum": [
+        "claude_code",
+        "codex_cli",
+        "opencode",
+        "pi",
+        "muse",
+        "antigravity"
+      ]
+    },
+    "projectV10": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "agents": {
+          "$ref": "../v1/common.schema.json#/$defs/identifierSet"
+        },
+        "project_alias": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checkout_alias": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_profile": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_harness": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/canonicalHarness"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gateway": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backend": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^local:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$",
+              "maxLength": 134
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "network": {
+      "type": "object",
+      "properties": {
+        "route": {
+          "oneOf": [
+            {
+              "enum": [
+                "direct",
+                "gateway",
+                "proxy",
+                "auto"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gateway": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gateways": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "type": "object"
+          },
+          "default": {}
+        },
+        "allowed_gateway_origins": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          },
+          "uniqueItems": true,
+          "default": null
+        },
+        "sensitive_egress": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_local_models": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "allowed_model_fetchers": {
+          "type": "array",
+          "items": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          },
+          "uniqueItems": true,
+          "default": [
+            "https",
+            "huggingface",
+            "local_file"
+          ]
+        },
+        "allowed_model_hosts": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          },
+          "uniqueItems": true,
+          "default": null
+        },
+        "local_file_allowed_roots": {
+          "type": "array",
+          "items": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          },
+          "uniqueItems": true,
+          "default": []
+        },
+        "allow_gateway_templates": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gateway_aliases": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "default": {}
+        },
+        "gateway_bindings": {
+          "type": "object",
+          "default": {}
+        },
+        "internal_no_proxy_suffixes": {
+          "type": "array",
+          "items": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          },
+          "uniqueItems": true,
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "git": {
+      "type": "object",
+      "properties": {
+        "https_ca_bundle": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "builds": {
+      "type": "object",
+      "properties": {
+        "go_future_families": {
+          "enum": [
+            "warn",
+            "refuse"
+          ],
+          "default": "warn"
+        }
+      },
+      "additionalProperties": false
+    },
+    "buildSsh": {
+      "type": "object",
+      "maxProperties": 256,
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "identity": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "known_hosts": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "buildHttps": {
+      "type": "object",
+      "maxProperties": 256,
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "oneOf": [
+              {
+                "enum": [
+                  "git-credentials",
+                  "keyring"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "token_env": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "experimental": {
+      "type": "object",
+      "properties": {
+        "skillfile_sources": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "catalogs": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "../v1/common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "type": "object"
+      },
+      "default": {}
+    },
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "harness": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/canonicalHarness"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "permissions": {
+      "type": "object",
+      "properties": {
+        "allow_destructive_bypass": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "extensions": {
+      "type": "object",
+      "properties": {
+        "claude_env": {
+          "type": "object",
+          "properties": {
+            "BASH_MAX_OUTPUT_LENGTH": {
+              "type": "string",
+              "pattern": "^(?:[1-9]|[1-9][0-9]{1,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-6])$",
+              "minLength": 1,
+              "maxLength": 5
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "credentialStore": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "../v1/common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "claude_code": {
+            "enum": ["native", "file", "keychain"]
+          },
+          "codex_cli": {
+            "enum": ["native", "file", "keychain"]
+          },
+          "muse": {
+            "enum": ["native", "file", "keychain"]
+          },
+          "pi": {
+            "enum": ["native", "file", "keychain"]
+          },
+          "opencode": {
+            "enum": ["native", "file", "keychain"]
+          },
+          "antigravity": {
+            "enum": ["native", "file", "keychain"]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "credentialSource": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "../v1/common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "claude_code": {
+            "anyOf": [
+              {
+                "const": "per-home"
+              },
+              {
+                "type": "string",
+                "pattern": "^node:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$",
+                "maxLength": 133
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "environmentsV10": {
+      "type": "object",
+      "properties": {
+        "current_profile": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/current_profile"
+        },
+        "scoped_current": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/scoped_current"
+        },
+        "overlays": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/overlays"
+        },
+        "overlay_default_weight": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/overlay_default_weight"
+        },
+        "overlays_allowed": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/overlays_allowed"
+        },
+        "precedence": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/precedence"
+        },
+        "forms": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/forms"
+        },
+        "system_prompt_files": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/system_prompt_files"
+        },
+        "targets": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/targets"
+        },
+        "isolation": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/isolation"
+        },
+        "permissions": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/permissions"
+        },
+        "xdg_seed_allowlist": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/xdg_seed_allowlist"
+        },
+        "passable_env_names": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/passable_env_names"
+        },
+        "mcp_package_allowlist": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/mcp_package_allowlist"
+        },
+        "shadow_acknowledged": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/shadow_acknowledged"
+        },
+        "secret_material_waivers": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/secret_material_waivers"
+        },
+        "transitive_system_modules": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/transitive_system_modules"
+        },
+        "system_module_waivers": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/system_module_waivers"
+        },
+        "backup_retention": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/backup_retention"
+        },
+        "require_current_profile": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/require_current_profile"
+        },
+        "in_place_mode": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/in_place_mode"
+        },
+        "provider_directories": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/provider_directories"
+        },
+        "source_signers": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/source_signers"
+        },
+        "require_source_signers": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/require_source_signers"
+        },
+        "credential_store": {
+          "$ref": "#/$defs/credentialStore"
+        },
+        "credential_source": {
+          "$ref": "#/$defs/credentialSource"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

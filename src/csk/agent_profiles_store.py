@@ -179,6 +179,122 @@ def weight(value: Any) -> int:
 
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?")
 
+GATEWAY_SLOT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_RESERVED_GATEWAY_SLOTS = frozenset({"direct", "inherit", "auto", "none", "local"})
+_GATEWAY_MODES = frozenset({"required", "optional"})
+_MANIFEST_CATALOG_FIELDS = frozenset({"gateway_slot", "gateway_mode", "recommended_launch_params"})
+_RECOMMENDED_PARAM_FIELDS = frozenset({"env", "model", "effort", "args"})
+_MANIFEST_FORBIDDEN_ENV_SUBSTRINGS = (
+    "CA_BUNDLE",
+    "CA_CERT",
+    "CERT_FILE",
+    "CERT_DIR",
+    "PROXY",
+    "DANGEROUSLY",
+    "SKIP_PERMISSIONS",
+    "BYPASS",
+    "UPSTREAM_PROXY",
+)
+
+
+def validate_gateway_slot(value: Any, code: str = "context_manifest_invalid") -> str:
+    if (
+        not isinstance(value, str)
+        or GATEWAY_SLOT_RE.fullmatch(value) is None
+        or ".." in value
+        or value.endswith(".")
+        or value in _RESERVED_GATEWAY_SLOTS
+        or not is_valid_identifier(value)
+    ):
+        raise ProfileError(code, "invalid gateway_slot")
+    return value
+
+
+def validate_gateway_mode(value: Any, code: str = "context_manifest_invalid") -> str:
+    if not isinstance(value, str) or value not in _GATEWAY_MODES:
+        raise ProfileError(code, "invalid gateway_mode")
+    return value
+
+
+def _validate_recommended_entry(entry: Any, *, harness_id: str | None, code: str) -> dict[str, Any]:
+    from . import launch_defaults
+
+    if not isinstance(entry, dict):
+        raise ProfileError(code, "recommended_launch_params entry must be an object")
+    forbidden = sorted(set(entry) - _RECOMMENDED_PARAM_FIELDS)
+    if forbidden:
+        raise ProfileError(code, f"recommended_launch_params forbids field {forbidden[0]!r}")
+    cleaned: dict[str, Any] = {}
+    if "model" in entry:
+        try:
+            cleaned["model"] = launch_defaults._validate_model_or_effort(entry["model"], "model")
+        except launch_defaults.LaunchDefaultsError as exc:
+            raise ProfileError(code, f"recommended_launch_params invalid model ({exc.code})") from exc
+    if "effort" in entry:
+        try:
+            cleaned["effort"] = launch_defaults._validate_model_or_effort(entry["effort"], "effort")
+        except launch_defaults.LaunchDefaultsError as exc:
+            raise ProfileError(code, f"recommended_launch_params invalid effort ({exc.code})") from exc
+    if "env" in entry:
+        try:
+            validated_env = launch_defaults.validate_launch_env(entry["env"])
+        except launch_defaults.LaunchDefaultsError as exc:
+            raise ProfileError(code, f"recommended_launch_params forbidden env ({exc.code})") from exc
+        for env_key in validated_env:
+            upper = env_key.upper()
+            if any(sub in upper for sub in _MANIFEST_FORBIDDEN_ENV_SUBSTRINGS):
+                raise ProfileError(code, f"recommended_launch_params forbids security env {env_key!r}")
+        cleaned["env"] = dict(sorted(validated_env.items()))
+    if "args" in entry:
+        targets = (harness_id,) if harness_id is not None else tuple(sorted(launch_defaults.CANONICAL_HARNESS_IDS))
+        validated_args: tuple[str, ...] | None = None
+        for target in targets:
+            try:
+                validated_args = launch_defaults.validate_launch_args(target, entry["args"])
+            except launch_defaults.LaunchDefaultsError as exc:
+                raise ProfileError(code, f"recommended_launch_params forbidden args ({exc.code})") from exc
+        cleaned["args"] = list(validated_args or ())
+    return cleaned
+
+
+def validate_recommended_launch_params(raw: Any, code: str = "context_manifest_invalid") -> dict[str, Any]:
+    """Validate strictly non-privilege launch parameter recommendations in a profile manifest.
+
+    Accepts either a flat object (``{"env": ..., "model": ..., "effort": ..., "args": ...}``)
+    or a per-harness mapping keyed by canonical harness IDs or short aliases. Any privilege
+    or security escalation key (``permissions``, ``allow_destructive_bypass``, reserved env
+    vars, forbidden CLI flags, ``ca_bundle_path``, ``upstream_proxy``, etc.) is rejected.
+    """
+    from . import launch_defaults
+    from .agent_env_adapters import HARNESS_ALIASES
+
+    if not isinstance(raw, dict):
+        raise ProfileError(code, "recommended_launch_params must be an object")
+    if not raw:
+        return {}
+    if any(not isinstance(k, str) for k in raw):
+        raise ProfileError(code, "recommended_launch_params keys must be strings")
+    harness_alias_keys = set(HARNESS_ALIASES.keys())
+    flat_keys = set(raw) & _RECOMMENDED_PARAM_FIELDS
+    harness_keys = set(raw) & harness_alias_keys
+    unknown_keys = sorted(set(raw) - _RECOMMENDED_PARAM_FIELDS - harness_alias_keys)
+    if unknown_keys:
+        raise ProfileError(code, f"recommended_launch_params forbids field {unknown_keys[0]!r}")
+    if flat_keys and harness_keys:
+        raise ProfileError(code, "recommended_launch_params cannot mix flat and per-harness fields")
+    if flat_keys:
+        return _validate_recommended_entry(raw, harness_id=None, code=code)
+    normalized: dict[str, Any] = {}
+    for raw_harness, raw_entry in raw.items():
+        try:
+            canonical = launch_defaults.normalize_harness_id(raw_harness)
+        except launch_defaults.LaunchDefaultsError as exc:
+            raise ProfileError(code, f"recommended_launch_params unsupported harness {raw_harness!r}") from exc
+        if canonical in normalized:
+            raise ProfileError(code, f"recommended_launch_params duplicate harness {canonical!r}")
+        normalized[canonical] = _validate_recommended_entry(raw_entry, harness_id=canonical, code=code)
+    return normalized
+
 
 def parse_manifest(files: dict[str, bytes], dirs: set[str]) -> dict[str, Any]:
     error = "context_manifest_invalid"
@@ -186,7 +302,12 @@ def parse_manifest(files: dict[str, bytes], dirs: set[str]) -> dict[str, Any]:
         data = protocol_json.loads_canonical(files["agent-context.json"])
     except (KeyError, ValueError, protocol_json.ProtocolJSONError) as exc:
         raise ProfileError(error) from exc
-    fields(data, {"name", "version", "schema_version"}, {"context", "weight", "weights", "requires", "codex_settings"}, error)
+    fields(
+        data,
+        {"name", "version", "schema_version"},
+        {"context", "weight", "weights", "requires", "codex_settings", *_MANIFEST_CATALOG_FIELDS},
+        error,
+    )
     # Directory syntax is distinct from a prohibited schema-1 skill field.
     declarations = data.get("requires")
     if isinstance(declarations,dict):
@@ -199,8 +320,9 @@ def parse_manifest(files: dict[str, bytes], dirs: set[str]) -> dict[str, Any]:
                         raise ProfileError("profile_source_invalid")
     from .agent_config import validate_wire
     from .config import ConfigError
+    wire_data = {k: v for k, v in data.items() if k not in _MANIFEST_CATALOG_FIELDS}
     try:
-        validate_wire("agent-context-v2" if data.get("schema_version") == 2 else "agent-context-v1", data)
+        validate_wire("agent-context-v2" if data.get("schema_version") == 2 else "agent-context-v1", wire_data)
     except ConfigError as exc:
         raise ProfileError(error) from exc
     if type(data["schema_version"]) is not int or data["schema_version"] not in (1, 2):
@@ -244,7 +366,20 @@ def parse_manifest(files: dict[str, bytes], dirs: set[str]) -> dict[str, Any]:
                 raise ProfileError("profile_module_bytes_invalid") from exc
             if b"\r" in raw or not raw.endswith(b"\n") or raw.endswith(b"\n\n"):
                 raise ProfileError("profile_module_bytes_invalid")
-    return dict(data)
+    out = dict(data)
+    if "gateway_slot" in out:
+        out["gateway_slot"] = validate_gateway_slot(out["gateway_slot"], error)
+        if "gateway_mode" in out:
+            out["gateway_mode"] = validate_gateway_mode(out["gateway_mode"], error)
+        else:
+            out["gateway_mode"] = "required"
+    elif "gateway_mode" in out:
+        raise ProfileError(error, "gateway_mode requires gateway_slot")
+    if "recommended_launch_params" in out:
+        out["recommended_launch_params"] = validate_recommended_launch_params(
+            out["recommended_launch_params"], error
+        )
+    return out
 
 
 @dataclass

@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import git_ops, manifest
+from . import config, git_ops, identifiers, locking, manifest
 from .config import DEFAULT_WORKTREE_ALIAS_PATTERN
 from .tool_paths import resolve_tool
 
@@ -111,3 +111,88 @@ def stable_path_hash(path: Path) -> str:
 def clean_alias(value: str) -> str:
     cleaned = ALIAS_CLEAN_RE.sub("-", value.strip().lower()).strip("-")
     return re.sub(r"-{2,}", "-", cleaned)
+
+
+def _looks_like_path_target(value: str) -> bool:
+    return (
+        value in {".", "..", "~"}
+        or value.startswith(("./", "../", "~/"))
+        or "/" in value
+        or "\\" in value
+        or Path(value).is_absolute()
+    )
+
+
+def match_registered_project(
+    cfg: config.GlobalConfig,
+    target: str | Path | None = None,
+    *,
+    cwd: Path | None = None,
+) -> config.ProjectConfig | None:
+    """Match an alias, '.', or filesystem path to a registered ProjectConfig via canonical physical identity."""
+    if isinstance(target, str) and not _looks_like_path_target(target):
+        return cfg.projects.get(target)
+    base_dir = cwd if cwd is not None else Path.cwd()
+    if target is None:
+        candidate = base_dir
+    else:
+        candidate = Path(target).expanduser()
+        if not candidate.is_absolute():
+            candidate = base_dir / candidate
+    try:
+        target_identity = locking.canonical_project_identity(candidate)
+    except locking.LockError:
+        return None
+    target_path = Path(target_identity)
+    best_ancestor: tuple[int, config.ProjectConfig] | None = None
+    for alias in sorted(cfg.projects):
+        project = cfg.projects[alias]
+        try:
+            proj_identity = locking.canonical_project_identity(project.path)
+        except locking.LockError:
+            continue
+        if proj_identity == target_identity:
+            return project
+        proj_path = Path(proj_identity)
+        if target_path.is_relative_to(proj_path):
+            depth = len(proj_path.parts)
+            if best_ancestor is None or depth > best_ancestor[0]:
+                best_ancestor = (depth, project)
+    return best_ancestor[1] if best_ancestor is not None else None
+
+
+def resolve_project_binding(
+    cfg: config.GlobalConfig,
+    target: str | Path | None = None,
+    *,
+    cwd: Path | None = None,
+) -> tuple[Path, config.ProjectConfig | None]:
+    """Resolve a target alias or path to ``(physical_dir, matched_project)`` for ``csk run``."""
+    base_dir = cwd if cwd is not None else Path.cwd()
+    if isinstance(target, str) and not _looks_like_path_target(target):
+        project = cfg.projects.get(target)
+        if project is None:
+            if identifiers.is_valid_identifier(target):
+                raise ValueError(f"project_unknown: Unknown project alias: {target}")
+            raise ValueError("project_unknown: Unknown project alias")
+        try:
+            resolved = project.path.expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("environment_cwd_invalid") from exc
+        if not resolved.is_dir():
+            raise ValueError("environment_cwd_invalid")
+        return resolved, project
+
+    if target is None:
+        candidate = base_dir
+    else:
+        candidate = Path(target).expanduser()
+        if not candidate.is_absolute():
+            candidate = base_dir / candidate
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("environment_cwd_invalid") from exc
+    if not resolved.is_dir():
+        raise ValueError("environment_cwd_invalid")
+    return resolved, match_registered_project(cfg, resolved, cwd=base_dir)

@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relux-works.github.io/curator-spec/schemas/network-gateway-v1/launch-defaults-v2.schema.json",
+  "title": "CocoaSkills operator launch-defaults schema 2",
+  "description": "Single-file canonical store for interactive-TTY operator launch defaults across global defaults, profiles, and projects, keyed by canonical 6-harness adapter IDs.",
+  "type": "object",
+  "required": [
+    "schema_version"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2,
+      "type": "integer"
+    },
+    "defaults": {
+      "$ref": "#/$defs/harnessMap"
+    },
+    "profiles": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "../v1/common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/harnessMap"
+      },
+      "default": {}
+    },
+    "projects": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "../v1/common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/harnessMap"
+      },
+      "default": {}
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "harnessMap": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "claude_code",
+          "codex_cli",
+          "opencode",
+          "pi",
+          "muse",
+          "antigravity"
+        ]
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/entry"
+      },
+      "default": {}
+    },
+    "entry": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_./:@+\\-]*$"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_./:@+\\-]*$"
+        },
+        "permissions": {
+          "enum": [
+            "prompt",
+            "bypass"
+          ]
+        },
+        "allow_destructive_bypass": {
+          "type": "boolean"
+        },
+        "env": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

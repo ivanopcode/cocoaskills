@@ -65,11 +65,26 @@ def config_case(cmd, tmp, patch, cap, field, value):
         assert not _call(cap, [*cmd, "backup_retention", "0"]).out
     else:
         schema = cmd[-1]
-        path = _file(tmp, {"schema_version": 2, value: True})
-        _error(cap, [*cmd, str(path)], f"{schema}_invalid (additionalProperties)" if schema == "system-config-v2"
-               else f"{schema}_invalid (required)", code=3)
-        positive = next((Path(__file__).parent / "fixtures" / "agent_config" / schema).glob("valid*.json"))
-        assert not _call(cap, [*cmd, str(positive)]).out
+        if schema in ("manager-config-v10", "system-config-v3", "launch-defaults-v2"):
+            version = {"manager-config-v10": 10, "system-config-v3": 3, "launch-defaults-v2": 2}[schema]
+            path = _file(tmp, {"schema_version": version, value: True})
+            expected_kind = "required" if schema == "manager-config-v10" else "additionalProperties"
+            _error(cap, [*cmd, str(path)], f"{schema}_invalid ({expected_kind})", code=3)
+            valid_doc = (
+                {"schema_version": 10, "skills_root": str(tmp / "skills"), "projects": {}}
+                if schema == "manager-config-v10"
+                else {"schema_version": 3}
+                if schema == "system-config-v3"
+                else {"schema_version": 2, "defaults": {}}
+            )
+            positive = _file(tmp, valid_doc)
+            assert not _call(cap, [*cmd, str(positive)]).out
+        else:
+            path = _file(tmp, {"schema_version": 2, value: True})
+            _error(cap, [*cmd, str(path)], f"{schema}_invalid (additionalProperties)" if schema == "system-config-v2"
+                   else f"{schema}_invalid (required)", code=3)
+            positive = next((Path(__file__).parent / "fixtures" / "agent_config" / schema).glob("valid*.json"))
+            assert not _call(cap, [*cmd, str(positive)]).out
     return True
 
 
@@ -155,6 +170,17 @@ def custody_case(cmd, tmp, patch, cap, field, value):
         patch.setattr(sys.stdin, "isatty", lambda: False)
         report = _call(cap, [*cmd, "--profile", value], code=2)
         assert report.err == "environment_login_interactive_required\n" and not report.out
+        bp_report = _call(cap, [*cmd, "--profile", value, "--browser-proxy", "--gateway", value], code=2)
+        assert bp_report.err == "environment_login_interactive_required\n" and not bp_report.out
+        # Interactive unknown --gateway value must escape terminal controls and leave home untouched.
+        from csk.exit_codes import HEADLESS_ENV_VARS
+        for var in HEADLESS_ENV_VARS:
+            patch.delenv(var, raising=False)
+        patch.setattr(sys.stdin, "isatty", lambda: True)
+        patch.setattr(sys.stdout, "isatty", lambda: True)
+        patch.setattr(sys.stderr, "isatty", lambda: True)
+        gw_report = _call(cap, [*cmd, "--browser-proxy", "--gateway", value], code=2)
+        assert not gw_report.out and "gateway_unknown" in gw_report.err
     else:
         extra = ["--token-stdin"] if cmd[1] == "enrol" else []
         _error(cap, [*cmd, "--node", value, *extra], "usage")
@@ -323,7 +349,10 @@ def _cases(worker, paths, fields):
 
 ENV_COVERAGE = {
     **_cases(config_case, [("config", "get"), ("config", "set"),
-                           *(("config", "validate", s) for s in ("manager-config-v2", "manager-config-v3", "system-config-v2"))], ("setting",)),
+                           *(("config", "validate", s) for s in (
+                               "manager-config-v2", "manager-config-v3", "manager-config-v10",
+                               "system-config-v2", "system-config-v3", "launch-defaults-v2",
+                           ))], ("setting",)),
     **_cases(record_case, [*(("project-context", "verify", r) for r in _RECORDS), ("project-context", "project"),
                            ("validate",), ("verify-policy",), ("posture", "verify")], ("document",)),
     **_cases(record_case, [("posture", "resolve")], ("terminal", "pipe")),

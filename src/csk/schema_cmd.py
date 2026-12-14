@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from . import agent_cli, agent_config, agent_env_validation, manifest, mcp_settings, skillspec
+from . import agent_cli, agent_config, agent_env_validation, config, manifest, mcp_settings, skillspec
 from .terminal import terminal_text
 
 
@@ -77,7 +77,7 @@ def list_schemas(root_parser: argparse.ArgumentParser) -> dict[str, Any]:
         "manifests": {
             "skillfile": sorted(manifest.SUPPORTED_SCHEMA_VERSIONS) if hasattr(manifest, "SUPPORTED_SCHEMA_VERSIONS") else [1, 2, 3],
             "agent-skill": sorted(skillspec.SUPPORTED_SCHEMA_VERSIONS),
-            "config": [1, 2, 3, 5, 6, 9],
+            "config": sorted(config.SUPPORTED_CONFIG_SCHEMA_VERSIONS),
         },
         "wire_schemas": sorted(wire_schemas.keys()),
     }

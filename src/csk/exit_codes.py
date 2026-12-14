@@ -47,6 +47,7 @@ _SNAKE_CODE_PREFIXES = (
     "audit_",
     "build_",
     "cache_",
+    "catalog_",
     "claude_env_",
     "codex_",
     "composition_",
@@ -56,31 +57,48 @@ _SNAKE_CODE_PREFIXES = (
     "defaults_",
     "dependency_",
     "dispatch_",
+    "env_",
     "environment_",
+    "gateway_",
     "generation_",
     "git_",
     "gitignore_",
     "go_",
+    "guardrail_",
+    "gui_",
     "hook_",
+    "host_",
     "hybrid_",
     "install_",
     "invalid_",
     "io_",
+    "launch_defaults_",
     "launch_path_",
+    "local_model_",
     "lock_",
     "manifest_",
     "mcp_",
+    "missing_required_",
+    "model_",
+    "model_digest_",
+    "model_fetcher_",
     "moved_tag",
+    "native_args_",
+    "network_",
     "non_interactive_",
     "passable_env_",
     "permission_",
+    "permissions_",
+    "policy_",
     "posture_",
     "profile_",
     "project_",
+    "repo_provider_",
     "repository_",
     "schema_",
     "security_",
     "shell_hook_",
+    "sidecar_",
     "skillfile_",
     "source_",
     "startup_verification_",
@@ -103,6 +121,7 @@ _POLICY_CODE_PREFIXES = (
     "locale.",
     "build_",
     "cache_",
+    "catalog_",
     "claude_env_",
     "codex_",
     "composition_",
@@ -114,25 +133,41 @@ _POLICY_CODE_PREFIXES = (
     "defaults_",
     "dependency_",
     "dispatch_",
+    "env_reserved_",
     "environment_",
+    "gateway_",
     "generation_",
     "git_",
     "gitignore_",
+    "guardrail_",
+    "gui_",
     "hook_",
+    "host_",
     "hybrid_",
     "install_",
+    "launch_defaults_",
     "launch_path_",
+    "local_model_",
     "manifest_",
     "mcp_",
+    "model_",
+    "model_digest_",
+    "model_fetcher_",
     "moved_tag",
+    "native_args_",
+    "network_",
     "passable_env_",
     "permission_",
+    "permissions_",
+    "policy_",
     "posture_",
     "profile_",
     "project_context_",
+    "repo_provider_",
     "repository_",
     "security_",
     "shell_hook_",
+    "sidecar_",
     "skillfile_",
     "source_",
     "startup_verification_",
@@ -150,6 +185,11 @@ _LOCK_CODES = frozenset(
         "environment_home_leased",
         "profile_in_use",
         "profile_purge_in_progress",
+        "gateway_lock_timeout",
+        "gateway_lock_conflict",
+        "local_model_holders_active",
+        "local_model_in_use",
+        "local_model_lock_conflict",
     }
 )
 
@@ -166,6 +206,9 @@ _DRIFT_CODES = frozenset(
         "posture_binding_stale",
         "source_lock_stale",
         "source_snapshot_changed",
+        "catalog_drift_detected",
+        "gateway_template_drift",
+        "gateway_epoch_changed",
     }
 )
 
@@ -189,6 +232,24 @@ _IO_CODES = frozenset(
         "repository_endpoint_unavailable",
         "source_endpoint_unavailable",
         "source_snapshot_unavailable",
+        "network_route_unavailable",
+        "gateway_unreachable",
+        "gateway_upstream_unreachable",
+        "gateway_upstream_unavailable",
+        "gateway_login_required",
+        "gateway_health_probe_failed",
+        "gateway_keychain_unavailable",
+        "gateway_keychain_locked",
+        "catalog_source_unavailable",
+        "model_fetcher_io_error",
+        "model_fetcher_network_error",
+        "model_fetcher_unavailable",
+        "local_model_engine_missing",
+        "local_model_engine_unavailable",
+        "local_model_unavailable",
+        "sidecar_control_io_error",
+        "sidecar_exited_unexpectedly",
+        "sidecar_token_provider_unavailable",
     }
 )
 
@@ -197,6 +258,7 @@ _USAGE_CODES = frozenset(
         "usage",
         "invalid_argument",
         "non_interactive_required",
+        "missing_required_selector",
         "profile_name_invalid",
         "profile_use_invalid",
         "profile_update_invalid",
@@ -242,7 +304,13 @@ _USAGE_CODES = frozenset(
         "profile_provider_keyring_stub",
         "project_alias_reserved",
         "project_alias_invalid",
+        "project_binding_invalid",
         "project_unknown",
+        "gateway_unknown",
+        "gateway_alias_invalid",
+        "catalog_unknown",
+        "catalog_entry_unknown",
+        "local_model_unknown",
         "config_key_unknown",
         "config_key_not_found",
         "config_value_invalid",
@@ -282,8 +350,15 @@ def is_non_interactive(
     env: Mapping[str, str] | None = None,
     stdin: Any = None,
     stdout: Any = None,
+    stderr: Any = None,
+    require_stderr_tty: bool = False,
 ) -> bool:
-    """Return whether interactive prompts must be refused immediately."""
+    """Return whether interactive prompts must be refused immediately.
+
+    Requires ``stdin`` and ``stdout`` to be TTYs by default; when
+    ``require_stderr_tty=True`` (or an explicit ``stderr`` stream is passed),
+    ``stderr`` must also be a TTY.
+    """
     if args is not None and (
         bool(getattr(args, "non_interactive", False))
         or bool(getattr(args, "no_interactive", False))
@@ -297,7 +372,16 @@ def is_non_interactive(
         return True
     in_tty = getattr(in_stream, "isatty", None)
     out_tty = getattr(out_stream, "isatty", None)
-    return not (callable(in_tty) and bool(in_tty()) and callable(out_tty) and bool(out_tty()))
+    if not (callable(in_tty) and bool(in_tty()) and callable(out_tty) and bool(out_tty())):
+        return True
+    if require_stderr_tty or stderr is not None:
+        err_stream = sys.stderr if stderr is None else stderr
+        if err_stream is None:
+            return True
+        err_tty = getattr(err_stream, "isatty", None)
+        if not (callable(err_tty) and bool(err_tty())):
+            return True
+    return False
 
 
 def extract_error_code(exc: BaseException) -> str | None:
@@ -339,6 +423,9 @@ def classify_exception(exc: BaseException) -> tuple[int, str]:
     from .agent_profiles_store import ProfileError
     from .audit import runner as audit_runner
     from .audit.backends import AuditBackendError
+    from .gateway_connect import ConnectRelayError
+    from .gateway_proxy import GatewayProxyError
+    from .gateway_sidecar import GatewaySidecarError
     from .locking import LockError
     from .sources import transport as source_transport
     from .transactions import TransactionError
@@ -347,6 +434,22 @@ def classify_exception(exc: BaseException) -> tuple[int, str]:
         return EXIT_LOCK, "lock_conflict"
 
     code = extract_error_code(exc)
+
+    if isinstance(exc, GatewaySidecarError):
+        if code is not None:
+            mapped = classify_code(code)
+            if mapped is not None:
+                return mapped, code
+        return EXIT_IO, code or "sidecar_error"
+
+    if isinstance(exc, (ConnectRelayError, GatewayProxyError)):
+        if code is not None:
+            mapped = classify_code(code)
+            if mapped is not None:
+                return mapped, code
+        fallback = EXIT_IO if getattr(exc, "status", 500) >= 500 else EXIT_POLICY
+        default_name = "gateway_connect_error" if isinstance(exc, ConnectRelayError) else "gateway_proxy_error"
+        return fallback, code or default_name
 
     if isinstance(exc, TransactionError):
         text = str(exc)

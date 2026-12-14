@@ -183,6 +183,18 @@ def run(home: Path, args: argparse.Namespace) -> Any:
         return native_op(path, payload)
 
 
+_CLASSIFIED_STATION_ERROR_PREFIXES = (
+    "gateway_",
+    "network_",
+    "policy_",
+    "gui_",
+    "host_",
+    "sidecar_",
+    "local_model_",
+    "model_",
+)
+
+
 def handle(args: argparse.Namespace) -> int:
     home = config.config_path().parent.absolute()
     try:
@@ -193,7 +205,32 @@ def handle(args: argparse.Namespace) -> int:
         if args.station_command == "attach":
             return int(val["exit_code"])
         return 0
-    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, RuntimeError) as exc:
-        code = str(exc) if isinstance(exc, StationError) else "station_operation_failed"
-        print(json.dumps({"ok": False, "error": code}), file=sys.stderr)
+    except (
+        OSError,
+        ValueError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+        RuntimeError,
+        config.ConfigError,
+    ) as exc:
+        from .exit_codes import classify_exception, extract_error_code
+        from .gateway_connect import ConnectRelayError
+        from .gateway_proxy import GatewayProxyError
+        from .gateway_sidecar import GatewaySidecarError
+
+        if isinstance(exc, (GatewaySidecarError, ConnectRelayError, GatewayProxyError, config.ConfigError)):
+            exit_code, default_code = classify_exception(exc)
+            code = extract_error_code(exc) or default_code
+            print(json.dumps({"ok": False, "error": code}), file=sys.stderr)
+            return exit_code
+        if isinstance(exc, StationError):
+            raw_code = str(exc)
+            extracted = extract_error_code(exc)
+            if extracted is not None and extracted.startswith(_CLASSIFIED_STATION_ERROR_PREFIXES):
+                exit_code, _ = classify_exception(exc)
+                print(json.dumps({"ok": False, "error": raw_code}), file=sys.stderr)
+                return exit_code
+            print(json.dumps({"ok": False, "error": raw_code}), file=sys.stderr)
+            return 1
+        print(json.dumps({"ok": False, "error": "station_operation_failed"}), file=sys.stderr)
         return 1

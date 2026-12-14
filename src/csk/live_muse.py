@@ -12,6 +12,7 @@ from .agent_run import launch_plan
 from .live_protocol import Wire
 from .live_runtime import LiveSession
 from .station_control import mail_descriptor
+from .station_runtime import resolve_station_project_id, run_station_cleanup
 from .station_store import Record, require
 import subprocess
 
@@ -122,8 +123,24 @@ class MuseSession(LiveSession):
     def _launch(self, previous:str | None) -> None:
         require(self.record["agent"]["env_id"]=="muse","station_runtime_mismatch")
         selection: Record={}
-        cmd,env=launch_plan(self.path.parent.parent,self.fragment,managed=True, permissions="native",native_args=["serve"],
-            model=self.record["agent"]["model"],effort=self.record["agent"]["effort"],protocol_selection=selection)
+        self._ensure_gateway_session()
+        run_station_cleanup(self._cleanup_callbacks)
+        station_project_id = resolve_station_project_id(self.path.parent.parent, self.record)
+        cmd,env=launch_plan(
+            self.path.parent.parent,
+            self.fragment,
+            managed=True,
+            station=True,
+            project_id=station_project_id,
+            permissions="native",
+            native_args=["serve"],
+            model=self.record["agent"]["model"],
+            effort=self.record["agent"]["effort"],
+            protocol_selection=selection,
+            gateway_session=self.gateway_session,
+            cleanup_callbacks=self._cleanup_callbacks,
+            cwd=Path(self.record["project"]),
+        )
         env["MUSE_NO_AUTO_UPDATE"]="1"
         record={**self.record,"agent":{**self.record["agent"],**selection},
                 "muse_home":str(Path(self.fragment["env"]["XDG_DATA_HOME"]) / "muse")}

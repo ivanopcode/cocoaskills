@@ -1,6 +1,8 @@
 """Single dispatcher for a local station. Control sockets never receive runtime handles."""
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
 import hmac
 import json
 import os
@@ -19,16 +21,24 @@ from typing import Any
 
 from .station_control import read_frame
 from .station_mail import mailbox
-from .station_runtime import NoStart, frame, make_runtime
+from .station_runtime import NoStart, StationGatewayLease, frame, make_runtime
 from .station_store import (Record, StationError, bounded, check_project, database, enqueue, exclusive,
                             fields, load, log, name, private, put, require, reserve, snapshot, state, verified_project)
 
 
 class Host:
-    def __init__(self, path: Path, record: Record, runtime: Any):
+    def __init__(
+        self,
+        path: Path,
+        record: Record,
+        runtime: Any,
+        *,
+        gateway_revoke: Callable[[], Any] | None = None,
+    ):
         self.path = path
         self.record = record
         self.runtime = runtime
+        self._gateway_revoke = gateway_revoke
         self.token = private(path / "token").read_text(encoding="ascii")
         self.ending = threading.Event()
         self.changed = threading.Event()
@@ -44,10 +54,18 @@ class Host:
         op = req.get("op")
         if op == "status":
             fields(req, "op")
-            return {**snapshot(self.path), "state": self.dispatch_state, "pid": os.getpid(),
-                    "capabilities": [c for c in self.runtime.capabilities()
-                                     if c not in ("deliver:steer","deliver:interrupt") or
-                                     c.removeprefix("deliver:") in self.record.get("busy_modes", [])]}
+            status_payload: Record = {
+                **snapshot(self.path),
+                "state": self.dispatch_state,
+                "pid": os.getpid(),
+                "capabilities": [c for c in self.runtime.capabilities()
+                                 if c not in ("deliver:steer","deliver:interrupt") or
+                                 c.removeprefix("deliver:") in self.record.get("busy_modes", [])],
+            }
+            gui_meta = getattr(self.runtime, "gui_metadata", None)
+            if callable(gui_meta):
+                status_payload["gui"] = dict(gui_meta())
+            return status_payload
         if op == "reconcile":
             from .station_reconcile import inspect
             if set(req) == {"op"}:
@@ -226,6 +244,16 @@ class Host:
                         self.watcher.join(timeout=35)
                     if terminated and not self.worker.is_alive() and not (self.watcher and self.watcher.is_alive()):
                         break
+                    revoke_fn = getattr(self.runtime, "_revoke_gateway_fail_closed", None)
+                    if callable(revoke_fn):
+                        with contextlib.suppress(Exception):
+                            revoke_fn()
+                    if (
+                        self._gateway_revoke is not None
+                        and getattr(self.runtime, "_gateway_revoke_cb", None) is not self._gateway_revoke
+                    ):
+                        with contextlib.suppress(Exception):
+                            self._gateway_revoke()
                     self.dispatch_state = "parked"
                     with database(self.path) as db:
                         put(db, "last_error", "station_termination_unconfirmed")
@@ -272,45 +300,61 @@ def serve(path: Path, ready: Any) -> None:
                 last_active = state(db, "active")
                 if last_active and rec["runtime"] != "headless-resume":
                     raise StationError("station_previous_runtime_unconfirmed")
-            runner = make_runtime(rec, fragment, path, fd)
-            if rec["kind"] == "gui":
-                runner.fresh_home = fresh_home
-            from .agent_process_lease import station_reservation
-            persistent = rec["kind"] != "gui" and rec["runtime"] != "headless-resume"
-            reserved = False
-            started = False
+            gw_lease = StationGatewayLease.acquire(home, rec, holder_pid=os.getpid())
             try:
-                if persistent:
-                    station_reservation(home, fragment, rec["id"], reserve=True)
-                    reserved = True
-                with database(path) as db:
-                    put(db, "active", str(os.getpid()))
-                    previous = state(db,"session") if rec["kind"] == "cli" and rec["context_mode"] == "continue" else ""
-                started = True
-                if previous:
-                    runner.resume(name(previous))
-                else:
-                    runner.start()
-                Host(path, rec, runner).serve(ready)
-            except Exception:
+                runner = (
+                    make_runtime(rec, fragment, path, fd, gateway_session=gw_lease.session)
+                    if gw_lease is not None
+                    else make_runtime(rec, fragment, path, fd)
+                )
+                gw_revoke = (
+                    (lambda: gw_lease.client.revoke(gw_lease.session.session_id))
+                    if gw_lease is not None
+                    else None
+                )
+                if gw_revoke is not None and callable(getattr(runner, "attach_gateway_revoke", None)):
+                    runner.attach_gateway_revoke(gw_revoke)
+                if rec["kind"] == "gui":
+                    runner.fresh_home = fresh_home
+                from .agent_process_lease import station_reservation
+                persistent = rec["kind"] != "gui" and rec["runtime"] != "headless-resume"
+                reserved = False
+                started = False
                 try:
-                    ended = not started or runner.stop() is True
+                    if persistent:
+                        station_reservation(home, fragment, rec["id"], reserve=True)
+                        reserved = True
+                    with database(path) as db:
+                        put(db, "active", str(os.getpid()))
+                        previous = state(db,"session") if rec["kind"] == "cli" and rec["context_mode"] == "continue" else ""
+                    started = True
+                    if previous:
+                        runner.resume(name(previous))
+                    else:
+                        runner.start()
+                    Host(path, rec, runner, gateway_revoke=gw_revoke).serve(ready)
                 except Exception:
-                    ended = False
-                if ended and reserved:
+                    try:
+                        ended = not started or runner.stop() is True
+                    except Exception:
+                        ended = False
+                    if ended and reserved:
+                        station_reservation(home, fragment, rec["id"], reserve=False)
+                    with database(path) as db:
+                        if ended:
+                            put(db, "active", "")
+                        else:
+                            put(db, "last_error", "station_termination_unconfirmed")
+                        log(db, "start_aborted", "terminated" if ended else "unknown")
+                    raise
+                if persistent:
                     station_reservation(home, fragment, rec["id"], reserve=False)
                 with database(path) as db:
-                    if ended:
-                        put(db, "active", "")
-                    else:
-                        put(db, "last_error", "station_termination_unconfirmed")
-                    log(db, "start_aborted", "terminated" if ended else "unknown")
-                raise
-            if persistent:
-                station_reservation(home, fragment, rec["id"], reserve=False)
-            with database(path) as db:
-                put(db, "active", "")
-                log(db, "stopped")
+                    put(db, "active", "")
+                    log(db, "stopped")
+            finally:
+                if gw_lease is not None:
+                    gw_lease.release()
 
 
 def main() -> int:
@@ -321,7 +365,13 @@ def main() -> int:
             serve(path, ready)
         except Exception as exc:
             if not ready.closed:
-                error = str(exc) if isinstance(exc, ValueError) and str(exc).isascii() and str(exc).replace("_", "").isalnum() else "station_start_failed"
+                exc_code = getattr(exc, "code", None)
+                if isinstance(exc_code, str) and exc_code and exc_code.isascii() and exc_code.replace("_", "").isalnum():
+                    error = exc_code
+                elif isinstance(exc, ValueError) and str(exc).isascii() and str(exc).replace("_", "").isalnum():
+                    error = str(exc)
+                else:
+                    error = "station_start_failed"
                 try:
                     ready.write(json.dumps({"ok": False, "error": error}).encode() + b"\n")
                 except BrokenPipeError:
