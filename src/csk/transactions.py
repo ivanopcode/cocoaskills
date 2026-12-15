@@ -66,6 +66,10 @@ class TransactionError(Exception):
     pass
 
 
+class TransactionStateChangedError(TransactionError):
+    """The journal directory changed while its names were being read."""
+
+
 class TransactionCorruptionError(TransactionError):
     pass
 
@@ -480,7 +484,7 @@ class TransactionEngine:
         lock.assert_held()
         with self._mutex, self._witness_scope(lock):
             # The caller holds the home lock, so no other publication can be in flight.
-            self.check_recovery_for_plan(settle_seconds=0.0)
+            self._refuse_pending(settle_seconds=0.0)
 
     def first_pending_transaction(self) -> str | None:
         """Inspect journal names without taking a lock or authorizing recovery."""
@@ -491,20 +495,33 @@ class TransactionEngine:
         """Return all pending transaction IDs without creating files or taking locks."""
         return list(self._journal_ids())
 
-    def check_recovery_for_plan(self, *, settle_seconds: float = RECOVERY_CHECK_SETTLE_SECONDS) -> None:
+    def check_recovery_for_plan(self) -> None:
         """Inspect journal names without creating locks or authorizing any mutation.
 
         This check runs without the home lock, so the journal it sees may belong
         to a publication that another process is committing under that lock right
         now. Such a journal disappears within moments, while an abandoned one
-        stays. The check therefore looks again for up to ``settle_seconds``
-        before it reports an unfinished publication and advises recovery.
+        stays. The check therefore looks again for up to
+        ``RECOVERY_CHECK_SETTLE_SECONDS`` before it reports an unfinished
+        publication and advises recovery.
         """
-        pending = self.first_pending_transaction()
+        self._refuse_pending(settle_seconds=RECOVERY_CHECK_SETTLE_SECONDS)
+
+    def _refuse_pending(self, *, settle_seconds: float) -> None:
+        """Refuse while a journal stays pending for ``settle_seconds``."""
         deadline = time.monotonic() + settle_seconds
-        while pending and time.monotonic() < deadline:
+        while True:
+            try:
+                pending = self.first_pending_transaction()
+            except TransactionStateChangedError:
+                # A publication finished or began while the names were read.
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+                continue
+            if not pending or time.monotonic() >= deadline:
+                break
             time.sleep(0.02)
-            pending = self.first_pending_transaction()
         if pending:
             raise TransactionError(
                 "transaction_recovery_required: unfinished publication; "
@@ -2599,9 +2616,15 @@ class TransactionEngine:
                 if previous != name:
                     raise TransactionCorruptionError(f"transaction has multiple journal records: {transaction_id}")
             except (TransactionError, OSError) as exc:
-                error = exc if isinstance(exc, TransactionError) else TransactionError(
-                    f"cannot inspect transaction journal: {path.name}"
-                )
+                if isinstance(exc, TransactionError):
+                    error = exc
+                elif isinstance(exc, FileNotFoundError):
+                    # Listed, then gone: a publication finished while the names were read.
+                    error = TransactionStateChangedError(
+                        f"transaction state changed while scanning: {self.journal_root}"
+                    )
+                else:
+                    error = TransactionError(f"cannot inspect transaction journal: {path.name}")
                 if failures is None:
                     if error is exc:
                         raise
@@ -2611,7 +2634,7 @@ class TransactionEngine:
         try:
             after = self.journal_root.lstat()
         except OSError as exc:
-            raise TransactionError(
+            raise TransactionStateChangedError(
                 f"transaction state changed while scanning: {self.journal_root}"
             ) from exc
         if (
@@ -2627,7 +2650,7 @@ class TransactionEngine:
             after.st_mtime_ns,
             after.st_ctime_ns,
         ):
-            raise TransactionError(
+            raise TransactionStateChangedError(
                 f"transaction state changed while scanning: {self.journal_root}"
             )
         return sorted(records.keys() - unsafe, key=_utf8_key)
