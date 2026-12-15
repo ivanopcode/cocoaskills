@@ -116,11 +116,10 @@ def observed(root: Path, directory: Path) -> tuple[dict[str, Any] | None, bool]:
     if observed_process == row["process"]:
         return row, True
     if row["holder"] == "csk-station":
-        try:
-            os.killpg(row["process"]["pid"], 0)
-        except ProcessLookupError:
-            pass
-        else:
+        # A station group that only answers EPERM (macOS: its members are unreaped
+        # zombies, or run as another user) still counts as holding the lease.
+        from .process_groups import signal_group
+        if signal_group(row["process"]["pid"], 0):
             return row, True
     return row, False
 

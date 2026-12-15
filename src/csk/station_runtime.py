@@ -19,6 +19,7 @@ from typing import Any
 from . import config, gateway_config, gateway_sidecar, identifiers, project_resolver, protocol_json
 from .agent_profiles import load_profile
 from .agent_profiles_store import ProfileError
+from .process_groups import signal_group as _signal_group
 from .station_store import Record, StationError, bounded, name, require
 
 
@@ -305,30 +306,6 @@ def _drain_stdout_bounded(stream: Any, *, max_bytes: int, timeout: float = 0.5) 
                     out.extend(chunk)
             return bytes(out)
     return bytes(stream.read(max_bytes) or b"")
-
-
-
-def _signal_group(pgid: int, sig: int, leader: subprocess.Popen[bytes] | None = None) -> bool:
-    """Send ``sig`` to a session group; return False once the group is gone.
-
-    macOS refuses a signal to a group whose members are all zombies with
-    EPERM instead of ESRCH, for example while the exited leader is not reaped
-    yet. When the caller owns the leader, reap it and ask once more. A group
-    that still answers EPERM keeps a member csk may not signal, so it counts
-    as present and callers fail closed.
-    """
-    for attempt in (0, 1):
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            if leader is None or attempt:
-                return True
-            leader.poll()
-            continue
-        return True
-    return True
 
 
 class Headless:

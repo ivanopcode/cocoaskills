@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 from . import gateway_sidecar, protocol_json
 from .agent_run import launch_plan
+from .process_groups import signal_group
 from .station_runtime import (
     NoStart,
     StationGatewayLease,
@@ -260,17 +261,13 @@ class OpenCodeServer:
                 for sig in sigs:
                     if proc.poll() is not None:
                         break
-                    try:
-                        os.killpg(proc.pid, sig)
-                    except ProcessLookupError:
+                    if not signal_group(proc.pid, sig, proc):
                         break
                     try:
                         proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
                         continue
-                    try:
-                        os.killpg(proc.pid, 0)
-                    except ProcessLookupError:
+                    if not signal_group(proc.pid, 0, proc):
                         break
             else:
                 if proc.poll() is None:
@@ -291,9 +288,7 @@ class OpenCodeServer:
             if proc.stdout:
                 proc.stdout.close()
             if sys.platform != "win32" and hasattr(os, "killpg"):
-                try:
-                    os.killpg(proc.pid, 0)
-                except ProcessLookupError:
+                if not signal_group(proc.pid, 0, proc):
                     return proc.returncode is not None
                 return False
             return proc.returncode is not None

@@ -28,10 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lock no longer advise `csk recover --rollback` for a publication that
   another csk process is committing at that moment. The check looks again for
   up to a second; a journal that stays is still reported as unfinished.
-- The headless station runtime no longer fails with `PermissionError` on
-  macOS when it signals a process group whose only member is an exited but
-  unreaped leader. It reaps its own leader and asks again; a group that still
-  refuses the signal counts as running.
+- csk no longer fails with `PermissionError` on macOS when it signals a
+  process group whose only member is an exited but unreaped leader. This hit
+  the headless station runtime, the harness model catalogue check (a passed
+  `csk run --check` could report `environment_model_check_failed`), stopping
+  the OpenCode server, closing a live session and reading a station process
+  lease. csk now reaps its own leader and asks again; a group that still
+  refuses the signal counts as running, and a station lease stays held.
 - Native Go builds on macOS and Windows no longer refuse with
   `build_execution_worker_identity_invalid`. In 0.26.0 the go-v1 worker loaded
   `httpx`, `httpcore`, `h11`, `certifi` and `truststore` through `csk.cli`,
