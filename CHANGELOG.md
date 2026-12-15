@@ -16,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On recent macOS (observed on 27.2) `net.inet.tcp.pcblist_n` reports only
+  the caller's own sockets, so csk could not see the owner of a loopback
+  socket held by another process. Attached and managed local model endpoints
+  refused with `local_model_custody_mismatch`, and the GUI host relay refused
+  its own app with `gateway_peer_uid_unauthorized`. csk now also looks for the
+  socket among the current user's processes through libproc; a socket of
+  another user stays unknown and is still refused. Local model ownership also
+  checks the listening socket when the probe connection has already closed.
+- The headless station runtime no longer fails with `PermissionError` on
+  macOS when it signals a process group whose only member is an exited but
+  unreaped leader. It reaps its own leader and asks again; a group that still
+  refuses the signal counts as running.
 - Native Go builds on macOS and Windows no longer refuse with
   `build_execution_worker_identity_invalid`. In 0.26.0 the go-v1 worker loaded
   `httpx`, `httpcore`, `h11`, `certifi` and `truststore` through `csk.cli`,

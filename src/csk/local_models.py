@@ -2024,6 +2024,29 @@ def verify_loopback_tcp_listener_ownership(
                             same_user = True
                         else:
                             foreign_uid_observed = True
+                    elif sys.platform == "darwin":
+                        # As on Linux: the server may close the probe connection before the
+                        # lookup, so verify the persistent LISTEN socket UID (and the owning
+                        # engine process tree when csk manages the engine).
+                        try:
+                            listen_uid = gateway_connect._darwin_lookup_listener_uid(server_port)
+                            listener_in_tree = (
+                                listen_uid == os.getuid()
+                                and expected_pid is not None
+                                and gateway_connect._darwin_verify_child_tree_peer(
+                                    server_port, 0, expected_pid, os.getuid(), listener=True
+                                )
+                            )
+                        except gateway_connect.BrowserProxyUnsupportedError as exc:
+                            raise LocalModelError(
+                                "local_model_custody_mismatch",
+                                f"cannot verify loopback TCP listener ownership on {norm_url}: {exc}",
+                            ) from exc
+                        if listen_uid is not None:
+                            if listen_uid != os.getuid():
+                                foreign_uid_observed = True
+                            elif expected_pid is None or listener_in_tree:
+                                return
                     elif sys.platform.startswith("linux"):
                         # If the server closed the probe socket into TIME_WAIT before lookup,
                         # verify the persistent LISTEN socket UID (and owning PID tree if managed).
@@ -2061,6 +2084,18 @@ def verify_loopback_tcp_listener_ownership(
                         ) from exc
                     if in_tree:
                         return
+                    # On macOS, also check the LISTEN socket in the engine tree to avoid racing accept().
+                    if sys.platform == "darwin":
+                        try:
+                            if gateway_connect._darwin_verify_child_tree_peer(
+                                server_port, 0, expected_pid, os.getuid(), listener=True
+                            ):
+                                return
+                        except gateway_connect.BrowserProxyUnsupportedError as exc:
+                            raise LocalModelError(
+                                "local_model_custody_mismatch",
+                                f"cannot verify loopback TCP listener PID on {norm_url}: {exc}",
+                            ) from exc
                     # On Linux, also check the LISTEN socket inode directly to avoid racing accept().
                     if sys.platform.startswith("linux"):
                         listen_info = _linux_lookup_tcp_listener_uid_inode(server_port, ipv6=False)
