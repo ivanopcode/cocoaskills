@@ -237,7 +237,10 @@ def test_fix19_live_probe_runs_real_fake_claude_on_path(
     probe_env = set(json.loads(env_dump.read_text(encoding="utf-8")))
     assert "PATH" in probe_env
     assert "ANTHROPIC_API_KEY" not in probe_env and "CSK_PROBE_SENTINEL_TOKEN" not in probe_env
-    allowed = {*agent_run._CLAUDE_VERSION_PROBE_ENV_NAMES, "PATH", "LANG", "NO_COLOR", "LC_CTYPE"}
+    # macOS adds __CF_USER_TEXT_ENCODING to a process started with an empty
+    # environment, so the fake binary reports it although csk never passes it.
+    os_added = {"__CF_USER_TEXT_ENCODING"} if sys.platform == "darwin" else set()
+    allowed = {*agent_run._CLAUDE_VERSION_PROBE_ENV_NAMES, "PATH", "LANG", "NO_COLOR", "LC_CTYPE", *os_added}
     assert probe_env <= allowed, probe_env - allowed
 
 
