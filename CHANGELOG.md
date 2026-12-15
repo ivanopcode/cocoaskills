@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket among the current user's processes through libproc; a socket of
   another user stays unknown and is still refused. Local model ownership also
   checks the listening socket when the probe connection has already closed.
+- `csk run --check` and other commands that inspect state without the home
+  lock no longer advise `csk recover --rollback` for a publication that
+  another csk process is committing at that moment. The check looks again for
+  up to a second; a journal that stays is still reported as unfinished.
 - The headless station runtime no longer fails with `PermissionError` on
   macOS when it signals a process group whose only member is an exited but
   unreaped leader. It reaps its own leader and asks again; a group that still

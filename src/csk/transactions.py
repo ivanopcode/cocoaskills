@@ -14,6 +14,7 @@ import stat
 import struct
 import sys
 import threading
+import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping
@@ -29,6 +30,8 @@ from csk.locking import canonical_manager_home_identity, canonical_project_ident
 ABSENT_DIGEST = "absent"
 JOURNAL_SCHEMA = "csk-install-transaction-v1"
 _TRANSACTION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Bounded wait for an in-flight publication before a lock-free check advises recovery.
+RECOVERY_CHECK_SETTLE_SECONDS = 1.0
 _DIGEST_DOMAIN = b"csk-transaction-target-v1\0"
 _ENTRY_CONTENT_DOMAIN = b"csk-transaction-entry-content-v1\0"
 _STAGING_PREFIX_DOMAIN = b"csk-transaction-staging-prefix-v1\0"
@@ -476,7 +479,8 @@ class TransactionEngine:
         """Refuse read-before-recovery callers without changing journal state."""
         lock.assert_held()
         with self._mutex, self._witness_scope(lock):
-            self.check_recovery_for_plan()
+            # The caller holds the home lock, so no other publication can be in flight.
+            self.check_recovery_for_plan(settle_seconds=0.0)
 
     def first_pending_transaction(self) -> str | None:
         """Inspect journal names without taking a lock or authorizing recovery."""
@@ -487,9 +491,20 @@ class TransactionEngine:
         """Return all pending transaction IDs without creating files or taking locks."""
         return list(self._journal_ids())
 
-    def check_recovery_for_plan(self) -> None:
-        """Inspect journal names without creating locks or authorizing any mutation."""
+    def check_recovery_for_plan(self, *, settle_seconds: float = RECOVERY_CHECK_SETTLE_SECONDS) -> None:
+        """Inspect journal names without creating locks or authorizing any mutation.
+
+        This check runs without the home lock, so the journal it sees may belong
+        to a publication that another process is committing under that lock right
+        now. Such a journal disappears within moments, while an abandoned one
+        stays. The check therefore looks again for up to ``settle_seconds``
+        before it reports an unfinished publication and advises recovery.
+        """
         pending = self.first_pending_transaction()
+        deadline = time.monotonic() + settle_seconds
+        while pending and time.monotonic() < deadline:
+            time.sleep(0.02)
+            pending = self.first_pending_transaction()
         if pending:
             raise TransactionError(
                 "transaction_recovery_required: unfinished publication; "
