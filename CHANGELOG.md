@@ -35,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the OpenCode server, closing a live session and reading a station process
   lease. csk now reaps its own leader and asks again; a group that still
   refuses the signal counts as running, and a station lease stays held.
+- Gateway login, token refresh and logout on Windows no longer fail with
+  `PermissionError: [WinError 5] Access is denied` when a running gateway
+  relay is reading the session's `.epoch` file at that moment. Windows refuses
+  to replace a file that another handle holds open; csk now retries the
+  replace for up to two seconds and still fails if the file stays held.
 - Native Go builds on macOS and Windows no longer refuse with
   `build_execution_worker_identity_invalid`. In 0.26.0 the go-v1 worker loaded
   `httpx`, `httpcore`, `h11`, `certifi` and `truststore` through `csk.cli`,

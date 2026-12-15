@@ -1457,6 +1457,39 @@ def _ensure_private_dir(path: Path, *, create: bool, strict_0700: bool = True) -
     return True
 
 
+# Windows refuses to replace a file while another handle holds it open without
+# FILE_SHARE_DELETE, and every Python reader opens files that way. A running
+# gateway relay reads its ``.epoch`` file every poll interval in a worker
+# thread, so ``csk gateway login`` can land inside such a read; antivirus
+# scanners and the search indexer hold fresh files the same way. Each of these
+# holders closes its handle within milliseconds, so the replace is retried for
+# a bounded time and then fails as before.
+_IS_WINDOWS = sys.platform == "win32"
+_WINDOWS_REPLACE_RETRY_WINERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_WINDOWS_REPLACE_RETRY_SECONDS = 2.0
+_WINDOWS_REPLACE_RETRY_MAX_DELAY = 0.05
+
+
+def _replace_waiting_for_windows_readers(source: Path, target: Path) -> None:
+    """``os.replace`` that waits out a transient Windows holder of ``target``."""
+    if not _IS_WINDOWS:
+        os.replace(source, target)
+        return
+    deadline = time.monotonic() + _WINDOWS_REPLACE_RETRY_SECONDS
+    delay = 0.005
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _WINDOWS_REPLACE_RETRY_WINERRORS:
+                raise
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(delay)
+        delay = min(delay * 2, _WINDOWS_REPLACE_RETRY_MAX_DELAY)
+
+
 def _write_file_0600_atomic(path: Path, data: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=".gw-", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
@@ -1471,7 +1504,7 @@ def _write_file_0600_atomic(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        _replace_waiting_for_windows_readers(tmp_path, path)
     finally:
         if fd >= 0:
             os.close(fd)
