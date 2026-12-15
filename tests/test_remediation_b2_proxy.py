@@ -1232,11 +1232,13 @@ class _FakeListpids:
 # Claim: the current-user PID listing reads proc_listpids as a byte count,
 # filters by the effective UID, skips empty slots and stays inside the buffer
 # when the kernel over-reports.
-def test_current_uid_pids_reads_a_byte_count_and_skips_empty_slots() -> None:
+def test_current_uid_pids_reads_a_byte_count_and_skips_empty_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The listing itself is macOS-only; a fixed effective UID lets the parsing run on every host.
+    monkeypatch.setattr(gateway_connect.os, "geteuid", lambda: 501, raising=False)
     lib = _FakeListpids([0, 41, 42, 0, 43], overreport_bytes=4096)
     assert gateway_connect._darwin_current_uid_pids(lib) == [41, 42, 43]
     sizing, fill = lib.calls
-    assert sizing == (gateway_connect._PROC_UID_ONLY, os.geteuid(), 0)
+    assert sizing == (gateway_connect._PROC_UID_ONLY, 501, 0)
     assert fill[2] == 4 * (5 + 64)
 
 
