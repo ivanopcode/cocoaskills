@@ -686,6 +686,23 @@ finally:
         assert not (operator_home / ".claude" / ".credentials.json").exists()
 
 
+def _await_launch_lines(log: Path, timeout: float = 15.0, settle: float = 0.3) -> list[dict[str, Any]]:
+    """Return the complete JSON lines a fake browser appended to ``log``.
+
+    The fake browser creates the file before it writes its line, so existence
+    alone can show an empty log on a loaded host. Wait for a complete line,
+    then give a duplicate launch a short window to appear before reading.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if log.exists() and log.read_bytes().endswith(b"\n"):
+            break
+        time.sleep(0.05)
+    time.sleep(settle)
+    text = log.read_text(encoding="utf-8") if log.exists() else ""
+    return [json.loads(line) for line in text.splitlines(keepends=True) if line.endswith("\n")]
+
+
 # ---------------------------------------------------------------------------
 # 2. N12 OpenCode (Isolated XDG_DATA_HOME + URL Watcher), `pi`, & macOS `open` Shim
 # ---------------------------------------------------------------------------
@@ -779,11 +796,8 @@ Path({str(opencode_info)!r}).write_text(json.dumps({{
         # Ambient ~/.local/share/opencode/auth.json untouched!
         assert (operator_home / ".local" / "share" / "opencode" / "auth.json").read_text(encoding="utf-8") == "ambient-secret"
 
-        # Wait briefly for Chromium launch log; assert EXACTLY 1 launch for allowlisted URL (docs URL ignored!).
-        deadline = time.monotonic() + 3.0
-        while not launched_log.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        launches = [json.loads(line) for line in launched_log.read_text(encoding="utf-8").splitlines()]
+        # Wait for the Chromium launch log; assert EXACTLY 1 launch for allowlisted URL (docs URL ignored!).
+        launches = _await_launch_lines(launched_log)
         assert len(launches) == 1
         assert launches[0]["argv"][-1] == "https://idp.corp.example/device/start?code=OC1"
         assert all("@" not in a for a in launches[0]["argv"])
@@ -825,18 +839,25 @@ Path({str(darwin_info)!r}).write_text(json.dumps({{
             peer_verifier=lambda _pp, _lp: True,
         )
         out_darwin = capsys.readouterr().out
-        assert rc_darwin == 0, out_darwin
-        assert json.loads(out_darwin.splitlines()[-1])["login"] == "present"
+        darwin_row = json.loads(out_darwin.splitlines()[-1])
+        if sys.platform == "darwin":
+            # Only the login flow is mocked as darwin. On a real Mac, the isolated Claude Code home keeps
+            # its credential in the per-home keychain, which csk cannot inspect, so readiness stays
+            # unknown and login exits 1 even though the browser flow below completed.
+            assert rc_darwin == 1, out_darwin
+            assert darwin_row["login"] == "unknown"
+            assert darwin_row["login_detail"]["backend"] == "keychain"
+            assert darwin_row["login_detail"]["reason"] == "unqualified-backend"
+        else:
+            assert rc_darwin == 0, out_darwin
+            assert darwin_row["login"] == "present"
 
         darwin_meta = json.loads(darwin_info.read_text(encoding="utf-8"))
         assert Path(darwin_meta["open_bin"]).name == "open"
         assert darwin_meta["browser_env"] == darwin_meta["open_bin"]
         assert not Path(darwin_meta["open_bin"]).parent.exists()
 
-        deadline = time.monotonic() + 3.0
-        while not launched_log.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        darwin_launches = [json.loads(line) for line in launched_log.read_text(encoding="utf-8").splitlines()]
+        darwin_launches = _await_launch_lines(launched_log)
         assert len(darwin_launches) == 1
         assert darwin_launches[0]["argv"][-1] == "https://idp.corp.example/claude-oauth"
 
