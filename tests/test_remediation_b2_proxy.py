@@ -804,7 +804,7 @@ def _patch_proc_net_tcp(monkeypatch: pytest.MonkeyPatch, content: str | BaseExce
     orig = Path.read_text
 
     def fake_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
-        if str(self) == "/proc/net/tcp":
+        if self.as_posix() == "/proc/net/tcp":
             if isinstance(content, BaseException):
                 raise content
             return content

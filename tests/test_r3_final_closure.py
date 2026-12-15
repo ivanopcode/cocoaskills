@@ -582,6 +582,10 @@ def test_darwin_tmp_symlink_ancestor_custody_allows_subdir_and_refuses_direct_le
     assert exc_nonsticky.value.code == "local_model_executable_untrusted"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="dyld search paths are ':'-separated darwin paths; Windows drive letters contain ':'",
+)
 def test_darwin_macho_lc_rpath_dotdot_escape_and_cs_runtime_enforcement(tmp_path: Path) -> None:
     # 1. Pure-Python Mach-O CS_RUNTIME (0x10000) & __RESTRICT detection on thin LE/BE + fat binaries.
     thin_rt = _write_exec(tmp_path / "thin-rt", _build_macho_64(endian="<", cs_flags=0x00010000))

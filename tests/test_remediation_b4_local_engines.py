@@ -1223,6 +1223,10 @@ def test_fix43_hardened_expected_closure_sha_admin_pinned_root_and_policy_before
             assert compiled.closure_dir == csk_home / "models" / "closures" / root_sha
 
 
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"},
+    reason="managed agent environments and profiles run on Linux and macOS only",
+)
 def test_fix43_managed_shared_reuse_fingerprint_unlocked_false_wins_and_programmatic_local_binding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

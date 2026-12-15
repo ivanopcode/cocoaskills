@@ -28,6 +28,8 @@ from typing import Any
 import httpx
 import pytest
 
+from platform_paths_support import absolute
+
 from csk import (
     catalog,
     config,
@@ -950,8 +952,8 @@ def test_verbatim_model_bundle_digest_vectors(vector: dict[str, Any]) -> None:
 )
 def test_verbatim_local_file_confinement_vectors(vector: dict[str, Any]) -> None:
     assert len(_VERBATIM_MFET_LOCAL_FILE_VECTORS) == 5
-    roots = vector["inputs"]["local_file_allowed_roots"]
-    target = vector["inputs"]["local_file_path"]
+    roots = [absolute(root) for root in vector["inputs"]["local_file_allowed_roots"]]
+    target = absolute(vector["inputs"]["local_file_path"])
     verdict = vector["expected"]["verdict"]
     if verdict == "admit":
         matched_root, rel_parts = model_fetchers.LocalFileFetcher._match_allowed_root(target, roots)
@@ -1057,8 +1059,9 @@ def test_config_and_local_file_fetcher_refuse_bare_roots_and_ancestor_symlinks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. config._parse_network_config refuses bare filesystem/drive roots while admitting real dirs.
-    ok_net = config._parse_network_config({"local_file_allowed_roots": ["/var/shared-models", "~/models"]})
-    assert ok_net.local_file_allowed_roots == ("/var/shared-models", "~/models")
+    shared = absolute("/var/shared-models")
+    ok_net = config._parse_network_config({"local_file_allowed_roots": [shared, "~/models"]})
+    assert ok_net.local_file_allowed_roots == (shared, "~/models")
 
     for bare_root in ("/", "///", "/.", "/..", "C:\\", "C:/", "C:", "\\\\?\\C:\\"):
         with pytest.raises(config.ConfigError, match="network_config_invalid"):

@@ -159,6 +159,9 @@ def test_fix08_darwin_proc_listchildpids_counts_pids_not_bytes_and_sets_abi(
     and declare explicit libproc argtypes/restype."""
     my_uid = 501
     monkeypatch.setattr(os, "getuid", lambda: my_uid, raising=False)
+    # The Darwin observer refuses to read a UID on Windows; the PID-count
+    # handling under test is platform independent, so supply the UID directly.
+    monkeypatch.setattr(station_gui_observer, "_posix_uid", lambda: my_uid)
 
     # Tree:
     #   100 -> [101, 102] (2 children: old got // 4 == 0 missed ALL!)
