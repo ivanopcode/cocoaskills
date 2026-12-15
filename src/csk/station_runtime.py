@@ -307,6 +307,30 @@ def _drain_stdout_bounded(stream: Any, *, max_bytes: int, timeout: float = 0.5) 
     return bytes(stream.read(max_bytes) or b"")
 
 
+
+def _signal_group(pgid: int, sig: int, leader: subprocess.Popen[bytes] | None = None) -> bool:
+    """Send ``sig`` to a session group; return False once the group is gone.
+
+    macOS refuses a signal to a group whose members are all zombies with
+    EPERM instead of ESRCH, for example while the exited leader is not reaped
+    yet. When the caller owns the leader, reap it and ask once more. A group
+    that still answers EPERM keeps a member csk may not signal, so it counts
+    as present and callers fail closed.
+    """
+    for attempt in (0, 1):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            if leader is None or attempt:
+                return True
+            leader.poll()
+            continue
+        return True
+    return True
+
+
 class Headless:
     def __init__(
         self,
@@ -484,9 +508,7 @@ class Headless:
                 if child.poll() is not None:
                     self.child = None
                     if sys.platform != "win32":
-                        try:
-                            os.killpg(child.pid, 0)
-                        except ProcessLookupError:
+                        if not _signal_group(child.pid, 0, child):
                             self.group = None
                     else:
                         self.group = None
@@ -509,10 +531,7 @@ class Headless:
             orphan_group = self.group if child is None else None
             if child is not None:
                 if sys.platform != "win32":
-                    try:
-                        os.killpg(child.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                    _signal_group(child.pid, signal.SIGTERM, child)
                 elif child.poll() is None:
                     with contextlib.suppress(OSError):
                         child.terminate()
@@ -524,18 +543,14 @@ class Headless:
                     if self.group == orphan_group:
                         self.group = None
                 return True
-            try:
-                os.killpg(orphan_group, signal.SIGTERM)
-            except ProcessLookupError:
+            if not _signal_group(orphan_group, signal.SIGTERM):
                 with self.lock:
                     if self.group == orphan_group:
                         self.group = None
                 return True
             deadline = time.monotonic() + 0.5
             while True:
-                try:
-                    os.killpg(orphan_group, 0)
-                except ProcessLookupError:
+                if not _signal_group(orphan_group, 0):
                     with self.lock:
                         if self.group == orphan_group:
                             self.group = None
@@ -543,13 +558,10 @@ class Headless:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.02)
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(orphan_group, signal.SIGKILL)
+            _signal_group(orphan_group, signal.SIGKILL)
             kill_deadline = time.monotonic() + 0.5
             while True:
-                try:
-                    os.killpg(orphan_group, 0)
-                except ProcessLookupError:
+                if not _signal_group(orphan_group, 0):
                     with self.lock:
                         if self.group == orphan_group:
                             self.group = None
@@ -563,8 +575,7 @@ class Headless:
             with self.lock:
                 if self.child is child and child.poll() is None:
                     if sys.platform != "win32":
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(child.pid, signal.SIGKILL)
+                        _signal_group(child.pid, signal.SIGKILL, child)
                     else:
                         with contextlib.suppress(OSError):
                             child.kill()
@@ -573,20 +584,15 @@ class Headless:
             return child.poll() is not None
         deadline = time.monotonic() + 0.5
         while True:
-            try:
-                os.killpg(child.pid, 0)
-            except ProcessLookupError:
+            if not _signal_group(child.pid, 0, child):
                 return True
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.02)
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
+        _signal_group(child.pid, signal.SIGKILL, child)
         kill_deadline = time.monotonic() + 0.5
         while True:
-            try:
-                os.killpg(child.pid, 0)
-            except ProcessLookupError:
+            if not _signal_group(child.pid, 0, child):
                 return True
             if time.monotonic() >= kill_deadline:
                 return False

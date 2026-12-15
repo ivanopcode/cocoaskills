@@ -31,6 +31,8 @@ from typing import Any
 
 import pytest
 
+from process_state_support import exited_unreaped_or_gone
+
 from csk import (
     agent_config,
     agent_env,
@@ -1055,17 +1057,7 @@ def test_headless_deliver_fast_exit_zombie_guard(
     def _wait_zombie_and_raise(err_msg: str) -> Callable[..., None]:
         def _fake_bind(root: Path, fragment: dict[str, Any], pid: int, holder: str, *, station: str = "") -> None:
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                if sys.platform == "linux":
-                    stat_path = Path("/proc") / str(pid) / "stat"
-                    if not stat_path.exists():
-                        break
-                    tail = stat_path.read_bytes().rpartition(b")")[2].split()
-                    if tail and tail[0] in (b"Z", b"X", b"x"):
-                        break
-                else:
-                    time.sleep(0.05)
-                    break
+            while time.monotonic() < deadline and not exited_unreaped_or_gone(pid):
                 time.sleep(0.005)
             raise ValueError(err_msg)
 
