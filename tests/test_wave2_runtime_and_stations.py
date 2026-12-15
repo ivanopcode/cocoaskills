@@ -1256,8 +1256,10 @@ def test_n20_foreground_supervised_popen_sig_dfl_single_sigint_and_sigterm(
             assert sigint_before is signal.default_int_handler, repr(sigint_before)
             assert sigquit_before == signal.SIG_DFL, repr(sigquit_before)
 
-            Path(sys.argv[1]).write_text("ready", encoding="utf-8")
             try:
+                # Report readiness inside the try block: the driver sends SIGINT as
+                # soon as it sees the file, and it must land in this handler.
+                Path(sys.argv[1]).write_text("ready", encoding="utf-8")
                 deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:
                     time.sleep(0.05)
