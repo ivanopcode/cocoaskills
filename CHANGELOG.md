@@ -40,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   relay is reading the session's `.epoch` file at that moment. Windows refuses
   to replace a file that another handle holds open; csk now retries the
   replace for up to two seconds and still fails if the file stays held.
+- Local model engines are no longer refused as
+  `local_model_executable_untrusted` when `otool`, `readelf` or `ldd` takes
+  more than ten seconds on a heavily loaded machine. These tools now get a
+  one-minute hang guard; a tool that does not answer within it still fails
+  closed.
 - Native Go builds on macOS and Windows no longer refuse with
   `build_execution_worker_identity_invalid`. In 0.26.0 the go-v1 worker loaded
   `httpx`, `httpcore`, `h11`, `certifi` and `truststore` through `csk.cli`,
