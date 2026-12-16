@@ -36,7 +36,7 @@ csk install
 
 ## Формат файла `catalog.json`
 
-`csk 0.26.0` поддерживает компактный формат **`schema_version: 1`** (пример ниже) и канонический формат Curator v2 (**`"type": "curator-catalog/2"`, `"schema_version": 2`**).
+`csk 0.26.0` поддерживает компактный формат **`schema_version: 1`** (пример ниже) и канонический формат v2 (**`"type": "curator-catalog/2"`, `"schema_version": 2`**).
 
 ### Поля верхнего уровня
 

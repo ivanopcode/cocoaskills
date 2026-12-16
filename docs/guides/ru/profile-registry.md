@@ -43,7 +43,7 @@ cd ~/work/api && csk run .
 
 ## Формат записей в `catalog.json`
 
-`csk 0.26.0` принимает как компактный формат `schema_version: 1` (показан ниже), так и канонический формат Curator v2 (`"type": "curator-catalog/2"`, `"schema_version": 2`).
+`csk 0.26.0` принимает как компактный формат `schema_version: 1` (показан ниже), так и канонический формат v2 (`"type": "curator-catalog/2"`, `"schema_version": 2`).
 
 ### Записи профилей (`profiles`)
 
