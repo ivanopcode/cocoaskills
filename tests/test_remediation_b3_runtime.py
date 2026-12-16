@@ -24,6 +24,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 import pytest
 
+from process_state_support import exited_unreaped_or_gone
+
 from csk import (
     agent_env,
     agent_login,
@@ -884,25 +886,51 @@ def test_fix13_live_session_codex_app_server_custom_only_propagates_selected_pro
 # ---------------------------------------------------------------------------
 
 
+_HAS_PROCESS_STATE_PROBE = sys.platform.startswith("linux") or sys.platform == "darwin"
+
+
+def _wait_for_child_exit_without_reaping(pid: int, timeout: float) -> bool:
+    """Poll until child ``pid`` has exited, leaving it unreaped for its ``Popen``.
+
+    Returns False if the child is still running at the deadline.
+    """
+    deadline = time.monotonic() + timeout
+    while not exited_unreaped_or_gone(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+@pytest.mark.skipif(not _HAS_PROCESS_STATE_PROBE, reason="process state probe exists for Linux and macOS only")
+def test_fix14_child_exit_wait_neither_returns_early_nor_reaps() -> None:
+    # Claim: the exit wait that stages the fast-exit race below reports a running child as
+    # running at its deadline, and reports an exited child without reaping it, so Popen still
+    # collects the child's own exit status.
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert _wait_for_child_exit_without_reaping(live.pid, 0.2) is False
+        assert live.poll() is None
+    finally:
+        live.kill()
+        live.wait()
+
+    exited = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(23)"])
+    assert _wait_for_child_exit_without_reaping(exited.pid, 60.0) is True
+    assert exited.wait(timeout=10) == 23
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX foreground supervision required")
+@pytest.mark.skipif(not _HAS_PROCESS_STATE_PROBE, reason="process state probe exists for Linux and macOS only")
 def test_fix14_fast_exit_zombie_bind_process_returns_clean_exit_code() -> None:
-    # Fast-exiting child: simulate bind_process seeing exited/zombie child and raising environment_lease_release_unconfirmed.
+    # Claim: when bind_process reports environment_lease_release_unconfirmed for a child that has
+    # already exited, the supervisor returns the child's own exit status (17, then 0); a live child
+    # with that error, or an exited child with a different error, still raises.
+    # The race is staged by waiting for the child's actual exit, not for a fixed delay: a loaded
+    # macOS runner once needed more than 50 ms to run `python -c pass`, and the child was still
+    # alive when the error was raised.
     def _race_on_spawn(pid: int) -> None:
-        # Wait briefly so the child enters zombie/exited state before raising.
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if sys.platform == "linux":
-                stat_path = Path("/proc") / str(pid) / "stat"
-                if not stat_path.exists():
-                    break
-                raw = stat_path.read_bytes()
-                tail = raw.rpartition(b")")[2].split()
-                if tail and tail[0] in (b"Z", b"X", b"x"):
-                    break
-            else:
-                time.sleep(0.05)
-                break
-            time.sleep(0.005)
+        assert _wait_for_child_exit_without_reaping(pid, 60.0), "child did not exit"
         raise ValueError("environment_lease_release_unconfirmed")
 
     rc17 = agent_run._run_supervised_foreground(
@@ -932,7 +960,7 @@ def test_fix14_fast_exit_zombie_bind_process_returns_clean_exit_code() -> None:
 
     # Negative control 2: exited child where on_spawn raises a DIFFERENT error MUST NOT swallow it!
     def _different_err_after_exit(pid: int) -> None:
-        time.sleep(0.1)
+        assert _wait_for_child_exit_without_reaping(pid, 60.0), "child did not exit"
         raise ValueError("environment_home_leased")
 
     with pytest.raises(ValueError, match=r"^environment_home_leased$"):
