@@ -1111,6 +1111,31 @@ def test_headless_deliver_fast_exit_zombie_guard(
             headless_other.deliver("hello", "next_turn", None)
         assert not res_file.exists()
 
+        # 5. A child still running when bind_process refuses with environment_lease_release_unconfirmed
+        #    and exiting within the grace is a fast exit too (macOS: libproc stops identifying a child
+        #    inside exit before it can be waited for). Its receipt is returned and the reservation
+        #    released. The grace is raised to 60 s so a loaded runner cannot outlast it.
+        _write_exec(
+            bin_dir,
+            "claude",
+            """
+            import json, sys, time
+            time.sleep(0.3)
+            print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-finishing-ok"}))
+            sys.exit(0)
+            """,
+        )
+        headless_finishing = station_runtime.Headless(rec, claude_frag, st_dir, lease_fd)
+        monkeypatch.setattr(agent_process_lease, "EXIT_IN_PROGRESS_GRACE_SECONDS", 60.0)
+        monkeypatch.setattr(
+            agent_process_lease,
+            "bind_process",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("environment_lease_release_unconfirmed")),
+        )
+        assert headless_finishing.deliver("hello", "next_turn", None) == "sess-finishing-ok"
+        assert not res_file.exists()
+        assert headless_finishing.status() == "idle"
+
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX runtime required")
 def test_agent_run_detached_bg_flag_smuggled_past_option_value_double_dash(

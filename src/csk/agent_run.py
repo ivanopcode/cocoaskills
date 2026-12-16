@@ -3240,12 +3240,16 @@ def _run_supervised_foreground(
             try:
                 on_spawn(int(child.pid))
             except ValueError as exc:
-                # A fast-exiting child can terminate (entering zombie/dead state) before
-                # bind_process inspects its incarnation. If the child has already exited,
-                # return its exit status cleanly instead of raising a false lease failure.
-                if str(exc) == "environment_lease_release_unconfirmed" and child.poll() is not None:
-                    rc = int(child.returncode)
-                    return (128 + (-rc)) if rc < 0 else rc
+                # A fast-exiting child can be gone, or still inside exit, when bind_process
+                # inspects its incarnation. If it exits within the grace, return its exit
+                # status instead of a false lease failure; a child that keeps running is
+                # stopped below and the refusal stands.
+                if str(exc) == "environment_lease_release_unconfirmed":
+                    from .agent_process_lease import exited_after_unconfirmed_release
+
+                    if exited_after_unconfirmed_release(child):
+                        rc = int(child.returncode)
+                        return (128 + (-rc)) if rc < 0 else rc
                 if child.poll() is None:
                     with contextlib.suppress(OSError):
                         child.terminate()

@@ -6,6 +6,7 @@ import os
 import re
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import uuid
@@ -171,6 +172,29 @@ def bind_process(root: Path, fragment: dict[str, Any], pid: int, holder: str, *,
         if station:
             changes[guard] = None
         _publish(root, lock, changes)
+
+
+# On macOS a child that is inside exit can no longer be identified through libproc,
+# yet it is not a zombie yet, so Popen.poll() still reports it running. bind_process
+# then refuses with environment_lease_release_unconfirmed for a child that is only
+# finishing. A child that exits within this bound is treated as a fast exit; one
+# that keeps running is still refused.
+EXIT_IN_PROGRESS_GRACE_SECONDS = 5.0
+
+
+def exited_after_unconfirmed_release(child: subprocess.Popen[Any]) -> bool:
+    """Report whether ``child`` exits within the grace after an unconfirmed release.
+
+    Callers use this only after ``bind_process`` refused with
+    ``environment_lease_release_unconfirmed``. The child is waited for through its
+    own ``Popen``, so ``child.returncode`` holds its exit status when this returns
+    True. A child still running at the deadline is left to the caller to stop.
+    """
+    try:
+        child.wait(timeout=EXIT_IN_PROGRESS_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 def status(root: Path, profile: str, env_id: str) -> dict[str, Any]:

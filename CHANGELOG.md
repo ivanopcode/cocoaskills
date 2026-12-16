@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the OpenCode server, closing a live session and reading a station process
   lease. csk now reaps its own leader and asks again; a group that still
   refuses the signal counts as running, and a station lease stays held.
+- On macOS, `csk run` and station turns no longer fail with
+  `environment_lease_release_unconfirmed` (exit code 4) when the agent exits
+  just as csk records its process lease. macOS stops identifying a process
+  that is inside exit before it can be waited for; csk now waits up to five
+  seconds for such a process and returns its own exit status. A process that
+  is still running after that is stopped and refused as before.
 - Gateway login, token refresh and logout on Windows no longer fail with
   `PermissionError: [WinError 5] Access is denied` when a running gateway
   relay is reading the session's `.epoch` file at that moment. Windows refuses

@@ -418,7 +418,7 @@ class Headless:
         with self.lock:
             if self.stopping or self.child or self.group:
                 raise NoStart("station_not_idle")
-            from .agent_process_lease import station_reservation, bind_process
+            from .agent_process_lease import bind_process, exited_after_unconfirmed_release, station_reservation
             root = self.path.parent.parent
             station_reservation(root, self.fragment, self.record["id"], reserve=True)
             try:
@@ -434,7 +434,7 @@ class Headless:
             try:
                 bind_process(root, self.fragment, child.pid, "csk-station", station=self.record["id"])
             except ValueError as exc:
-                if str(exc) == "environment_lease_release_unconfirmed" and child.poll() is not None:
+                if str(exc) == "environment_lease_release_unconfirmed" and exited_after_unconfirmed_release(child):
                     if child.stdin is not None:
                         with contextlib.suppress(OSError):
                             child.stdin.close()
