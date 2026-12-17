@@ -25,6 +25,7 @@ from csk import (
     config,
     gateway_config,
     gateway_connect,
+    gateway_keychain,
     gateway_proxy,
     mcp_authenticode,
     model_backend,
@@ -732,10 +733,11 @@ def test_connect_relay_epoch_watcher_calls_confirm_observed_after_reverify(tmp_p
     epoch_file = tmp_path / "gateway.epoch"
 
     def _write_epoch(epoch: int, gen: int, *, revoked: bool = False) -> None:
-        epoch_file.write_text(
-            json.dumps({"epoch": epoch, "login_generation": gen, "revoked": revoked}) + "\n",
-            encoding="utf-8",
-        )
+        # Atomic, like `csk gateway login`: the relay polls this file every
+        # 0.05 s, and a poll that read a half-written file would latch a
+        # revocation the assertions below do not expect.
+        document = json.dumps({"epoch": epoch, "login_generation": gen, "revoked": revoked}) + "\n"
+        gateway_keychain._write_file_0600_atomic(epoch_file, document.encode("utf-8"))
 
     _write_epoch(1, 1)
 

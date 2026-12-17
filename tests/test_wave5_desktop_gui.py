@@ -38,6 +38,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import ssl
 import stat
@@ -1415,6 +1416,7 @@ def test_n26_observer_darwin_6tuple_compat_linux_real_and_windows_unit(
                 "-c",
                 "import subprocess, sys, time; "
                 "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                "sys.stdout.write('ready\\n'); sys.stdout.flush(); "
                 "time.sleep(30)",
                 "--proxy-server=http://127.0.0.1:45678",
             ],
@@ -1427,10 +1429,19 @@ def test_n26_observer_darwin_6tuple_compat_linux_real_and_windows_unit(
                 "HTTPS_PROXY": "http://127.0.0.1:45678",
             },
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
         try:
+            # Popen returns when execve closes the CLOEXEC error pipe, before
+            # the kernel publishes the new argv and environment in
+            # /proc/<pid>/{cmdline,environ}; reading them then can find
+            # nothing.  The child's own readiness line proves the interpreter
+            # runs, so both are complete before the observer looks.
+            assert proc.stdout is not None
+            readable, _, _ = select.select([proc.stdout], [], [], 30.0)
+            assert readable, "the observed child did not report readiness within 30 s"
+            assert proc.stdout.readline() == b"ready\n"
             lin_ident = lin.identity(proc.pid)
             assert lin_ident is not None and len(lin_ident) == 6
             assert lin_ident[0] == proc.pid
@@ -1459,6 +1470,8 @@ def test_n26_observer_darwin_6tuple_compat_linux_real_and_windows_unit(
                         pass
             proc.terminate()
             proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
         assert lin.identity(proc.pid) is None
 
     # WindowsObserver fails closed cleanly on non-Windows when ctypes.windll is absent.

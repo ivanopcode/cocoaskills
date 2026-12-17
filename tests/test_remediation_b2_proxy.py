@@ -1394,7 +1394,85 @@ def test_fix30_sidecar_windows_incarnation_prototypes(monkeypatch: pytest.Monkey
 
 
 def _write_epoch(path: Path, epoch: int, gen: int, revoked: bool = False) -> None:
-    path.write_text(json.dumps({"epoch": epoch, "login_generation": gen, "revoked": revoked}), encoding="utf-8")
+    # Write through csk's own atomic writer, as `csk gateway login` does. A
+    # truncate-and-write could hand a live relay's poll an empty file, which
+    # the pin rightly treats as malformed custody and latches as revoked; the
+    # writer also waits out the poll's Windows read handle before replacing.
+    document = json.dumps({"epoch": epoch, "login_generation": gen, "revoked": revoked})
+    gateway_keychain._write_file_0600_atomic(path, document.encode("utf-8"))
+
+
+_WINDOWS_SHARING_WINERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+
+
+def _unlink_waiting_for_windows_readers(path: Path, *, timeout: float = 2.0) -> None:
+    # A live relay reads `.epoch` in a worker thread every poll, and Windows
+    # refuses to delete a file that such a read holds open. The read closes
+    # within milliseconds, so retry only those two errors, and only briefly.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            path.unlink()
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _WINDOWS_SHARING_WINERRORS or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.005)
+
+
+def _permission_error(winerror: int | None) -> PermissionError:
+    exc = PermissionError(errno.EACCES, "simulated holder")
+    if winerror is not None:
+        exc.winerror = winerror  # set by Windows from the API error; absent on POSIX
+    return exc
+
+
+# Claim: the test-side delete waits out only the two Windows sharing errors a
+# relay poll can cause, gives up at its deadline, and lets any other
+# PermissionError through on the first attempt, so it cannot hide a real
+# refusal. Simulated with a patched Path.unlink; real Windows handles are
+# exercised by the relay tests below on the Windows CI lanes.
+@pytest.mark.parametrize(
+    ("winerror", "failures", "expect_deleted", "expect_attempts"),
+    [
+        (32, 3, True, 4),
+        (5, 3, True, 4),
+        (32, None, False, None),
+        (None, 1, False, 1),
+        (13, 1, False, 1),
+    ],
+)
+def test_epoch_unlink_helper_retries_only_windows_sharing_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    winerror: int | None,
+    failures: int | None,
+    expect_deleted: bool,
+    expect_attempts: int | None,
+) -> None:
+    target = tmp_path / "corp.epoch"
+    target.write_text("{}", encoding="utf-8")
+    real_unlink = Path.unlink
+    attempts = {"n": 0}
+
+    def held_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == target:
+            attempts["n"] += 1
+            if failures is None or attempts["n"] <= failures:
+                raise _permission_error(winerror)
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", held_unlink)
+    if expect_deleted:
+        _unlink_waiting_for_windows_readers(target, timeout=2.0)
+    else:
+        with pytest.raises(PermissionError):
+            _unlink_waiting_for_windows_readers(target, timeout=0.05)
+    assert target.exists() is not expect_deleted
+    if expect_attempts is not None:
+        assert attempts["n"] == expect_attempts
+    else:
+        assert attempts["n"] > 1  # a held file was retried until the deadline
 
 
 def test_fix23_epoch_pin_relogin_deletion_and_transient(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1493,7 +1571,7 @@ async def test_fix23_p1_deleted_epoch_revokes_inflight_stream(tmp_path: Path) ->
             while b"hello" not in got:
                 got.extend(await asyncio.wait_for(r.read(4096), 5.0))
             assert not proxy.revoked  # positive control while .epoch is intact
-            epoch.unlink()
+            _unlink_waiting_for_windows_readers(epoch)
             tail = await asyncio.wait_for(r.read(), 3.0)
             assert b"0\r\n\r\n" not in tail
             w.close()

@@ -1565,8 +1565,8 @@ def test_late_success_is_refused_instead_of_returning_after_the_deadline() -> No
 @pytest.mark.parametrize(
     ("stages", "delay", "budget", "expect"),
     [
-        ("init", 0.6, 6.0, "success"),
-        ("fetch", 0.6, 6.0, "success"),
+        ("init", 0.6, 60.0, "success"),
+        ("fetch", 0.6, 60.0, "success"),
         ("both", 3.0, 6.0, "refusal"),
     ],
 )
@@ -1575,9 +1575,13 @@ def test_shared_deadline_reaches_real_lane(
 ) -> None:
     """One absolute budget covers the real lane's init and fetch stages.
 
-    The trusted Git wrapper is delayed at the named stages while the
-    transport budget stays fixed: a single delayed stage still verifies
-    within budget, delaying both exceeds the budget and refuses.  This is
+    The trusted Git wrapper is delayed at the named stages.  The refusal
+    case proves the budget is shared: a per-stage 6.0 s budget would admit
+    each 3.0 s delay, the shared one cannot admit both.  The success cases
+    are positive controls that a lane with one delayed stage still
+    verifies.  Their budget is generous because on a loaded Windows runner
+    the real lane through the ``.bat`` wrapper took about 5 s on its own,
+    so a 6.0 s budget left too little margin for the 0.6 s delay.  This is
     the outer cumulative-budget regression, not exhaustive per-stage
     certification.
     """
