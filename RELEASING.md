@@ -73,11 +73,18 @@ skipped and prints the exact later command with `FILE` as the notes placeholder.
    signs the commit, and opens a pull request to `main`.
 3. It waits for required checks, confirms the pull-request head did not change,
    records an exact-head review comment, and pushes that reviewed head to
-   `refs/heads/main` as a fast-forward.
+   `refs/heads/main` as a fast-forward. GitHub registers the checks of a new
+   pull request a few seconds after it opens, and until then `gh pr checks`
+   answers `no checks reported on the 'release/vVERSION' branch`. On exactly
+   that answer the script reads again, at most 30 reads 10 seconds apart,
+   and then refuses; any other unreadable answer refuses at once.
 4. It confirms `origin/main` equals the reviewed head, then runs
-   `delivery trunk-verify --head <head>`. The script requires exit code `0`
-   and one valid `delivery.trunk-verify/v1` JSON document whose `head` exactly
-   matches the release SHA, `verdict` is `green`, and `exit_code` is `0`. Red
+   `delivery trunk-verify --head <head> --timeout 5h`. The trunk push
+   pipeline takes 2-2.5 hours, longer than the 60-minute default wait of
+   `delivery`, and a timeout there is an unknown verdict. The script
+   requires exit code `0` and one valid `delivery.trunk-verify/v1` JSON
+   document whose `head` exactly matches the release SHA, `verdict` is
+   `green`, and `exit_code` is `0`. Red
    returns exit code `1`; unknown, unavailable, malformed, mismatched, or
    non-green evidence returns exit code `2`. A refusal happens before tag
    creation.

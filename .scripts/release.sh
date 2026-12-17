@@ -7,6 +7,11 @@ readonly WB_PROJECT="gitlab.wildberries.ru/portals/agentic-infra/cocoaskills"
 readonly HOMEBREW_TAP_REPOSITORY="ivanopcode/homebrew-csk"
 readonly RUN_DISCOVERY_ATTEMPTS=30
 readonly RUN_DISCOVERY_DELAY=10
+readonly CHECK_REGISTRATION_ATTEMPTS=30
+readonly CHECK_REGISTRATION_DELAY=10
+# The trunk push pipeline on main takes 2-2.5 hours, while delivery waits only
+# 60 minutes by default and then reports an unknown verdict, which refuses.
+readonly TRUNK_VERIFY_TIMEOUT="5h"
 
 release_version=""
 wb_notes=""
@@ -177,7 +182,8 @@ verify_trunk() {
   if [[ ! "$verify_head" =~ ^[0-9a-f]{40}$ ]]; then
     refuse 2 "release head is not an exact 40-character SHA"
   fi
-  if verify_output="$(quiet_external "$delivery_command" trunk-verify --head "$verify_head")"; then
+  if verify_output="$(quiet_external "$delivery_command" trunk-verify --head "$verify_head" \
+    --timeout "$TRUNK_VERIFY_TIMEOUT")"; then
     verify_status=0
   else
     verify_status=$?
@@ -898,26 +904,42 @@ run_release() {
   fi
   # Only gh's explicit no-required-checks response selects the all-check set.
   # Unknown provider failures never establish that branch protection is absent.
+  # GitHub registers the checks of a new pull request a few seconds after it
+  # opens; until then gh answers that the branch has no checks at all. Only
+  # that exact answer is read again, a bounded number of times.
   local checks_json check_verdict watch_status required_response
   local check_filter="--required"
-  if required_response="$(gh pr checks "$pr_number" --repo "$GITHUB_REPOSITORY" \
-    --required --json name,bucket,state 2>&1)"; then
-    if python3 "$support_script" pr-checks <<<"$required_response" >/dev/null 2>&1; then
-      :
-    else
-      check_verdict=$?
-      if ((check_verdict != 1 && check_verdict != 8)); then
-        refuse 2 "required pull-request checks are malformed or unknown"
+  local registration_reads=0
+  while :; do
+    registration_reads=$((registration_reads + 1))
+    if required_response="$(gh pr checks "$pr_number" --repo "$GITHUB_REPOSITORY" \
+      --required --json name,bucket,state 2>&1)"; then
+      if python3 "$support_script" pr-checks <<<"$required_response" >/dev/null 2>&1; then
+        :
+      else
+        check_verdict=$?
+        if ((check_verdict != 1 && check_verdict != 8)); then
+          refuse 2 "required pull-request checks are malformed or unknown"
+        fi
       fi
+      break
+    else
+      check_status=$?
     fi
-  else
-    check_status=$?
     if ((check_status == 1)) && [[ "$required_response" == "no required checks reported on the '$release_branch' branch" ]]; then
       check_filter=""
-    else
+      break
+    fi
+    if ((check_status != 1)) || [[ "$required_response" != "no checks reported on the '$release_branch' branch" ]]; then
       refuse 2 "cannot read required pull-request check results"
     fi
-  fi
+    if ((registration_reads >= CHECK_REGISTRATION_ATTEMPTS)); then
+      refuse 2 "pull-request checks were still not registered after $CHECK_REGISTRATION_ATTEMPTS reads $CHECK_REGISTRATION_DELAY seconds apart"
+    fi
+    if ! sleep "$CHECK_REGISTRATION_DELAY"; then
+      refuse 2 "cannot wait for pull-request checks to register"
+    fi
+  done
   if quiet_external gh pr checks "$pr_number" --repo "$GITHUB_REPOSITORY" \
     ${check_filter:+"$check_filter"} --watch --interval 10 >/dev/null; then
     watch_status=0
@@ -1078,7 +1100,8 @@ if [[ "$dry_run" == true ]]; then
   printf '%s\n' 'Dry run: no pull request, Git ref, release, or mirror will be published.'
   print_pre_gate_plan
   print_post_gate_plan
-  printf 'Dry-run gate probe on current HEAD: delivery trunk-verify --head %s\n' "$planning_head"
+  printf 'Dry-run gate probe on current HEAD: delivery trunk-verify --head %s --timeout %s\n' \
+    "$planning_head" "$TRUNK_VERIFY_TIMEOUT"
   printf '%s\n' 'The live release gates the exact cut head after its fast-forward to main.'
   verify_trunk "$delivery_command" "$planning_head"
   printf '%s\n' 'Dry run passed; no publishing command was invoked.'

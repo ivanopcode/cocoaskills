@@ -376,6 +376,18 @@ def _write_gh_stub(bin_directory: Path) -> Path:
             counter.write_text(str(count))
             print("d" * 40 if count == int(os.environ.get("CSK_MOVED_HEAD_AT", "0")) else os.environ.get("CSK_CUT_HEAD", ""))
         elif group == "pr" and command == "checks":
+            unregistered_reads = int(os.environ.get("CSK_UNREGISTERED_CHECK_READS", "0"))
+            if unregistered_reads:
+                from pathlib import Path
+                counter = Path(os.environ["CSK_STUB_CALLS"] + ".check-reads")
+                reads = int(counter.read_text()) + 1 if counter.exists() else 1
+                counter.write_text(str(reads))
+                if reads <= unregistered_reads:
+                    print(os.environ.get(
+                        "CSK_UNREGISTERED_CHECK_TEXT",
+                        "no checks reported on the 'release/v9.8.7' branch",
+                    ), file=sys.stderr)
+                    raise SystemExit(1)
             if "--required" in parsed_switches and os.environ.get("CSK_NO_REQUIRED") == "1":
                 print("no required checks reported on the 'release/v9.8.7' branch", file=sys.stderr)
                 raise SystemExit(1)
@@ -922,6 +934,8 @@ def _live_release(
     tmp_path: Path,
     *,
     no_required: bool = False,
+    unregistered_check_reads: int = 0,
+    unregistered_check_text: str | None = None,
     checks_json: str = '[{"name":"ci","bucket":"pass","state":"SUCCESS"}]',
     checks_status: int = 0,
     check_provider_error: bool = False,
@@ -1097,6 +1111,7 @@ def _live_release(
             "CSK_STUB_CALLS": str(calls_file),
             "CSK_PROJECT_ROOT": str(project),
             "CSK_NO_REQUIRED": str(int(no_required)),
+            "CSK_UNREGISTERED_CHECK_READS": str(unregistered_check_reads),
             "CSK_CHECKS_JSON": checks_json,
             "CSK_PR_CHECKS_STATUS": str(checks_status),
             "CSK_CHECK_PROVIDER_ERROR": str(int(check_provider_error)),
@@ -1163,6 +1178,8 @@ def _live_release(
         env["CSK_RELEASE_RUNS_JSON"] = release_runs_json
     if smoke_runs_json is not None:
         env["CSK_SMOKE_RUNS_JSON"] = smoke_runs_json
+    if unregistered_check_text is not None:
+        env["CSK_UNREGISTERED_CHECK_TEXT"] = unregistered_check_text
     env.pop("DELIVERY_BIN", None)
     if resume_wb:
         release_args = [str(scripts / "release.sh"), "9.8.7", "--resume-from", "wb", "--wb-notes", str(notes_file)]
@@ -2081,3 +2098,88 @@ def test_actual_checks_required_and_watch_boundaries(tmp_path, case):
         check_provider_error=case=='provider',checks_status=1 if case=='watch' else 0)
     _assert_check_refusal(result,calls,1 if case=='required-red' else 2)
     assert 'gh pr checks 42 --repo ivanopcode/cocoaskills --watch' not in calls
+
+
+def _required_check_reads(calls: str) -> list[str]:
+    # The required-check reads that select the check set; the final JSON read
+    # after the watch is not one of them.
+    reads = []
+    for line in calls.splitlines():
+        if line.startswith("gh pr checks 42 ") and "--watch" in line:
+            break
+        if line.startswith("gh pr checks 42 ") and "--required --json" in line:
+            reads.append(line)
+    return reads
+
+
+# GitHub registers a new pull request's checks seconds after it opens; until
+# then gh answers "no checks reported on the '<branch>' branch" with exit 1.
+# Those reads are repeated, and once the checks exist the release continues on
+# the same required or all-check selection path as without the delay.
+@RUNS_POSIX_RELEASE_SCRIPT
+@pytest.mark.parametrize("no_required", [False, True])
+def test_unregistered_checks_are_read_again_until_they_register(tmp_path, no_required):
+    result, calls, _ = _live_release(
+        tmp_path, no_required=no_required, unregistered_check_reads=2
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(_required_check_reads(calls)) == 3
+    assert "gh pr review 42" in calls and "git tag -s" in calls
+    if no_required:
+        assert "gh pr checks 42 --repo ivanopcode/cocoaskills --watch" in calls
+    else:
+        assert "--required --watch" in calls
+
+
+# Checks that never register end in an unknown refusal after the bounded number
+# of reads, before any watch, review, landing, tag or mirror. The answer never
+# selects the all-check set.
+@RUNS_POSIX_RELEASE_SCRIPT
+def test_checks_that_never_register_refuse_after_bounded_reads(tmp_path):
+    result, calls, _ = _live_release(tmp_path, no_required=True, unregistered_check_reads=1000)
+    _assert_check_refusal(result, calls, 2)
+    assert "still not registered after 30 reads" in result.stderr
+    assert len(_required_check_reads(calls)) == 30
+    assert "--watch" not in calls and "gh pr review" not in calls
+
+
+# Only gh's exact not-registered answer for this release branch is read again.
+# The same text for another branch and any other provider error refuse after
+# the first read.
+@RUNS_POSIX_RELEASE_SCRIPT
+@pytest.mark.parametrize(
+    "case", ["other-branch", "no-commit", "provider-error"]
+)
+def test_only_the_exact_unregistered_answer_is_read_again(tmp_path, case):
+    text = {
+        "other-branch": "no checks reported on the 'release/v9.8.6' branch",
+        "no-commit": "no commit found on the pull request",
+        "provider-error": None,
+    }[case]
+    result, calls, _ = _live_release(
+        tmp_path,
+        unregistered_check_reads=0 if case == "provider-error" else 1000,
+        unregistered_check_text=text,
+        check_provider_error=case == "provider-error",
+    )
+    _assert_check_refusal(result, calls, 2)
+    assert "cannot read required pull-request check results" in result.stderr
+    assert len(_required_check_reads(calls)) == 1
+
+
+# The trunk gate waits as long as the trunk pipeline runs (2-2.5 h): both the
+# dry-run probe and the live gate on the landed head pass an explicit 5 h
+# timeout instead of relying on delivery's 60 min default.
+@RUNS_POSIX_RELEASE_SCRIPT
+def test_trunk_gate_passes_a_pipeline_sized_timeout(tmp_path):
+    (tmp_path / "dry").mkdir()
+    (tmp_path / "live").mkdir()
+    dry_result, dry_calls, _ = _dry_run(tmp_path / "dry", gate_status=0)
+    assert dry_result.returncode == 0, dry_result.stderr
+    dry_gate = f"delivery trunk-verify --head {'a' * 40} --timeout 5h"
+    assert dry_gate in dry_result.stdout
+    assert dry_gate in dry_calls.splitlines()
+
+    live_result, live_calls, _ = _live_release(tmp_path / "live")
+    assert live_result.returncode == 0, live_result.stdout + live_result.stderr
+    assert f"delivery trunk-verify --head {'b' * 40} --timeout 5h" in live_calls.splitlines()

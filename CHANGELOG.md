@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hand. The bump now rewrites only the formula's own top-level `url` and
   `sha256` rows, leaves the resource digests as they are, and still refuses a
   formula with zero or several top-level rows of either kind.
+- `.scripts/release.sh` no longer stops right after opening the release pull
+  request when GitHub has not registered its checks yet: on exactly that
+  answer it reads the checks again, for about five minutes. Its trunk gate
+  passes `--timeout 5h` to `delivery trunk-verify`, so the 2-2.5 hour trunk
+  pipeline no longer outlasts delivery's 60-minute default wait and ends the
+  release with an unknown verdict before the tag.
 
 ## [0.26.1] - 2026-12-16
 
