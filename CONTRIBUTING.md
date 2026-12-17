@@ -21,7 +21,10 @@ pipeline against temporary stores; no network access is required.
 ## Code conventions
 
 - The codebase type-checks under `mypy` strict mode; run `python -m mypy`
-  before pushing. Configuration lives in `pyproject.toml`.
+  before pushing. Configuration lives in `pyproject.toml`. The `dev` extra
+  pins one exact mypy release, so CI does not change type checkers on its
+  own; move to a newer mypy in a separate pull request that also fixes
+  whatever the new release reports.
 - The runtime package uses the standard library only. New runtime dependencies
   require a design discussion first.
 - Match the surrounding code: module layout, error types per module, dataclass

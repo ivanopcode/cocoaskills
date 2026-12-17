@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The `dev` extra pins mypy to 2.5.0 instead of accepting any `mypy>=1.14`.
+  On 2026-12-16 the new mypy 2.5.0 failed the strict type check on an
+  unchanged tree; CI now type-checks with one exact release, and moving to a
+  newer mypy is a separate pull request.
+
 ### Fixed
 
 - The release workflow bumps the Homebrew tap formula again. Since the formula

@@ -52,7 +52,9 @@ dev = [
   "pytest-xdist>=3.8,<4",
   "build>=1.2",
   "twine>=5",
-  "mypy>=1.14",
+  # Exact pin: a new mypy release can add checks that fail CI on an
+  # unchanged tree. Move to a newer mypy in its own pull request.
+  "mypy==2.5.0",
   "cryptography>=44",
   "paramiko>=4",
   "jsonschema>=4.23",
