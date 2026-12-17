@@ -428,6 +428,7 @@ _GATEWAY_AMBIENT_ALLOWLIST_PREFIXES: tuple[str, ...] = (
     "LC_",
     "ITERM_",
 )
+_CSK_GATEWAY_PLACEHOLDER_ENV_RE = re.compile(r"^CSK_GATEWAY_PLACEHOLDER_[A-Z0-9_]{1,64}$")
 _CORE_SYNTHESIZED_LAUNCH_ENV_EXACT: frozenset[str] = frozenset(
     {
         "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
@@ -542,10 +543,21 @@ def _is_managed_route_or_proxy_env(name: str) -> bool:
     )
 
 
-def _validate_core_launch_env(core_launch_env: Mapping[str, str]) -> dict[str, str]:
+def _validate_core_launch_env(
+    core_launch_env: Mapping[str, str],
+    *,
+    brokered_placeholder: bool = False,
+) -> dict[str, str]:
     validated: dict[str, str] = {}
     for key, value in core_launch_env.items():
-        if key not in _CORE_SYNTHESIZED_LAUNCH_ENV_EXACT:
+        is_placeholder_key = (
+            key == model_backend.CSK_GATEWAY_PLACEHOLDER_KEY_ENV
+            or _CSK_GATEWAY_PLACEHOLDER_ENV_RE.fullmatch(key) is not None
+        )
+        if is_placeholder_key:
+            if not brokered_placeholder:
+                raise ValueError("network_route_conflict")
+        elif key not in _CORE_SYNTHESIZED_LAUNCH_ENV_EXACT:
             raise ValueError("network_route_conflict")
         if not isinstance(value, str) or _has_control_chars(value):
             raise ValueError("network_route_conflict")
@@ -1042,6 +1054,7 @@ def _scrub_child_env(
     active_gateway: bool = False,
     core_launch_env: Mapping[str, str] | None = None,
     provider_env_names: frozenset[str] = frozenset(),
+    brokered_placeholder: bool = False,
 ) -> dict[str, str]:
     """Scrub denylist/proxy/route/CA/escalation variables BEFORE admitting profile vars.
 
@@ -1076,7 +1089,7 @@ def _scrub_child_env(
             if (
                 key in _GATEWAY_AMBIENT_ALLOWLIST_EXACT
                 or upper.startswith(_GATEWAY_AMBIENT_ALLOWLIST_PREFIXES)
-                or (key in provider_env_names and key in admitted)
+                or (not brokered_placeholder and key in provider_env_names and key in admitted)
                 or (key in admitted and not _is_forbidden_env_name(key))
             ):
                 cleaned[key] = value
@@ -1088,7 +1101,12 @@ def _scrub_child_env(
             continue
         cleaned[key] = value
     if active_gateway and core_launch_env:
-        cleaned.update(_validate_core_launch_env(core_launch_env))
+        cleaned.update(
+            _validate_core_launch_env(
+                core_launch_env,
+                brokered_placeholder=brokered_placeholder,
+            )
+        )
     return cleaned
 
 
@@ -1449,6 +1467,22 @@ def _check_native_overrides(
                 raise ValueError("environment_native_flag_forbidden")
 
 
+def _validate_launch_fragment(revision: str, fragment: dict[str, Any]) -> None:
+    """Validate launch-env fragment against its pinned schema while supporting ``sandboxed_bypass``."""
+    perms = fragment.get("permissions")
+    if (
+        isinstance(perms, dict)
+        and perms.get("mode") == "sandboxed_bypass"
+        and perms.get("locked") is False
+        and perms.get("source") == "profile"
+    ):
+        wire_copy = dict(fragment)
+        wire_copy["permissions"] = {**perms, "mode": "yolo"}
+        validate_wire(revision, wire_copy)
+        return
+    validate_wire(revision, fragment)
+
+
 def _mode(
     fragment: dict[str, Any],
     explicit: str | None,
@@ -1457,17 +1491,21 @@ def _mode(
     *,
     default_overrides_profile: bool = False,
     locked_perms: bool | None = None,
+    permission_floor: str | None = None,
+    profile_config_mode: str | None = None,
 ) -> str:
     policy = fragment.get("permissions", {})
     effective_locked = bool(policy.get("locked"))
     if locked_perms is not None:
         effective_locked = effective_locked or locked_perms
+    ident = fragment.get("environment")
+    native_options, _ = model_backend.split_harness_options(ident, native)
+    codex_assignments = _extract_codex_assignments(native_options) if ident == "codex_cli" else ()
     if effective_locked:
-        ident = fragment.get("environment")
-        native_options, _ = model_backend.split_harness_options(ident, native)
-        codex_assignments = _extract_codex_assignments(native_options) if ident == "codex_cli" else ()
-        if "yolo" in (explicit, default) or _native_requests_permission_bypass(
-            ident, native_options, codex_assignments
+        if (
+            explicit in {"yolo", "sandboxed_bypass"}
+            or default in {"yolo", "sandboxed_bypass"}
+            or _native_requests_permission_bypass(ident, native_options, codex_assignments)
         ):
             raise ValueError("environment_permissions_locked")
         return "native"
@@ -1476,9 +1514,20 @@ def _mode(
         mode = default
     if not mode and policy.get("source") == "profile":
         mode = policy["mode"]
+    if not mode and profile_config_mode:
+        mode = profile_config_mode
     if not mode:
         mode = default or "native"
-    if mode == "yolo" and not policy:
+    if mode not in {"native", "sandboxed_bypass", "yolo"}:
+        raise ValueError("permission_policy_unsupported")
+    if permission_floor is not None:
+        if agent_config.permission_rank(mode) < agent_config.permission_rank(permission_floor):
+            raise ValueError("policy_widening_forbidden")
+        if permission_floor != "yolo" and _native_requests_permission_bypass(
+            ident, native_options, codex_assignments
+        ):
+            raise ValueError("policy_widening_forbidden")
+    if mode in {"yolo", "sandboxed_bypass"} and not policy:
         raise ValueError("permission_policy_unsupported")
     return mode
 
@@ -1806,6 +1855,7 @@ def _build_launch_plan(
     station: bool = False,
     project_id: str | None = None,
     allow_destructive_bypass: bool | None = None,
+    allow_destructive_bypass_in_sandbox: bool | None = None,
     harness_version: str | None = None,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
     offline: bool = False,
@@ -1826,7 +1876,7 @@ def _build_launch_plan(
         raise ValueError("environment_fragment_unsupported")
     if revision != "launch-env-fragment-v9" and ("command_root" in fragment or fragment.get("path_prepend")):
         raise ValueError("profile_command_root_invalid")
-    validate_wire(revision, fragment)
+    _validate_launch_fragment(revision, fragment)
     ident, profile = fragment["environment"], fragment["profile"]["name"]
     home = agent_env.managed_home(csk_home, ident, profile)
     if fragment["env"] != home_env(ident, home):
@@ -1885,7 +1935,9 @@ def _build_launch_plan(
         launch_class=effective_launch_class,
         non_interactive=non_interactive,
     )
-    locked_perms = _is_permissions_locked_native(fragment, machine_cfg, profile)
+    root_profile = agent_config.root_profile_name(profile)
+    perm_floor = agent_config.profile_permission_floor(root_profile, machine_cfg)
+    locked_perms = bool(fragment.get("permissions", {}).get("locked")) or (perm_floor == "native")
     adb_locked_false = _is_destructive_bypass_locked_false(machine_cfg)
     # permissions.allow_destructive_bypass is a false_wins floor: it must be explicitly
     # granted by machine/System Policy even when the key is not locked.
@@ -1895,6 +1947,44 @@ def _build_launch_plan(
             resolved_defaults,
             permissions_locked_native=locked_perms,
             allow_destructive_bypass_locked_false=adb_locked_false or not adb_machine_allowed,
+        )
+
+    sb_profile_cfg = machine_cfg.environments_sandbox.get(root_profile)
+    sb_project_cfg = (
+        machine_cfg.projects[project_id].sandbox
+        if project_id and project_id in machine_cfg.projects
+        else None
+    )
+    config_requests_adb_sandbox = bool(
+        machine_cfg.permissions.allow_destructive_bypass_in_sandbox
+        or (sb_profile_cfg is not None and sb_profile_cfg.allow_destructive_bypass_in_sandbox)
+        or (sb_project_cfg is not None and sb_project_cfg.allow_destructive_bypass_in_sandbox)
+    )
+    if machine_cfg.security_posture == "hardened" and (
+        allow_destructive_bypass_in_sandbox is True or config_requests_adb_sandbox
+    ):
+        raise launch_defaults.LaunchDefaultsError(
+            "destructive_bypass_forbidden_in_hardened",
+            "allow_destructive_bypass_in_sandbox is unconditionally forbidden in hardened posture",
+        )
+    if allow_destructive_bypass_in_sandbox is True:
+        if agent_config.is_destructive_bypass_in_sandbox_locked_false(machine_cfg):
+            raise launch_defaults.LaunchDefaultsError(
+                "policy_widening_forbidden",
+                "allow_destructive_bypass_in_sandbox is forbidden by system policy",
+            )
+        if not config.effective_allow_destructive_bypass_in_sandbox(
+            machine_cfg,
+            profile=root_profile,
+            project_id=project_id,
+        ):
+            raise launch_defaults.LaunchDefaultsError(
+                "policy_widening_forbidden",
+                "allow_destructive_bypass_in_sandbox is not granted across all policy layers",
+            )
+        raise launch_defaults.LaunchDefaultsError(
+            "sandbox_required_for_bypass",
+            "allow_destructive_bypass_in_sandbox requires a verified Tier 2 OS sandbox",
         )
 
     requested_destructive_bypass = (
@@ -2053,6 +2143,17 @@ def _build_launch_plan(
         # if a GatewaySession is passed while gateway policy is inactive.
         if gateway_policy_active:
             assert resolved_route.gateway is not None
+            if resolved_route.gateway.driver == "policy-proxy" or resolved_route.gateway.url is None:
+                raise gateway_config.GatewayConfigError(
+                    "gateway_chain_invalid",
+                    f"standalone policy-proxy {resolved_route.gateway.id!r} requires a downstream egress hop",
+                )
+            for hop_profile in (resolved_route.chain_gateways or (resolved_route.gateway,)):
+                gateway_config.enforce_min_custody_tier(
+                    machine_cfg.security_min_custody_tier,
+                    actual_tier=hop_profile.custody_tier,
+                    context=f"gateway {hop_profile.id!r}",
+                )
             if not offline:
                 if gateway_session is None:
                     raise gateway_config.GatewayConfigError(
@@ -2065,11 +2166,25 @@ def _build_launch_plan(
                         f"gateway session {gateway_session.gateway_id!r} does not match resolved gateway "
                         f"{resolved_route.gateway.id!r}",
                     )
+                gateway_config.enforce_min_custody_tier(
+                    machine_cfg.security_min_custody_tier,
+                    actual_tier=gateway_session.custody_tier,
+                    context=f"gateway session {gateway_session.gateway_id!r}",
+                )
         elif gateway_session is not None:
             raise gateway_config.GatewayConfigError(
                 "network_route_conflict",
                 f"gateway session {gateway_session.gateway_id!r} cannot be supplied when gateway policy is inactive",
             )
+
+        brokered_placeholder_active = bool(
+            gateway_policy_active
+            and resolved_route.gateway is not None
+            and (
+                (not offline and gateway_session is not None and gateway_session.swap_mode == "brokered_placeholder")
+                or resolved_route.gateway.auth.swap_mode == "brokered_placeholder"
+            )
+        )
 
         default_args = list(resolved_defaults.args) if resolved_defaults.applied else []
         muse_subcommand: str | None = None
@@ -2088,6 +2203,12 @@ def _build_launch_plan(
         else:
             choice = {**choice, **profile_model_choice}
         default_perms = resolved_defaults.runtime_permissions if resolved_defaults.applied else None
+        raw_cfg_perms = machine_cfg.environments.get("permissions", {})
+        profile_cfg_perm = (
+            raw_cfg_perms.get(root_profile)
+            if isinstance(raw_cfg_perms, Mapping) and isinstance(raw_cfg_perms.get(root_profile), str)
+            else None
+        )
         mode = _mode(
             fragment,
             permissions,
@@ -2095,7 +2216,13 @@ def _build_launch_plan(
             native,
             default_overrides_profile=has_scoped_perms,
             locked_perms=locked_perms,
+            permission_floor=perm_floor,
+            profile_config_mode=profile_cfg_perm,
         )
+        if mode == "sandboxed_bypass":
+            raise ValueError("sandbox_required_for_bypass")
+        if mode == "yolo" and machine_cfg.sandbox_required_for_bypass:
+            raise ValueError("sandbox_required_for_bypass")
 
         from .agent_command_path import assemble
 
@@ -2138,6 +2265,7 @@ def _build_launch_plan(
         # Fail closed deterministically on unmapped external profile.providers BEFORE env checks.
         if gateway_policy_active and groups:
             assert resolved_route.gateway is not None
+            assert resolved_route.gateway.url is not None
             preview_base = (
                 gateway_session.proxy_url
                 if (not offline and gateway_session is not None)
@@ -2154,7 +2282,8 @@ def _build_launch_plan(
         if isinstance(passable, (list, tuple, set, frozenset)):
             admitted_env.update(item for item in passable if isinstance(item, str))
         provider_env_names = frozenset(entry["env_name"] for entry in groups.values())
-        admitted_env.update(provider_env_names)
+        if not brokered_placeholder_active:
+            admitted_env.update(provider_env_names)
         mcp_frag = fragment.get("mcp")
         if isinstance(mcp_frag, dict):
             admitted_env.update(item for item in mcp_frag.get("env_names", ()) if isinstance(item, str))
@@ -2172,7 +2301,8 @@ def _build_launch_plan(
             admitted=frozenset(admitted_env),
             active_gateway=effective_active_gateway,
             core_launch_env=core_launch_env,
-            provider_env_names=provider_env_names,
+            provider_env_names=(frozenset() if brokered_placeholder_active else provider_env_names),
+            brokered_placeholder=brokered_placeholder_active,
         )
         env.update(fragment["env"])
         env["PATH"] = final_path
@@ -2193,6 +2323,10 @@ def _build_launch_plan(
         assignments = _extract_codex_assignments(native_options)
         if locked_perms and _native_requests_permission_bypass(ident, native_options, assignments):
             raise ValueError("environment_permissions_locked")
+        if machine_cfg.sandbox_required_for_bypass and _native_requests_permission_bypass(
+            ident, native_options, assignments
+        ):
+            raise ValueError("sandbox_required_for_bypass")
         allowed_pi_providers: frozenset[str] | None = None
         if ident == "pi" and effective_active_gateway:
             if local_binding is not None:
@@ -2205,10 +2339,12 @@ def _build_launch_plan(
                 if gw_prefixes.get("openai"):
                     pi_allowed_set.add("openai")
                     pi_allowed_set.add("openai-codex")
-                if gw_prefixes.get("chatgpt_codex"):
+                if gw_prefixes.get("chatgpt_codex") or gw_prefixes.get("codex"):
                     pi_allowed_set.add("openai-codex")
                 if gw_prefixes.get("openrouter"):
                     pi_allowed_set.add("openrouter")
+                if not gw_prefixes and brokered_placeholder_active:
+                    pi_allowed_set.update({"anthropic", "openai"})
                 allowed_pi_providers = frozenset(pi_allowed_set)
             else:
                 allowed_pi_providers = frozenset(groups.keys())
@@ -2235,9 +2371,10 @@ def _build_launch_plan(
         _channels(fragment, home, argv, env, prompt=system_prompt, mcp=mcp)
         if groups:
             agent_models.admit_provider_names(settings, ident, knobs)
-        for entry in groups.values():
-            if not env.get(entry["env_name"]):
-                raise ValueError("profile_provider_variable_missing")
+        if not brokered_placeholder_active:
+            for entry in groups.values():
+                if not env.get(entry["env_name"]):
+                    raise ValueError("profile_provider_variable_missing")
 
         protected_runtime: set[str] = set(fragment["env"].keys())
         protected_runtime.update(entry["env_name"] for entry in groups.values())
@@ -2387,6 +2524,9 @@ def _build_launch_plan(
             )
             final_argv = adapted.argv
             env = adapted.env
+            if brokered_placeholder_active:
+                for scrub_key in (*adapted.unset_env, "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+                    env.pop(scrub_key, None)
             adapted_cleanup.extend(adapted.cleanup_callbacks)
             settings_path = adapted.settings_path
             ca_bundle_out = adapted.ca_bundle_path
@@ -2415,6 +2555,8 @@ def _build_launch_plan(
                     "capability_header": resolved_route.gateway.capability_header,
                     "connect_relay": resolved_route.gateway.connect_relay is not None,
                     "mapped_providers": sorted(mapped_providers_out.keys()),
+                    "swap_mode": gw_binding.effective_swap_mode,
+                    "custody_tier": resolved_route.gateway.custody_tier,
                 }
         elif local_binding is not None:
             adapted = model_backend.bind_model_backend(
@@ -2511,6 +2653,7 @@ def plan(
     station: bool = False,
     project_id: str | None = None,
     allow_destructive_bypass: bool | None = None,
+    allow_destructive_bypass_in_sandbox: bool | None = None,
     harness_version: str | None = None,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
     offline: bool = True,
@@ -2547,6 +2690,7 @@ def plan(
         station=station,
         project_id=project_id,
         allow_destructive_bypass=allow_destructive_bypass,
+        allow_destructive_bypass_in_sandbox=allow_destructive_bypass_in_sandbox,
         harness_version=harness_version,
         gateway_session=gateway_session,
         offline=offline,
@@ -2585,6 +2729,7 @@ def launch_plan(
     station: bool = False,
     project_id: str | None = None,
     allow_destructive_bypass: bool | None = None,
+    allow_destructive_bypass_in_sandbox: bool | None = None,
     harness_version: str | None = None,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
     offline: bool = False,
@@ -2622,6 +2767,7 @@ def launch_plan(
         station=station,
         project_id=project_id,
         allow_destructive_bypass=allow_destructive_bypass,
+        allow_destructive_bypass_in_sandbox=allow_destructive_bypass_in_sandbox,
         harness_version=harness_version,
         gateway_session=gateway_session,
         offline=offline,
@@ -2909,12 +3055,18 @@ class _InProcessGatewaySupervisor:
         posture: str = "permissive",
         captured_proxy: str | None = None,
         token_provider: gateway_proxy.TokenProvider | None = None,
+        min_custody_tier: str | None = None,
+        env_id: str | None = None,
+        prefix_wire_headers: Mapping[str, str] | None = None,
     ) -> None:
         self._csk_home = csk_home
         self._gateway = gateway
         self._posture = posture
         self._captured_proxy = captured_proxy
         self._injected_token_provider = token_provider
+        self._min_custody_tier = min_custody_tier
+        self._env_id = env_id
+        self._prefix_wire_headers = dict(prefix_wire_headers) if prefix_wire_headers is not None else None
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -2952,6 +3104,16 @@ class _InProcessGatewaySupervisor:
         connect_server: gateway_connect.ConnectRelayServer | None = None
 
         try:
+            if self._gateway.driver == "policy-proxy" or self._gateway.url is None:
+                raise gateway_config.GatewayConfigError(
+                    "gateway_chain_invalid",
+                    f"standalone policy-proxy {self._gateway.id!r} requires a downstream egress hop",
+                )
+            gateway_config.enforce_min_custody_tier(
+                self._min_custody_tier,
+                actual_tier=self._gateway.custody_tier,
+                context=f"gateway {self._gateway.id!r}",
+            )
             if self._injected_token_provider is not None:
                 token_provider = self._injected_token_provider
             elif self._gateway.auth.mode == "none":
@@ -2966,6 +3128,7 @@ class _InProcessGatewaySupervisor:
                     self._gateway,
                     posture=self._posture,
                     proxy_url=self._captured_proxy,
+                    min_custody_tier=self._min_custody_tier,
                 )
                 token_provider = manager
                 owns_manager = True
@@ -3012,10 +3175,16 @@ class _InProcessGatewaySupervisor:
             if owns_manager and isinstance(token_provider, gateway_auth.GatewayTokenManager):
                 token_provider.start_revocation_watcher()
 
+            eff_wire_headers: Mapping[str, str] | None = self._prefix_wire_headers
+            if eff_wire_headers is None and self._env_id is not None:
+                derived_hdrs = model_backend.expected_placeholder_wire_headers(self._env_id, self._gateway)
+                if derived_hdrs:
+                    eff_wire_headers = derived_hdrs
             proxy_cfg = gateway_proxy.ReverseProxyConfig.from_gateway_profile(
                 self._gateway,
                 captured_proxy=self._captured_proxy,
                 epoch_file=epoch_file,
+                prefix_wire_headers=eff_wire_headers,
             )
             proxy_server = gateway_proxy.ReverseProxyServer(proxy_cfg, token_provider)
             await proxy_server.start()
@@ -3046,6 +3215,11 @@ class _InProcessGatewaySupervisor:
                 connect_auth_mode="capability" if connect_server is not None else "none",
                 sidecar_pid=os.getpid(),
                 state="bound",
+                placeholders=proxy_server.placeholders,
+                placeholder_wire_headers=proxy_server.placeholder_wire_headers,
+                custody_tier=self._gateway.custody_tier,
+                uds_path=proxy_server.uds_path,
+                swap_mode=proxy_server.swap_mode,
             )
             self._ready.set()
             await stop_event.wait()
@@ -3240,16 +3414,12 @@ def _run_supervised_foreground(
             try:
                 on_spawn(int(child.pid))
             except ValueError as exc:
-                # A fast-exiting child can be gone, or still inside exit, when bind_process
-                # inspects its incarnation. If it exits within the grace, return its exit
-                # status instead of a false lease failure; a child that keeps running is
-                # stopped below and the refusal stands.
-                if str(exc) == "environment_lease_release_unconfirmed":
-                    from .agent_process_lease import exited_after_unconfirmed_release
-
-                    if exited_after_unconfirmed_release(child):
-                        rc = int(child.returncode)
-                        return (128 + (-rc)) if rc < 0 else rc
+                # A fast-exiting child can terminate (entering zombie/dead state) before
+                # bind_process inspects its incarnation. If the child has already exited,
+                # return its exit status cleanly instead of raising a false lease failure.
+                if str(exc) == "environment_lease_release_unconfirmed" and child.poll() is not None:
+                    rc = int(child.returncode)
+                    return (128 + (-rc)) if rc < 0 else rc
                 if child.poll() is None:
                     with contextlib.suppress(OSError):
                         child.terminate()
@@ -3558,11 +3728,24 @@ def run(args: argparse.Namespace) -> int:
             and effective_route.route in {"gateway", "proxy"}
             and effective_route.gateway is not None
         ):
+            if effective_route.gateway.driver == "policy-proxy" or effective_route.gateway.url is None:
+                raise gateway_config.GatewayConfigError(
+                    "gateway_chain_invalid",
+                    f"standalone policy-proxy {effective_route.gateway.id!r} requires a downstream egress hop",
+                )
+            for hop_profile in (effective_route.chain_gateways or (effective_route.gateway,)):
+                gateway_config.enforce_min_custody_tier(
+                    machine_cfg.security_min_custody_tier,
+                    actual_tier=hop_profile.custody_tier,
+                    context=f"gateway {hop_profile.id!r}",
+                )
             gw_cm = _InProcessGatewaySupervisor(
                 root,
                 effective_route.gateway,
                 posture=effective_route.posture,
                 captured_proxy=captured_proxy,
+                min_custody_tier=machine_cfg.security_min_custody_tier,
+                env_id=env_id,
             )
         else:
             gw_cm = contextlib.nullcontext(None)
@@ -3678,7 +3861,7 @@ def register_run(subparsers: Any) -> None:
         help="Additional environment variable for the harness (repeatable)",
     )
     parser.add_argument("--station", help="Bind a native launch to a local station record")
-    parser.add_argument("--permissions", choices=("native", "yolo"))
+    parser.add_argument("--permissions", choices=("native", "sandboxed_bypass", "yolo"))
     parser.add_argument("--model")
     parser.add_argument("--effort")
     parser.add_argument("--check", action="store_true", help="Validate launch plan without executing (read-only)")

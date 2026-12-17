@@ -195,12 +195,6 @@ _MOCK_LLAMA_SERVER_CODE = textwrap.dedent(
                 daemon_threads = True
                 allow_reuse_address = True
 
-                def server_bind(self):
-                    # HTTPServer resolves its own name (socket.getfqdn) between bind and
-                    # listen; that reverse lookup can stall on CI hosts while clients are refused.
-                    socketserver.TCPServer.server_bind(self)
-                    self.server_name, self.server_port = self.server_address[:2]
-
             server = TcpHTTPServer((host, port), Handler)
 
         def _stop(_signum, _frame):
@@ -816,19 +810,13 @@ def test_n22_attached_loopback_validation_and_never_kills_attached_pid(
         if os.name == "posix"
         else [sys.executable, str(tmp_path / "mock_llama_server.py"), "--host", "127.0.0.1", "--port", str(port), "--alias", "ext-model"]
     )
-    ext_err = tmp_path / "attached-server.err"
-    with ext_err.open("wb") as err_sink:
-        ext_proc = subprocess.Popen(
-            ext_cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=err_sink,
-        )
+    ext_proc = subprocess.Popen(
+        ext_cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     try:
-        # The probe returns as soon as the server accepts; the long bound only absorbs slow CI hosts.
-        assert local_models._probe_engine_endpoint_ready(None, f"http://127.0.0.1:{port}", None, 30.0), (
-            ext_proc.poll(),
-            ext_err.read_text(encoding="utf-8", errors="replace")[-2000:],
-        )
+        assert local_models._probe_engine_endpoint_ready(None, f"http://127.0.0.1:{port}", None, 5.0)
 
         # In standard posture, attached requires explicit operator acknowledgement.
         with pytest.raises(local_models.LocalModelError) as exc_ack:

@@ -681,10 +681,7 @@ def test_file_lock_emits_integer_created_at(tmp_path: Path) -> None:
     csk_home = tmp_path / "home"
     csk_home.mkdir(mode=0o700)
     with locking.ManagerHomeLock(csk_home, timeout=2.0) as lock:
-        lock_path = lock.path
-    # A held Windows byte-range lock denies reads through another handle; the
-    # record stays in place after release, so read it then.
-    raw = lock_path.read_bytes()
+        raw = lock.path.read_bytes()
     doc = protocol_json.loads(raw)
     assert isinstance(doc, dict)
     assert type(doc["created_at"]) is int

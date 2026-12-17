@@ -692,9 +692,8 @@ def test_n14_opencode_oauth_pins_csk_mail_merge_resume_baseurl_ban_and_xdg_isola
     # 3. XDG_DATA_HOME per-profile isolation: symlinks git & nvim, NEVER symlinks opencode/.
     iso_xdg = Path(adapted.env["XDG_DATA_HOME"])
     assert iso_xdg == oc_state / "xdg-data"
-    # Windows may report the link target with the extended-length \\?\ prefix; compare file identity.
-    assert (iso_xdg / "git").is_symlink() and os.path.samefile(os.readlink(iso_xdg / "git"), real_xdg / "git")
-    assert (iso_xdg / "nvim").is_symlink() and os.path.samefile(os.readlink(iso_xdg / "nvim"), real_xdg / "nvim")
+    assert (iso_xdg / "git").is_symlink() and Path(os.readlink(iso_xdg / "git")) == real_xdg / "git"
+    assert (iso_xdg / "nvim").is_symlink() and Path(os.readlink(iso_xdg / "nvim")) == real_xdg / "nvim"
     assert (iso_xdg / "opencode").is_dir() and not (iso_xdg / "opencode").is_symlink()
     assert not (iso_xdg / "opencode" / "auth.json").exists()
 

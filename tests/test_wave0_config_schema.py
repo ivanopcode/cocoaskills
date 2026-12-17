@@ -161,7 +161,10 @@ def test_schema_downgrade_and_unsupported_version_refusals(isolated_home: Path, 
 
     # Newer unsupported manager schema_version -> clear refusal mentioning newer csk & downgrade.
     with pytest.raises(config.ConfigError, match="requires a newer csk"):
-        config.parse_config({"schema_version": 11, "skills_root": "/tmp/s", "projects": {}}, cfg_path)
+        config.parse_config(
+            {"schema_version": config.LATEST_SCHEMA_VERSION + 1, "skills_root": "/tmp/s", "projects": {}},
+            cfg_path,
+        )
 
     # Schema-10 top-level fields refused on older schema versions (<10).
     for older_version in (1, 2, 3, 9):
@@ -213,7 +216,10 @@ def test_schema_downgrade_and_unsupported_version_refusals(isolated_home: Path, 
 
     # Newer unsupported system schema_version -> clear refusal.
     sys_cfg = Path(os.environ["CSK_SYSTEM_CONFIG"])
-    sys_cfg.write_text(json.dumps({"schema_version": 4}), encoding="utf-8")
+    sys_cfg.write_text(
+        json.dumps({"schema_version": max(config.SUPPORTED_SYSTEM_SCHEMA_VERSIONS) + 1}),
+        encoding="utf-8",
+    )
     with pytest.raises(config.ConfigError, match="requires a newer csk"):
         config.load_config(cfg_path, quiet=True)
     sys_cfg.unlink()

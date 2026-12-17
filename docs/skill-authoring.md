@@ -1,6 +1,6 @@
 # Руководство по созданию скиллов CocoaSkills
 
-Это руководство определяет рекомендуемый контракт для репозиториев скиллов CocoaSkills и служит практическим дополнением к [RFC 0003](v0.5-design.md).
+Это руководство определяет рекомендуемый контракт для репозиториев скиллов CocoaSkills. Документ служит практическим руководством для авторов к [RFC 0003](v0.5-design.md) и текущему [принятому ядру протокола Curator rc.10](https://github.com/relux-works/curator-spec/blob/v1.0.0-rc.10/protocol/core.md).
 
 ## 1. Структура репозитория
 
@@ -623,71 +623,71 @@ Launcher signature failures take precedence as `untrusted`. For other entries, t
 
 <a id="project-mcp-recipes"></a>
 
-#### Примеры конфигураций MCP и текущие ограничения
+#### Примеры для реальных серверов и текущие ограничения
 
-Ниже приведены абстрактные фрагменты поля `mcp_servers` для типовых сценариев подключения. Подставьте реальные адреса и имена переменных своего окружения.
+Ниже фрагменты поля `mcp_servers` для распространённых серверов. Адреса условные, подставьте свои.
 
-**HTTP-сервер с OAuth и несекретным заголовком:** аутентификация OAuth выполняется в самом агенте. Несекретный литеральный заголовок сужает набор доступных инструментов и не требует подтверждения consent:
+**GitLab**: OAuth выполняется в агенте. Этот recipe выбирает toolsets через несекретный literal header и не требует consent. Выбор toolsets требует GitLab 19.5 или новее с включённым MCP; см. [поддерживаемые toolsets](https://docs.gitlab.com/user/model_context_protocol/mcp_server/#select-tool-groups-toolsets). `work_items` и `merge_requests` поддерживаются; `issues` не является именем toolset.
 
 ```json
 {
-  "git-portal": {
-    "server": { "transport": "http", "url": "https://git.example.com/api/v4/mcp" },
+  "gitlab": {
+    "server": { "transport": "http", "url": "https://gitlab.example.com/api/v4/mcp" },
     "install": {
-      "headers": { "X-Enabled-Toolsets": { "value": "work_items,merge_requests" } },
-      "auth": { "kind": "oauth", "help_url": "https://docs.example.com/mcp/" }
+      "headers": { "X-Gitlab-Enabled-Mcp-Server-Toolsets": { "value": "work_items,merge_requests" } },
+      "auth": { "kind": "oauth", "help_url": "https://docs.gitlab.com/user/model_context_protocol/mcp_server/" }
     }
   }
 }
 ```
 
-Если сервер не поддерживает автоматическую регистрацию OAuth-клиента, используйте персональный токен через переменную окружения: `"headers": { "Authorization": { "env": "PORTAL_MCP_TOKEN", "prefix": "bearer" } }` и `"auth": { "kind": "env" }`.
+Если инстанс не поддерживает автоматическую регистрацию OAuth-клиента, используйте fine-grained personal access token с доступом к MCP и env header: `"headers": { "Authorization": { "env": "GITLAB_MCP_TOKEN", "prefix": "bearer" } }` и `"auth": { "kind": "env" }`.
 
-**HTTP-сервер с префиксом `api-token`:** используйте `prefix: "api-token"` для заголовка `Authorization: Api-Token <token>`. В переменной храните только сам токен. Пример явно выбирает Claude Code, поскольку Codex не может выразить префикс `api-token` нативно:
+**Allure TestOps** (MCP endpoint `/api/mcp`): используйте `prefix: "api-token"` для `Authorization: Api-Token <token>`. В переменной храните только токен. Recipe явно выбирает Claude Code и Cursor, поскольку Codex не может выразить этот prefixed env reference нативно:
 
 ```json
 {
-  "test-portal": {
+  "allure": {
     "server": { "transport": "http", "url": "https://testops.example.com/api/mcp", "environments": ["claude_code"] },
     "install": {
-      "headers": { "Authorization": { "env": "TESTOPS_MCP_TOKEN", "prefix": "api-token" } },
-      "auth": { "kind": "env", "help_url": "https://docs.example.com/testops/mcp/" }
+      "headers": { "Authorization": { "env": "ALLURE_TESTOPS_TOKEN", "prefix": "api-token" } },
+      "auth": { "kind": "env", "help_url": "https://docs.qameta.io/allure-testops/howto/mcp/" }
     }
   }
 }
 ```
 
 ```bash
-export TESTOPS_MCP_TOKEN="<token>"
+export ALLURE_TESTOPS_TOKEN="<token>"
 ```
 
-Закреплённый stdio-мост без токена csk примет (`"command": "npx"`, `"args": ["mcp-remote@1.0.0", "https://testops.example.com/api/mcp"]`, с consent), но передать ему токен через аргументы нельзя: подстановка `${VAR}` в `args` отклоняется с `mcp_declaration_invalid`, а литеральный токен в `args` попал бы секретом в конфиг. На Windows `npx` отклоняется с `mcp_windows_batch_unsupported`. Используйте прямое HTTP-подключение выше.
+Инструкция Qameta подключает тот же сервер через мост `npx mcp-remote` с токеном в аргументах. Закреплённый мост без токена csk примет (`"command": "npx"`, `"args": ["mcp-remote@<версия>", "https://testops.example.com/api/mcp"]`, с consent), но передать ему токен нельзя: подстановка `${VAR}` в `args` отклоняется с `mcp_declaration_invalid`, а токен прямо в `args` был бы секретом в конфиге. На Windows `npx` отклоняется с `mcp_windows_batch_unsupported`. Используйте прямое HTTP-подключение выше.
 
 <a id="app-bundled-launchers-macos"></a>
 #### App-bundled launchers (macOS, Windows и Linux)
 
 Используйте `server.launcher` вместо `server.command` для подписанного application helper.
-Следующий объект показывает значение `mcp_servers` для абстрактного приложения `app-helper`:
+Следующий объект — значение `mcp_servers` для Proxyman:
 
 ```json
 {
-  "app-helper": {
+  "proxyman": {
     "server": {
       "transport": "stdio",
       "launcher": {
         "macos": {
-          "bundle_id": "com.example.AppHelper",
-          "team_id": "ABC1234567",
+          "bundle_id": "com.proxyman.NSProxy",
+          "team_id": "3X57WP8E8V",
           "executable": "Contents/MacOS/mcp-server"
         },
         "windows": {
-          "install_dir": "%LOCALAPPDATA%\\Programs\\ExampleApp",
+          "install_dir": "%LOCALAPPDATA%\\Programs\\Proxyman",
           "executable": "mcp-server.exe",
-          "publisher": "Example Corp",
+          "publisher": "TablePlus Inc",
           "trust": "allow-unverified"
         },
         "linux": {
-          "path": "${XDG_CONFIG_HOME:-~/.config}/example-app/bin/mcp-server",
+          "path": "${XDG_CONFIG_HOME:-~/.config}/Proxyman/bin/mcp-server",
           "trust": "allow-unverified"
         }
       },
@@ -697,10 +697,10 @@ export TESTOPS_MCP_TOKEN="<token>"
 }
 ```
 
-На стандартном Ubuntu/Debian с umask `002` новым каталогам приложения может потребоваться однократное исправление permissions. Используйте точный путь и mode из диагностики; для этого примера один из возможных каталогов исправляется так:
+На стандартном Ubuntu/Debian с umask `002` новым каталогам приложения может потребоваться однократное исправление permissions. Используйте точный путь и mode из диагностики; для этого recipe один из возможных каталогов исправляется так:
 
 ```sh
-chmod -- g-w "${XDG_CONFIG_HOME:-$HOME/.config}/example-app/bin"
+chmod -- g-w "${XDG_CONFIG_HOME:-$HOME/.config}/Proxyman/bin"
 ```
 
 Примените указанную команду ко всем остальным элементам с group write, включая раскрытый config root. Если указан world write, удалите и его через `o-w`.
@@ -722,7 +722,7 @@ csk install
 
 Если все targets committed, но cleanup завершился ошибкой, `transaction_cleanup_deferred` сообщает **Installation committed**, путь journal и записанное и наблюдаемое live state каждого target. Это не сообщение об отказе install. Незавершённый rollback аналогично сообщает `transaction_rollback_deferred` и сохранённое состояние. Сохраняйте journal и sidecars, восстановите перемещённые publication boundaries, затем повторите `csk install` для завершения recovery. Exit 1 в этих случаях означает необходимость operator attention/recovery; он не означает отсутствие записей.
 
-`status` повторяет проверку без записи. Допустимое content-only изменение показывает `updated (informational)` и сохраняет успешный `--check`; install принимает новый content fingerprint без нового prompt. Изменённый consent subject показывает `unapproved`. Невалидная macOS или Windows signature показывает `untrusted`, а `--check` возвращает 1. Authentication и connectivity по-прежнему не проверяются. Проверка выполняется на конкретный момент: native agent запускает helper позже, и csk не замораживает приложение до этого запуска. Внешний vendor checksum не предполагается.
+`status` повторяет проверку без записи. Допустимое content-only изменение показывает `updated (informational)` и сохраняет успешный `--check`; install принимает новый content fingerprint без нового prompt. Изменённый consent subject показывает `unapproved`. Невалидная macOS или Windows signature показывает `untrusted`, а `--check` возвращает 1. Authentication и connectivity по-прежнему не проверяются. Проверка выполняется на конкретный момент: native agent запускает helper позже, и csk не замораживает приложение до этого запуска. Vendor checksum для Proxyman не предполагается.
 
 Все platform objects имеют закрытый набор полей. Переносимая grammar проверяется на каждом хосте; разрешается только текущая платформа:
 
@@ -744,11 +744,15 @@ Linux раскрывает только документированные XDG f
 chmod -- g-w "$HOME/.local/bin"
 ```
 
-Для приложения внутри XDG config root исправьте каждый указанный в отказе элемент, например `chmod -- g-w "${XDG_CONFIG_HOME:-$HOME/.config}/example-app/bin"`. При указанном world write удалите и его через `chmod -- g-w,o-w "PATH"` с указанным путём. csk только сообщает команды и никогда не меняет launcher permissions. Для непечатаемых имён csk показывает escaped bytes, octal mode и необходимые permission bits, но не предлагает shell command. Исключений по group membership или account database нет. Root-owned helpers со strict-mode chain проверяются доверенными root-owned системными `/usr/bin/dpkg -S -- PATH` или `/usr/bin/rpm -qf -- PATH`, с фиксированным argv, минимальным environment, timeout пять секунд и без shell. Ошибки probe никогда не устанавливают trust. Package ownership фиксирует связь в базе пакетов, но не проверяет checksum установленных байтов. Остальным helpers нужны явный override и local consent.
+Для приложения внутри XDG config root исправьте каждый указанный в отказе элемент, например `chmod -- g-w "${XDG_CONFIG_HOME:-$HOME/.config}/Proxyman/bin"`. При указанном world write удалите и его через `chmod -- g-w,o-w "PATH"` с указанным путём. csk только сообщает команды и никогда не меняет launcher permissions. Для непечатаемых имён csk показывает escaped bytes, octal mode и необходимые permission bits, но не предлагает shell command. Исключений по group membership или account database нет. Root-owned helpers со strict-mode chain проверяются доверенными root-owned системными `/usr/bin/dpkg -S -- PATH` или `/usr/bin/rpm -qf -- PATH`, с фиксированным argv, минимальным environment, timeout пять секунд и без shell. Ошибки probe никогда не устанавливают trust. Package ownership — связь в database, **не checksum/integrity check** установленных bytes. Остальным helpers нужны явный override и local consent.
 
-Отказы проверки владения на Linux включают краткую сводку `package ownership` из той же проверки (`skipped-nonroot` или фиксированные исходы `dpkg`/`rpm`: `timeout`, `tool-missing`, `nonzero`, `no-exact-match`). Эти наблюдения не выдают доверие и не раскрывают вывод или пути пакетного менеджера.
+Linux ownership refusals include a bounded `package ownership` summary from the
+same check: `skipped-nonroot` or fixed dpkg/rpm outcomes such as `timeout`,
+`tool-missing`, `nonzero` and `no-exact-match`. These observations do not grant
+trust or consent and do not expose package-tool output or paths. A timeout in
+a new check does not establish the cause of an earlier failure.
 
-Поиск и проверка приложения никогда не запускают приложение или helper. Нативные проверки охватывают подписанные приложения на macOS, подписанный и модифицированный бинарники на Windows, а также пакетные и пользовательские helper-файлы на Linux (включая проверку umask `002` и исправление прав для `~/.local/bin`).
+Поиск и проверка приложения никогда не запускают приложение или helper. Native controls используют установленный Proxyman на macOS, Microsoft-signed binary и tampered copy на Windows, package-owned executable и fixtures с user-owned helper и writable parent на Linux. Этим controls нужны соответствующие native platforms. Linux control с umask `002` отклоняет group-writable `~/.local/bin`, затем принимает тот же unverified helper после удаления group write у каталога.
 
 Текущие ограничения schema 3:
 
@@ -1050,7 +1054,7 @@ Script-команда может выбрать закрытую политик�
 
 Комментарии генераторов и пути PGO остаются инертными байтами. Они не дают csk права запускать процессы.
 
-Четыре узких исключения для вендоринга позволяют собирать проверенные реальные зависимости без расширения границ безопасности:
+Четыре узких исключения для вендоринга позволяют собирать проверенные реальные зависимости без расширения границ безопасности (решение `curator-spec` 0005):
 
 - Пакеты `GOROOT/src/vendor` с признаками `Standard`, `Goroot`, пустым `Root` и префиксом импорта `vendor/` остаются доверенными, так как их каталог зафиксирован под проверенным `GOROOT`.
 - Ассемблер Go (`SFiles`) допускается только для вендорных пакетов без cgo, C, C++, Objective-C, Fortran, SWIG или объектных файлов хоста, где каждая запись `SFiles` является обычным файлом внутри корня сборки, хэшируемым `curator-build-source-v1` (например, маски `coder/websocket`).

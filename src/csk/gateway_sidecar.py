@@ -22,6 +22,7 @@ Lifecycle guarantees:
 from __future__ import annotations
 
 import argparse
+import array
 import asyncio
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -39,6 +40,8 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 from typing import Any, Literal
 import uuid
 
@@ -54,10 +57,14 @@ from .gateway_proxy import (
     DEFAULT_CAPABILITY_HEADER,
     DEFAULT_STREAM_IDLE_TIMEOUT,
     GatewayProxyError,
+    ProxyAuthMode,
     ReverseProxyConfig,
     ReverseProxyServer,
     StaticTokenProvider,
+    SwapMode,
     TokenProvider,
+    UpstreamOverride,
+    UpstreamTransportMode,
     _provider_is_revoked,
 )
 
@@ -95,6 +102,12 @@ class GatewaySidecarError(RuntimeError):
         self.code = code
 
 
+SECRET_CHANNEL_FORMAT = "json_v1"
+SECRET_CHANNEL_FIELDS: tuple[str, ...] = ("proxy_cap", "connect_cap", "connect_url", "placeholders")
+_PIPE_INLINE_THRESHOLD_BYTES = 32_768
+_MAX_SCM_FDS = 8
+
+
 @dataclass(frozen=True)
 class GatewaySession:
     """Active per-session gateway handle returned by Acquire / Bind."""
@@ -113,13 +126,40 @@ class GatewaySession:
     connect_auth_mode: str
     sidecar_pid: int
     state: str
+    placeholders: dict[str, str] = field(default_factory=dict, repr=False)
+    placeholder_wire_headers: dict[str, str] = field(default_factory=dict)
+    custody_tier: str = gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID
+    uds_path: Path | None = None
+    swap_mode: str = "passthrough"
 
     @property
     def proxy_headers(self) -> dict[str, str]:
         return {self.capability_header: self.proxy_cap}
 
     @classmethod
-    def from_wire(cls, payload: Mapping[str, Any]) -> GatewaySession:
+    def from_wire(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        secrets: Mapping[str, Any] | None = None,
+    ) -> GatewaySession:
+        sec_src: Mapping[str, Any] = secrets if secrets is not None else payload
+        raw_placeholders = sec_src.get("placeholders")
+        placeholders: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_placeholders.items()}
+            if isinstance(raw_placeholders, Mapping)
+            else {}
+        )
+        raw_wire_hdrs = payload.get("placeholder_wire_headers")
+        wire_hdrs: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_wire_hdrs.items()}
+            if isinstance(raw_wire_hdrs, Mapping)
+            else {}
+        )
+        raw_uds = payload.get("uds_path")
+        uds_path = Path(str(raw_uds)) if raw_uds else None
+        raw_connect_url = sec_src.get("connect_url")
+        raw_connect_cap = sec_src.get("connect_cap")
         return cls(
             session_id=str(payload["session_id"]),
             gateway_id=str(payload["gateway_id"]),
@@ -128,20 +168,353 @@ class GatewaySession:
             proxy_port=int(payload["proxy_port"]),
             proxy_url=str(payload["proxy_url"]),
             capability_header=str(payload["capability_header"]),
-            proxy_cap=str(payload["proxy_cap"]),
+            proxy_cap=str(sec_src.get("proxy_cap", "")),
             connect_port=(
                 int(payload["connect_port"]) if payload.get("connect_port") is not None else None
             ),
-            connect_url=(
-                str(payload["connect_url"]) if payload.get("connect_url") is not None else None
-            ),
-            connect_cap=(
-                str(payload["connect_cap"]) if payload.get("connect_cap") is not None else None
-            ),
+            connect_url=str(raw_connect_url) if raw_connect_url is not None else None,
+            connect_cap=str(raw_connect_cap) if raw_connect_cap is not None else None,
             connect_auth_mode=str(payload.get("connect_auth_mode", "capability")),
             sidecar_pid=int(payload["sidecar_pid"]),
             state=str(payload["state"]),
+            placeholders=placeholders,
+            placeholder_wire_headers=wire_hdrs,
+            custody_tier=str(
+                payload.get("custody_tier", gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID)
+            ),
+            uds_path=uds_path,
+            swap_mode=str(payload.get("swap_mode", "passthrough")),
         )
+
+
+# ---------------------------------------------------------------------------
+# Private OS Secret Channels (POSIX SCM_RIGHTS FD & Windows Single-Use Pipe)
+# ---------------------------------------------------------------------------
+
+
+def _create_secret_payload_fd(payload: bytes) -> int:
+    """Create a read-only FD containing ``payload`` for POSIX ``SCM_RIGHTS`` transfer.
+
+    Uses ``os.pipe()`` with immediate write-end close for normal payloads and falls
+    back to an unlinked ``0600`` temporary file FD if ``payload`` exceeds pipe capacity.
+    """
+    if len(payload) > MAX_CONTROL_LINE_BYTES:
+        raise GatewaySidecarError("sidecar_secret_payload_too_large")
+    if len(payload) <= _PIPE_INLINE_THRESHOLD_BYTES:
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_inheritable(r_fd, False)
+            os.set_inheritable(w_fd, False)
+            set_blocking = getattr(os, "set_blocking", None)
+            if callable(set_blocking):
+                set_blocking(w_fd, False)
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                n = os.write(w_fd, view[written:])
+                if n <= 0:
+                    raise BlockingIOError("short pipe write")
+                written += n
+            os.close(w_fd)
+            w_fd = -1
+            return r_fd
+        except BlockingIOError:
+            if w_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(w_fd)
+            with contextlib.suppress(OSError):
+                os.close(r_fd)
+        except BaseException:
+            if w_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(w_fd)
+            with contextlib.suppress(OSError):
+                os.close(r_fd)
+            raise
+
+    fd, tmp_name = tempfile.mkstemp(prefix="csk-sec-")
+    try:
+        if sys.platform != "win32":
+            with contextlib.suppress(AttributeError, OSError):
+                os.fchmod(fd, 0o600)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        os.set_inheritable(fd, False)
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise GatewaySidecarError("sidecar_secret_channel_error")
+            written += n
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _read_secret_payload_fd(fd: int, *, max_bytes: int = MAX_CONTROL_LINE_BYTES) -> dict[str, Any]:
+    """Read once from a received secret-channel FD, close it immediately, and parse JSON."""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise GatewaySidecarError("sidecar_secret_payload_too_large")
+            chunks.append(chunk)
+    except OSError as exc:
+        raise GatewaySidecarError("sidecar_secret_channel_error") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+    raw = b"".join(chunks)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GatewaySidecarError("sidecar_secret_channel_error") from exc
+    if not isinstance(doc, dict):
+        raise GatewaySidecarError("sidecar_secret_channel_error")
+    return doc
+
+
+def _extract_scm_rights_fds(ancdata: list[tuple[int, int, bytes]]) -> list[int]:
+    fds: list[int] = []
+    scm_rights = getattr(socket, "SCM_RIGHTS", None)
+    if scm_rights is None:
+        return fds
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == scm_rights:
+            arr = array.array("i")
+            usable = len(cmsg_data) - (len(cmsg_data) % arr.itemsize)
+            arr.frombytes(cmsg_data[:usable])
+            for fd in arr:
+                with contextlib.suppress(OSError):
+                    os.set_inheritable(fd, False)
+                fds.append(int(fd))
+    return fds
+
+
+def _close_fds(fds: list[int]) -> None:
+    for fd in fds:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    fds.clear()
+
+
+def _create_windows_secret_pipe(payload: bytes) -> str:
+    """Create a private owner-only single-use Windows named pipe serving ``payload`` once."""
+    if sys.platform != "win32":
+        raise GatewaySidecarError("sidecar_secret_channel_error")
+    from ctypes import wintypes
+
+    win_dll: Any = getattr(ctypes, "WinDLL")
+    kernel32: Any = win_dll("kernel32", use_last_error=True)
+    advapi32: Any = win_dll("advapi32", use_last_error=True)
+
+    class _SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.CreateNamedPipeW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(_SecurityAttributes),
+    ]
+    kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
+    kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.ConnectNamedPipe.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    kernel32.FlushFileBuffers.restype = wintypes.BOOL
+    kernel32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+    kernel32.DisconnectNamedPipe.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    sd_ptr = ctypes.c_void_p(0)
+    # Owner-only DACL (D:P(A;;GA;;;OW)) with SDDL_REVISION_1 (1).
+    ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        "D:P(A;;GA;;;OW)",
+        1,
+        ctypes.byref(sd_ptr),
+        None,
+    )
+    if not ok or not sd_ptr.value:
+        raise GatewaySidecarError("sidecar_secret_channel_error")
+
+    pipe_name = f"\\\\.\\pipe\\csk-sec-{uuid.uuid4().hex}"
+    sa = _SecurityAttributes()
+    sa.nLength = ctypes.sizeof(_SecurityAttributes)
+    sa.lpSecurityDescriptor = sd_ptr.value
+    sa.bInheritHandle = False
+
+    # PIPE_ACCESS_OUTBOUND (0x2) | FILE_FLAG_FIRST_PIPE_INSTANCE (0x00080000)
+    # PIPE_TYPE_BYTE (0x0) | PIPE_WAIT (0x0), nMaxInstances=1
+    buf_sz = max(4096, len(payload))
+    handle: Any = None
+    try:
+        handle = kernel32.CreateNamedPipeW(
+            pipe_name,
+            0x00000002 | 0x00080000,
+            0x00000000,
+            1,
+            buf_sz,
+            buf_sz,
+            5000,
+            ctypes.byref(sa),
+        )
+    finally:
+        kernel32.LocalFree(sd_ptr)
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    if not handle or handle == invalid_handle:
+        raise GatewaySidecarError("sidecar_secret_channel_error")
+
+    def _serve_once() -> None:
+        try:
+            connected = bool(kernel32.ConnectNamedPipe(handle, None))
+            if not connected:
+                err = int(getattr(ctypes, "get_last_error")())
+                # ERROR_PIPE_CONNECTED (535) means client connected before ConnectNamedPipe.
+                if err != 535:
+                    return
+            written = wintypes.DWORD(0)
+            buf = ctypes.create_string_buffer(payload, len(payload))
+            kernel32.WriteFile(handle, buf, len(payload), ctypes.byref(written), None)
+            kernel32.FlushFileBuffers(handle)
+            kernel32.DisconnectNamedPipe(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    thread = threading.Thread(target=_serve_once, name="csk-sec-pipe", daemon=True)
+    thread.start()
+    return pipe_name
+
+
+def _read_windows_secret_pipe(pipe_name: str, *, max_bytes: int = MAX_CONTROL_LINE_BYTES) -> dict[str, Any]:
+    """Read once from a private Windows single-use named pipe and close immediately."""
+    if not pipe_name.startswith("\\\\.\\pipe\\csk-sec-"):
+        raise GatewaySidecarError("sidecar_secret_channel_error")
+    try:
+        with open(pipe_name, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise GatewaySidecarError("sidecar_secret_channel_error") from exc
+    if len(raw) > max_bytes:
+        raise GatewaySidecarError("sidecar_secret_payload_too_large")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GatewaySidecarError("sidecar_secret_channel_error") from exc
+    if not isinstance(doc, dict):
+        raise GatewaySidecarError("sidecar_secret_channel_error")
+    return doc
+
+
+async def _async_recvmsg(
+    sock: socket.socket,
+    bufsize: int,
+    ancbufsize: int,
+) -> tuple[bytes, list[int]]:
+    """Non-blocking ``sock.recvmsg`` integrated with the running asyncio loop."""
+    loop = asyncio.get_running_loop()
+    flags = int(getattr(socket, "MSG_CMSG_CLOEXEC", 0))
+    recvmsg_fn: Any = getattr(sock, "recvmsg", None)
+    while True:
+        try:
+            if recvmsg_fn is not None and ancbufsize > 0:
+                data, ancdata, _msg_flags, _addr = recvmsg_fn(bufsize, ancbufsize, flags)
+                return bytes(data), _extract_scm_rights_fds(ancdata)
+            return sock.recv(bufsize), []
+        except BlockingIOError:
+            fut: asyncio.Future[None] = loop.create_future()
+
+            def _on_readable() -> None:
+                if not fut.done():
+                    fut.set_result(None)
+
+            fd = sock.fileno()
+            loop.add_reader(fd, _on_readable)
+            try:
+                await fut
+            finally:
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(fd)
+
+
+async def _async_send_with_fds(
+    sock: socket.socket,
+    data: bytes,
+    fds: list[int],
+) -> None:
+    """Non-blocking ``sock.sendmsg`` attaching ``fds`` via ``SCM_RIGHTS`` on the first write."""
+    if not data:
+        return
+    loop = asyncio.get_running_loop()
+    sendmsg_fn: Any = getattr(sock, "sendmsg", None)
+    scm_rights = getattr(socket, "SCM_RIGHTS", None)
+    offset = 0
+    fds_sent = not fds
+    view = memoryview(data)
+    while offset < len(data):
+        try:
+            if not fds_sent and sendmsg_fn is not None and scm_rights is not None:
+                anc = [(socket.SOL_SOCKET, int(scm_rights), array.array("i", fds))]
+                sent = int(sendmsg_fn([view[offset:]], anc))
+                if sent > 0:
+                    fds_sent = True
+            else:
+                sent = int(sock.send(view[offset:]))
+            if sent <= 0:
+                raise ConnectionResetError("control socket write returned 0")
+            offset += sent
+        except BlockingIOError:
+            fut: asyncio.Future[None] = loop.create_future()
+
+            def _on_writable() -> None:
+                if not fut.done():
+                    fut.set_result(None)
+
+            fd = sock.fileno()
+            loop.add_writer(fd, _on_writable)
+            try:
+                await fut
+            finally:
+                with contextlib.suppress(Exception):
+                    loop.remove_writer(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +659,15 @@ def _read_duration_seconds(
 
 
 def serialize_proxy_config(cfg: ReverseProxyConfig) -> dict[str, Any]:
+    """Serialize non-secret proxy config fields for control-FD JSON (never includes cap_secret)."""
+    override_doc: dict[str, Any] | None = None
+    if cfg.upstream_override is not None:
+        override_doc = {
+            "transport": cfg.upstream_override.transport,
+            "endpoint": cfg.upstream_override.endpoint,
+            "host_header": cfg.upstream_override.host_header,
+            "cap_header_name": cfg.upstream_override.cap_header_name,
+        }
     return {
         "upstream_base_url": cfg.upstream_base_url,
         "provider_prefixes": list(cfg.provider_prefixes),
@@ -294,6 +676,9 @@ def serialize_proxy_config(cfg: ReverseProxyConfig) -> dict[str, Any]:
         "auth_mode": cfg.auth_mode,
         "auth_inject_header": cfg.auth_inject_header,
         "auth_inject_prefix": cfg.auth_inject_prefix,
+        "swap_mode": cfg.swap_mode,
+        "prefix_wire_headers": [[k, v] for k, v in cfg.prefix_wire_headers],
+        "prefix_inject_headers": [[p, h, v] for p, h, v in cfg.prefix_inject_headers],
         "extra_headers": [[k, v] for k, v in cfg.extra_headers],
         "captured_proxy": cfg.captured_proxy,
         "ca_bundle_path": cfg.ca_bundle_path,
@@ -303,10 +688,17 @@ def serialize_proxy_config(cfg: ReverseProxyConfig) -> dict[str, Any]:
         "stream_idle_timeout_ms": _seconds_to_ms(cfg.stream_idle_timeout),
         "epoch_file": str(cfg.epoch_file) if cfg.epoch_file is not None else None,
         "epoch_poll_interval_ms": _seconds_to_ms(cfg.epoch_poll_interval),
+        "upstream_override": override_doc,
+        "listen_uds_path": str(cfg.listen_uds_path) if cfg.listen_uds_path is not None else None,
+        "uds_expected_host": cfg.uds_expected_host,
     }
 
 
-def deserialize_proxy_config(data: Mapping[str, Any]) -> ReverseProxyConfig:
+def deserialize_proxy_config(
+    data: Mapping[str, Any],
+    *,
+    upstream_cap_secret: str | None = None,
+) -> ReverseProxyConfig:
     extra_raw = data.get("extra_headers", ())
     extra_pairs: list[tuple[str, str]] = []
     if isinstance(extra_raw, Mapping):
@@ -318,14 +710,58 @@ def deserialize_proxy_config(data: Mapping[str, Any]) -> ReverseProxyConfig:
                 raise GatewaySidecarError("sidecar_invalid_config")
             extra_pairs.append((str(item[0]), str(item[1])))
     auth_mode_raw = str(data.get("auth_mode", "oauth_device"))
-    if auth_mode_raw not in ("oauth_device", "none"):
+    if auth_mode_raw not in ("oauth_device", "static_secret", "none"):
         raise GatewaySidecarError("sidecar_invalid_config")
-    auth_mode_lit: Literal["oauth_device", "none"] = (
-        "none" if auth_mode_raw == "none" else "oauth_device"
+    auth_mode_lit: ProxyAuthMode = (
+        "static_secret"
+        if auth_mode_raw == "static_secret"
+        else ("none" if auth_mode_raw == "none" else "oauth_device")
     )
+    swap_mode_raw = str(data.get("swap_mode", "passthrough"))
+    if swap_mode_raw not in ("passthrough", "brokered_placeholder"):
+        raise GatewaySidecarError("sidecar_invalid_config")
+    swap_mode_lit: SwapMode = (
+        "brokered_placeholder" if swap_mode_raw == "brokered_placeholder" else "passthrough"
+    )
+    wire_hdrs_raw = data.get("prefix_wire_headers", ())
+    wire_hdrs: list[tuple[str, str]] = []
+    if isinstance(wire_hdrs_raw, Mapping):
+        for k, v in wire_hdrs_raw.items():
+            wire_hdrs.append((str(k), str(v)))
+    elif isinstance(wire_hdrs_raw, list):
+        for item in wire_hdrs_raw:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise GatewaySidecarError("sidecar_invalid_config")
+            wire_hdrs.append((str(item[0]), str(item[1])))
+    inj_hdrs_raw = data.get("prefix_inject_headers", ())
+    inj_hdrs: list[tuple[str, str, str]] = []
+    if isinstance(inj_hdrs_raw, list):
+        for item in inj_hdrs_raw:
+            if not isinstance(item, (list, tuple)) or len(item) != 3:
+                raise GatewaySidecarError("sidecar_invalid_config")
+            inj_hdrs.append((str(item[0]), str(item[1]), str(item[2])))
+    override_raw = data.get("upstream_override")
+    override_cfg: UpstreamOverride | None = None
+    if override_raw is not None:
+        if not isinstance(override_raw, Mapping):
+            raise GatewaySidecarError("sidecar_invalid_config")
+        tr_raw = str(override_raw.get("transport", ""))
+        if tr_raw not in ("uds", "loopback_http"):
+            raise GatewaySidecarError("sidecar_invalid_config")
+        tr_lit: UpstreamTransportMode = "uds" if tr_raw == "uds" else "loopback_http"
+        override_cfg = UpstreamOverride(
+            transport=tr_lit,
+            endpoint=str(override_raw["endpoint"]),
+            host_header=str(override_raw.get("host_header", "localhost")),
+            cap_header_name=str(override_raw.get("cap_header_name", DEFAULT_CAPABILITY_HEADER)),
+            cap_secret=upstream_cap_secret,
+        )
+    raw_base_url = data.get("upstream_base_url")
+    upstream_base_url = str(raw_base_url) if raw_base_url is not None else None
     epoch_raw = data.get("epoch_file")
+    listen_uds_raw = data.get("listen_uds_path")
     return ReverseProxyConfig(
-        upstream_base_url=str(data["upstream_base_url"]),
+        upstream_base_url=upstream_base_url,
         provider_prefixes=tuple(str(p) for p in data["provider_prefixes"]),
         blocked_agent_path_prefixes=tuple(
             str(p) for p in data.get("blocked_agent_path_prefixes", ())
@@ -334,6 +770,9 @@ def deserialize_proxy_config(data: Mapping[str, Any]) -> ReverseProxyConfig:
         auth_mode=auth_mode_lit,
         auth_inject_header=str(data.get("auth_inject_header", DEFAULT_AUTH_INJECT_HEADER)),
         auth_inject_prefix=str(data.get("auth_inject_prefix", DEFAULT_AUTH_INJECT_PREFIX)),
+        swap_mode=swap_mode_lit,
+        prefix_wire_headers=tuple(wire_hdrs),
+        prefix_inject_headers=tuple(inj_hdrs),
         extra_headers=tuple(extra_pairs),
         captured_proxy=str(data["captured_proxy"]) if data.get("captured_proxy") else None,
         ca_bundle_path=str(data["ca_bundle_path"]) if data.get("ca_bundle_path") else None,
@@ -345,6 +784,9 @@ def deserialize_proxy_config(data: Mapping[str, Any]) -> ReverseProxyConfig:
         ),
         epoch_file=Path(str(epoch_raw)) if epoch_raw else None,
         epoch_poll_interval=_read_duration_seconds(data, "epoch_poll_interval_ms", "epoch_poll_interval", 0.25),
+        upstream_override=override_cfg,
+        listen_uds_path=Path(str(listen_uds_raw)) if listen_uds_raw else None,
+        uds_expected_host=str(data.get("uds_expected_host", "localhost")),
     )
 
 
@@ -441,42 +883,78 @@ class _ManagedSession:
     connect_server: ConnectRelayServer | None
     token_provider: TokenProvider
     state: Literal["acquired", "bound", "released"]
+    custody_tier: str = gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID
     holder_pid: int | None = None
     holder_incarnation: dict[str, Any] | None = None
     rollback_task: asyncio.Task[None] | None = field(default=None, repr=False)
 
-    def to_acquire_payload(self) -> dict[str, Any]:
-        return {
+    def to_non_secret_session_payload(
+        self,
+        *,
+        secret_channel_descriptors: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Strictly non-secret session metadata for Acquire / Bind JSON responses.
+
+        NEVER serializes ``proxy_cap``, ``connect_cap``, ``connect_url``, or ``placeholders``.
+        """
+        uds_path = getattr(self.proxy_server, "uds_path", None)
+        swap_mode = getattr(self.proxy_server, "swap_mode", "passthrough")
+        wire_headers = getattr(self.proxy_server, "placeholder_wire_headers", {})
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "gateway_id": self.gateway_id,
             "idempotency_token": self.idempotency_token,
             "holder_pid": self.holder_pid,
             "proxy_port": self.proxy_server.port,
             "proxy_url": self.proxy_server.base_url,
+            "uds_path": str(uds_path) if uds_path is not None else None,
             "capability_header": self.proxy_server.capability_header,
-            "proxy_cap": self.proxy_server.capability,
             "connect_port": self.connect_server.port if self.connect_server else None,
-            "connect_url": self.connect_server.proxy_url if self.connect_server else None,
+            "connect_auth_mode": (
+                self.connect_server.auth_mode if self.connect_server else "none"
+            ),
+            "custody_tier": self.custody_tier,
+            "swap_mode": swap_mode,
+            "placeholder_wire_headers": dict(wire_headers),
+            "sidecar_pid": os.getpid(),
+            "state": self.state,
+        }
+        if secret_channel_descriptors is not None:
+            payload["secret_channel_descriptors"] = list(secret_channel_descriptors)
+        return payload
+
+    def to_acquire_payload(self) -> dict[str, Any]:
+        """Strictly non-secret Acquire session metadata (secrets travel exclusively over OS secret channel)."""
+        return self.to_non_secret_session_payload(secret_channel_descriptors=[])
+
+    def to_secret_payload_bytes(self) -> bytes:
+        """Serialize secret capabilities and placeholders exclusively for the OS secret channel."""
+        placeholders = getattr(self.proxy_server, "placeholders", {})
+        doc: dict[str, Any] = {
+            "format": SECRET_CHANNEL_FORMAT,
+            "session_id": self.session_id,
+            "proxy_cap": self.proxy_server.capability,
             "connect_cap": (
                 self.connect_server.capability
                 if self.connect_server and self.connect_server.auth_mode == "capability"
                 else None
             ),
-            "connect_auth_mode": (
-                self.connect_server.auth_mode if self.connect_server else "none"
-            ),
-            "sidecar_pid": os.getpid(),
-            "state": self.state,
+            "connect_url": self.connect_server.proxy_url if self.connect_server else None,
+            "placeholders": dict(placeholders),
         }
+        return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     def to_inspect_payload(self) -> dict[str, Any]:
         """Non-secret inspection record (never exposes capabilities or tokens)."""
+        uds_path = getattr(self.proxy_server, "uds_path", None)
+        swap_mode = getattr(self.proxy_server, "swap_mode", "passthrough")
         return {
             "session_id": self.session_id,
             "gateway_id": self.gateway_id,
             "holder_pid": self.holder_pid,
             "proxy_port": self.proxy_server.port if self.state != "released" else None,
             "proxy_url": self.proxy_server.base_url if self.state != "released" else None,
+            "uds_path": str(uds_path) if uds_path is not None and self.state != "released" else None,
             "capability_header": self.proxy_server.capability_header,
             "connect_port": (
                 self.connect_server.port
@@ -486,6 +964,8 @@ class _ManagedSession:
             "connect_auth_mode": (
                 self.connect_server.auth_mode if self.connect_server else "none"
             ),
+            "custody_tier": self.custody_tier,
+            "swap_mode": swap_mode,
             "sidecar_pid": os.getpid(),
             "state": self.state,
             "revoked": self.proxy_server.revoked
@@ -515,6 +995,7 @@ class _CustodyGateway:
 
     profile: gateway_config.GatewayProfile
     posture: str
+    min_custody_tier: str | None = None
 
 
 _NOT_PRELOADED: Any = object()
@@ -523,6 +1004,11 @@ _NOT_PRELOADED: Any = object()
 def _config_error_code(exc: BaseException) -> str:
     match = _CONFIG_ERROR_CODE_RE.match(str(exc))
     return match.group(1) if match else "gateway_config_invalid"
+
+
+def _extract_min_custody_tier(global_cfg: Any) -> str | None:
+    tier = getattr(global_cfg, "security_min_custody_tier", None)
+    return str(tier) if isinstance(tier, str) and tier else None
 
 
 def _load_custody_gateway(csk_home: Path, gateway_id: str) -> _CustodyGateway | None:
@@ -549,7 +1035,11 @@ def _load_custody_gateway(csk_home: Path, gateway_id: str) -> _CustodyGateway | 
         if exc.code == "gateway_unknown":
             return None
         raise GatewaySidecarError(exc.code) from exc
-    return _CustodyGateway(profile=profile, posture=global_cfg.security_posture)
+    return _CustodyGateway(
+        profile=profile,
+        posture=global_cfg.security_posture,
+        min_custody_tier=_extract_min_custody_tier(global_cfg),
+    )
 
 
 def _custody_manager(
@@ -563,6 +1053,7 @@ def _custody_manager(
         loaded.profile,
         posture=loaded.posture,
         proxy_url=proxy_url,
+        min_custody_tier=loaded.min_custody_tier,
     )
     manager.start_revocation_watcher()
     return manager
@@ -731,30 +1222,46 @@ class GatewaySidecarServer:
                     self._shutdown_event.set()
 
     async def handle_request(self, req: Mapping[str, Any]) -> dict[str, Any]:
+        """Dispatch an RPC returning strictly non-secret JSON (zero capabilities/placeholders)."""
+        resp, _ = await self.handle_request_with_secrets(req)
+        return resp
+
+    async def handle_request_with_secrets(
+        self,
+        req: Mapping[str, Any],
+        *,
+        incoming_secrets: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bytes | None]:
+        """Dispatch an RPC returning ``(non_secret_json_response, secret_channel_payload_or_none)``."""
         op = req.get("op")
         if not isinstance(op, str):
-            return {"ok": False, "error": "sidecar_invalid_op"}
+            return {"ok": False, "error": "sidecar_invalid_op"}, None
 
         try:
             if op == "Acquire":
-                return await self._op_acquire(req)
+                return await self._op_acquire(req, incoming_secrets=incoming_secrets)
             if op == "Bind":
-                return await self._op_bind(req)
+                return await self._op_bind(req), None
             if op == "Inspect":
-                return await self._op_inspect(req)
+                return await self._op_inspect(req), None
             if op == "Release":
-                return await self._op_release(req)
+                return await self._op_release(req), None
             if op == "Revoke":
-                return await self._op_revoke(req)
+                return await self._op_revoke(req), None
             if op == "Shutdown":
-                return await self._op_shutdown()
-            return {"ok": False, "error": "sidecar_unknown_op"}
+                return await self._op_shutdown(), None
+            return {"ok": False, "error": "sidecar_unknown_op"}, None
         except GatewaySidecarError as exc:
-            return {"ok": False, "error": exc.code}
+            return {"ok": False, "error": exc.code}, None
         except (KeyError, TypeError, ValueError):
-            return {"ok": False, "error": "sidecar_invalid_request"}
+            return {"ok": False, "error": "sidecar_invalid_request"}, None
 
-    async def _op_acquire(self, req: Mapping[str, Any]) -> dict[str, Any]:
+    async def _op_acquire(
+        self,
+        req: Mapping[str, Any],
+        *,
+        incoming_secrets: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bytes]:
         idem = req.get("idempotency_token")
         gateway_id = req.get("gateway_id")
         if not isinstance(idem, str) or not idem.strip():
@@ -770,11 +1277,17 @@ class GatewaySidecarServer:
                 existing = self._sessions[existing_id]
                 if existing.fingerprint != fingerprint:
                     raise GatewaySidecarError("sidecar_idempotency_conflict")
-                return {
-                    "ok": True,
-                    "changed": False,
-                    "session": existing.to_acquire_payload(),
-                }
+                return (
+                    {
+                        "ok": True,
+                        "changed": False,
+                        "session": existing.to_non_secret_session_payload(
+                            secret_channel_descriptors=[],
+                        ),
+                        "secret_channel_descriptors": [],
+                    },
+                    existing.to_secret_payload_bytes(),
+                )
             released = self._released_idempotency.get(idem)
             if released is not None:
                 if released[0] != fingerprint:
@@ -784,7 +1297,18 @@ class GatewaySidecarServer:
             proxy_raw = req.get("proxy_config")
             if not isinstance(proxy_raw, Mapping):
                 raise GatewaySidecarError("sidecar_invalid_config")
-            proxy_cfg = deserialize_proxy_config(proxy_raw)
+            raw_up_cap = (
+                incoming_secrets.get("upstream_cap_secret")
+                if isinstance(incoming_secrets, Mapping)
+                else None
+            )
+            upstream_cap_secret = (
+                str(raw_up_cap) if isinstance(raw_up_cap, str) and raw_up_cap else None
+            )
+            proxy_cfg = deserialize_proxy_config(
+                proxy_raw,
+                upstream_cap_secret=upstream_cap_secret,
+            )
 
             connect_raw = req.get("connect_config")
             connect_cfg: ConnectRelayConfig | None = None
@@ -807,17 +1331,32 @@ class GatewaySidecarServer:
                 if holder_inc is None:
                     raise GatewaySidecarError("sidecar_holder_dead")
 
-            static_token = req.get("static_token")
+            incoming_static = (
+                incoming_secrets.get("static_token")
+                if isinstance(incoming_secrets, Mapping)
+                else None
+            )
+            static_token = (
+                incoming_static
+                if isinstance(incoming_static, str) and incoming_static
+                else req.get("static_token")
+            )
+            req_for_provider: Mapping[str, Any] = req
+            if isinstance(incoming_static, str) and incoming_static:
+                merged_req = dict(req)
+                merged_req["static_token"] = incoming_static
+                req_for_provider = merged_req
+
             csk_home_raw = req.get("csk_home")
             if not (isinstance(static_token, str) and static_token) and csk_home_raw and gateway_id:
                 custody = await asyncio.to_thread(
                     _load_custody_gateway, Path(str(csk_home_raw)), gateway_id
                 )
                 token_provider = _build_token_provider_from_request(
-                    req, proxy_cfg, custody=custody
+                    req_for_provider, proxy_cfg, custody=custody
                 )
             else:
-                token_provider = _build_token_provider_from_request(req, proxy_cfg)
+                token_provider = _build_token_provider_from_request(req_for_provider, proxy_cfg)
 
             # Mandatory pre-spawn auth: no listener is bound and no session is
             # returned unless custody is live (not revoked, token obtainable).
@@ -847,6 +1386,13 @@ class GatewaySidecarServer:
             state: Literal["acquired", "bound", "released"] = (
                 "bound" if (not require_bind and holder_inc is not None) else "acquired"
             )
+            provider_tier = str(
+                getattr(
+                    token_provider,
+                    "custody_tier",
+                    gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID,
+                )
+            )
             managed = _ManagedSession(
                 session_id=session_id,
                 gateway_id=gateway_id,
@@ -856,6 +1402,7 @@ class GatewaySidecarServer:
                 connect_server=connect_server,
                 token_provider=token_provider,
                 state=state,
+                custody_tier=provider_tier,
                 holder_pid=holder_pid if state == "bound" else None,
                 holder_incarnation=holder_inc if state == "bound" else None,
             )
@@ -873,11 +1420,17 @@ class GatewaySidecarServer:
 
             self._sessions[session_id] = managed
             self._by_idempotency[idem] = session_id
-            return {
-                "ok": True,
-                "changed": True,
-                "session": managed.to_acquire_payload(),
-            }
+            return (
+                {
+                    "ok": True,
+                    "changed": True,
+                    "session": managed.to_non_secret_session_payload(
+                        secret_channel_descriptors=[],
+                    ),
+                    "secret_channel_descriptors": [],
+                },
+                managed.to_secret_payload_bytes(),
+            )
 
     async def _op_bind(self, req: Mapping[str, Any]) -> dict[str, Any]:
         session_id = req.get("session_id")
@@ -891,7 +1444,11 @@ class GatewaySidecarServer:
                 raise GatewaySidecarError("sidecar_session_unknown")
             if session.state == "bound":
                 if session.holder_pid == holder_pid:
-                    return {"ok": True, "changed": False, "session": session.to_acquire_payload()}
+                    return {
+                        "ok": True,
+                        "changed": False,
+                        "session": session.to_non_secret_session_payload(),
+                    }
                 raise GatewaySidecarError("sidecar_holder_mismatch")
 
             inc = await asyncio.to_thread(capture_holder_incarnation, holder_pid)
@@ -909,7 +1466,11 @@ class GatewaySidecarServer:
             session.holder_pid = holder_pid
             session.holder_incarnation = inc
             session.state = "bound"
-            return {"ok": True, "changed": True, "session": session.to_acquire_payload()}
+            return {
+                "ok": True,
+                "changed": True,
+                "session": session.to_non_secret_session_payload(),
+            }
 
     async def _op_inspect(self, req: Mapping[str, Any]) -> dict[str, Any]:
         session_id = req.get("session_id")
@@ -1035,49 +1596,149 @@ class GatewaySidecarServer:
             self._shutdown_event.set()
 
 
+def _attach_secret_descriptors(
+    resp: dict[str, Any],
+    descriptors: list[dict[str, Any]],
+) -> None:
+    resp["secret_channel_descriptors"] = list(descriptors)
+    sess = resp.get("session")
+    if isinstance(sess, dict):
+        sess["secret_channel_descriptors"] = list(descriptors)
+
+
 async def _run_control_loop_socket(
     server: GatewaySidecarServer,
     sock: socket.socket,
 ) -> None:
+    """Line-oriented JSON RPC loop over POSIX AF_UNIX socket with SCM_RIGHTS secret FDs."""
     sock.setblocking(False)
-    reader, writer = await asyncio.open_connection(sock=sock, limit=CONTROL_READER_LIMIT)
+    cmsg_space_fn: Any = getattr(socket, "CMSG_SPACE", None)
+    ancbufsize = (
+        int(cmsg_space_fn(array.array("i").itemsize * _MAX_SCM_FDS))
+        if callable(cmsg_space_fn)
+        else 0
+    )
+    buf = bytearray()
+    discarding_oversized = False
+    pending_fds: list[int] = []
     try:
         while not server._shutdown_event.is_set():
+            line: bytes | None = None
             oversized = False
-            try:
-                line = await reader.readline()
-            except ValueError:
-                # Frame exceeded the reader limit; asyncio already discarded it.
-                oversized = True
-                line = b""
-            except (OSError, ConnectionError):
-                break
-            if not line and not oversized:
-                break
-            if oversized or len(line) > MAX_CONTROL_LINE_BYTES:
-                resp: dict[str, Any] = {"ok": False, "error": "sidecar_message_too_large"}
-            else:
+            frame_fds: list[int] = []
+
+            while line is None:
+                nl_idx = buf.find(b"\n")
+                if nl_idx != -1:
+                    if discarding_oversized:
+                        del buf[: nl_idx + 1]
+                        discarding_oversized = False
+                        _close_fds(pending_fds)
+                        oversized = True
+                        line = b""
+                    else:
+                        line = bytes(buf[: nl_idx + 1])
+                        del buf[: nl_idx + 1]
+                        frame_fds = list(pending_fds)
+                        pending_fds.clear()
+                        if len(line) > MAX_CONTROL_LINE_BYTES:
+                            _close_fds(frame_fds)
+                            oversized = True
+                    break
+
+                if not discarding_oversized and len(buf) > MAX_CONTROL_LINE_BYTES:
+                    discarding_oversized = True
+                    buf.clear()
+                    _close_fds(pending_fds)
+
                 try:
-                    req = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    resp = {"ok": False, "error": "sidecar_malformed_json"}
+                    chunk, new_fds = await _async_recvmsg(sock, 65_536, ancbufsize)
+                except (OSError, ConnectionError):
+                    chunk, new_fds = b"", []
+                if not chunk:
+                    _close_fds(new_fds)
+                    _close_fds(pending_fds)
+                    line = None
+                    break
+                if discarding_oversized:
+                    _close_fds(new_fds)
+                    chunk_nl = chunk.find(b"\n")
+                    if chunk_nl != -1:
+                        discarding_oversized = False
+                        if chunk_nl + 1 < len(chunk):
+                            buf.extend(chunk[chunk_nl + 1 :])
+                        oversized = True
+                        line = b""
+                        break
                 else:
-                    if not isinstance(req, dict):
+                    pending_fds.extend(new_fds)
+                    buf.extend(chunk)
+
+            if line is None:
+                break
+
+            secret_payload: bytes | None = None
+            try:
+                if oversized or len(line) > MAX_CONTROL_LINE_BYTES:
+                    resp: dict[str, Any] = {"ok": False, "error": "sidecar_message_too_large"}
+                else:
+                    try:
+                        req = json.loads(line.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
                         resp = {"ok": False, "error": "sidecar_malformed_json"}
                     else:
-                        resp = await server.handle_request(req)
-            out = (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
+                        if not isinstance(req, dict):
+                            resp = {"ok": False, "error": "sidecar_malformed_json"}
+                        else:
+                            incoming_secrets: dict[str, Any] | None = None
+                            req_chan = req.get("request_secret_channel")
+                            if isinstance(req_chan, Mapping) and req_chan.get("kind") == "scm_rights_fd":
+                                if not frame_fds:
+                                    resp = {"ok": False, "error": "sidecar_secret_channel_error"}
+                                    incoming_secrets = None
+                                else:
+                                    in_fd = frame_fds.pop(0)
+                                    try:
+                                        incoming_secrets = _read_secret_payload_fd(in_fd)
+                                    except GatewaySidecarError as exc:
+                                        resp = {"ok": False, "error": exc.code}
+                                        incoming_secrets = None
+                                    else:
+                                        resp, secret_payload = await server.handle_request_with_secrets(
+                                            req,
+                                            incoming_secrets=incoming_secrets,
+                                        )
+                            else:
+                                resp, secret_payload = await server.handle_request_with_secrets(req)
+            finally:
+                _close_fds(frame_fds)
+
+            send_fds: list[int] = []
             try:
-                writer.write(out)
-                await writer.drain()
-            except (OSError, ConnectionError):
+                if secret_payload is not None and resp.get("ok"):
+                    sec_fd = _create_secret_payload_fd(secret_payload)
+                    send_fds.append(sec_fd)
+                    descriptors = [
+                        {
+                            "kind": "scm_rights_fd",
+                            "format": SECRET_CHANNEL_FORMAT,
+                            "fields": list(SECRET_CHANNEL_FIELDS),
+                        }
+                    ]
+                    _attach_secret_descriptors(resp, descriptors)
+                out = (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
+                await _async_send_with_fds(sock, out, send_fds)
+            except (OSError, ConnectionError, GatewaySidecarError):
                 break
+            finally:
+                _close_fds(send_fds)
+
             if server._shutdown_event.is_set():
                 break
     finally:
+        _close_fds(pending_fds)
         with contextlib.suppress(Exception):
-            writer.close()
-            await writer.wait_closed()
+            sock.close()
         await server.on_control_eof()
 
 
@@ -1087,7 +1748,7 @@ def _write_stdout_frame(stdout_buf: Any, out: bytes) -> None:
 
 
 async def _run_control_loop_stdio(server: GatewaySidecarServer) -> None:
-    """Line-oriented control loop over stdin/stdout (Windows fallback).
+    """Line-oriented control loop over stdin/stdout (Windows with private single-use named pipe).
 
     Both the blocking read and the blocking write run in the default executor.
     """
@@ -1099,6 +1760,7 @@ async def _run_control_loop_stdio(server: GatewaySidecarServer) -> None:
             line = await loop.run_in_executor(None, stdin_buf.readline, MAX_CONTROL_LINE_BYTES + 1)
             if not line:
                 break
+            secret_payload: bytes | None = None
             if len(line) > MAX_CONTROL_LINE_BYTES:
                 resp: dict[str, Any] = {"ok": False, "error": "sidecar_message_too_large"}
             else:
@@ -1110,7 +1772,38 @@ async def _run_control_loop_stdio(server: GatewaySidecarServer) -> None:
                     if not isinstance(req, dict):
                         resp = {"ok": False, "error": "sidecar_malformed_json"}
                     else:
-                        resp = await server.handle_request(req)
+                        incoming_secrets: dict[str, Any] | None = None
+                        req_chan = req.get("request_secret_channel")
+                        if isinstance(req_chan, Mapping) and req_chan.get("kind") == "named_pipe":
+                            pipe_name = str(req_chan.get("pipe_name", ""))
+                            try:
+                                incoming_secrets = await asyncio.to_thread(
+                                    _read_windows_secret_pipe, pipe_name
+                                )
+                            except GatewaySidecarError as exc:
+                                resp = {"ok": False, "error": exc.code}
+                            else:
+                                resp, secret_payload = await server.handle_request_with_secrets(
+                                    req,
+                                    incoming_secrets=incoming_secrets,
+                                )
+                        else:
+                            resp, secret_payload = await server.handle_request_with_secrets(req)
+            if secret_payload is not None and resp.get("ok"):
+                try:
+                    pipe_name = await asyncio.to_thread(_create_windows_secret_pipe, secret_payload)
+                except GatewaySidecarError as exc:
+                    resp = {"ok": False, "error": exc.code}
+                else:
+                    descriptors = [
+                        {
+                            "kind": "named_pipe",
+                            "format": SECRET_CHANNEL_FORMAT,
+                            "pipe_name": pipe_name,
+                            "fields": list(SECRET_CHANNEL_FIELDS),
+                        }
+                    ]
+                    _attach_secret_descriptors(resp, descriptors)
             out = (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
             try:
                 await loop.run_in_executor(None, _write_stdout_frame, stdout_buf, out)
@@ -1183,9 +1876,15 @@ class GatewaySidecarClient:
         self._rpc_timeout = rpc_timeout
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None
-        self._sock_rfile: Any = None
+        self._recv_buf = bytearray()
         self._use_stdio = os.name == "nt"
         self._argv: list[str] = []
+        # Locally held secrets received strictly over private OS secret channels
+        # (never sent back or received in Bind / Inspect JSON).
+        self._session_secrets: dict[str, dict[str, Any]] = {}
+        self._pending_outgoing_secrets: Mapping[str, Any] | None = None
+        self._last_secret_doc: dict[str, Any] | None = None
+        self.last_raw_response_line: bytes | None = None
 
     @property
     def sidecar_pid(self) -> int:
@@ -1201,7 +1900,8 @@ class GatewaySidecarClient:
         if self._proc is not None:
             return
         if sys.platform != "win32" and not self._use_stdio:
-            parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            af_unix = getattr(socket, "AF_UNIX")
+            parent_sock, child_sock = socket.socketpair(af_unix, socket.SOCK_STREAM)
             child_fd = child_sock.fileno()
             os.set_inheritable(child_fd, True)
             cmd = [
@@ -1232,7 +1932,7 @@ class GatewaySidecarClient:
                 child_sock.close()
             parent_sock.settimeout(self._rpc_timeout)
             self._sock = parent_sock
-            self._sock_rfile = parent_sock.makefile("rb")
+            self._recv_buf.clear()
         else:
             cmd = [
                 self._python,
@@ -1252,32 +1952,136 @@ class GatewaySidecarClient:
                 close_fds=True,
             )
 
-    def _rpc(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _send_socket_request(self, raw: bytes, send_fds: list[int]) -> tuple[bytes, list[int]]:
+        assert self._sock is not None
+        sendmsg_fn: Any = getattr(self._sock, "sendmsg", None)
+        recvmsg_fn: Any = getattr(self._sock, "recvmsg", None)
+        scm_rights = getattr(socket, "SCM_RIGHTS", None)
+        cmsg_space_fn: Any = getattr(socket, "CMSG_SPACE", None)
+        ancbufsize = (
+            int(cmsg_space_fn(array.array("i").itemsize * _MAX_SCM_FDS))
+            if callable(cmsg_space_fn)
+            else 0
+        )
+        recv_flags = int(getattr(socket, "MSG_CMSG_CLOEXEC", 0))
+
+        if send_fds and sendmsg_fn is not None and scm_rights is not None:
+            anc = [(socket.SOL_SOCKET, int(scm_rights), array.array("i", send_fds))]
+            view = memoryview(raw)
+            sent = int(sendmsg_fn([view], anc))
+            if sent <= 0:
+                raise OSError("short sendmsg on control socket")
+            if sent < len(raw):
+                self._sock.sendall(view[sent:])
+        else:
+            self._sock.sendall(raw)
+
+        received_fds: list[int] = []
+        try:
+            while True:
+                nl_idx = self._recv_buf.find(b"\n")
+                if nl_idx != -1:
+                    line = bytes(self._recv_buf[: nl_idx + 1])
+                    del self._recv_buf[: nl_idx + 1]
+                    return line, received_fds
+                if len(self._recv_buf) > MAX_CONTROL_LINE_BYTES:
+                    raise GatewaySidecarError("sidecar_protocol_error")
+                if recvmsg_fn is not None and ancbufsize > 0:
+                    chunk, ancdata, _msg_flags, _addr = recvmsg_fn(65_536, ancbufsize, recv_flags)
+                    received_fds.extend(_extract_scm_rights_fds(ancdata))
+                else:
+                    chunk = self._sock.recv(65_536)
+                if not chunk:
+                    return b"", received_fds
+                self._recv_buf.extend(chunk)
+        except BaseException:
+            _close_fds(received_fds)
+            raise
+
+    def _rpc_with_secrets(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        outgoing_secrets: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         if self._proc is None:
             self.start()
-        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        req_doc: dict[str, Any] = dict(payload)
+        send_fds: list[int] = []
+        received_fds: list[int] = []
         try:
-            if not self._use_stdio:
-                assert self._sock is not None and self._sock_rfile is not None
-                self._sock.sendall(raw)
-                line = self._sock_rfile.readline(MAX_CONTROL_LINE_BYTES + 1)
-            else:
-                assert self._proc is not None and self._proc.stdin and self._proc.stdout
-                self._proc.stdin.write(raw)
-                self._proc.stdin.flush()
-                line = self._proc.stdout.readline(MAX_CONTROL_LINE_BYTES + 1)
-        except OSError as exc:
-            raise GatewaySidecarError("sidecar_control_io_error") from exc
-        if not line:
-            raise GatewaySidecarError("sidecar_exited_unexpectedly")
-        try:
-            resp = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise GatewaySidecarError("sidecar_protocol_error") from exc
-        if not isinstance(resp, dict):
-            raise GatewaySidecarError("sidecar_protocol_error")
-        if not resp.get("ok"):
-            raise GatewaySidecarError(str(resp.get("error", "sidecar_error")))
+            if outgoing_secrets:
+                sec_bytes = json.dumps(
+                    dict(outgoing_secrets),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                if not self._use_stdio:
+                    send_fds.append(_create_secret_payload_fd(sec_bytes))
+                    req_doc["request_secret_channel"] = {
+                        "kind": "scm_rights_fd",
+                        "format": SECRET_CHANNEL_FORMAT,
+                    }
+                else:
+                    pipe_name = _create_windows_secret_pipe(sec_bytes)
+                    req_doc["request_secret_channel"] = {
+                        "kind": "named_pipe",
+                        "format": SECRET_CHANNEL_FORMAT,
+                        "pipe_name": pipe_name,
+                    }
+
+            raw = (json.dumps(req_doc, separators=(",", ":")) + "\n").encode("utf-8")
+            try:
+                if not self._use_stdio:
+                    line, received_fds = self._send_socket_request(raw, send_fds)
+                else:
+                    assert self._proc is not None and self._proc.stdin and self._proc.stdout
+                    self._proc.stdin.write(raw)
+                    self._proc.stdin.flush()
+                    line = self._proc.stdout.readline(MAX_CONTROL_LINE_BYTES + 1)
+            except OSError as exc:
+                raise GatewaySidecarError("sidecar_control_io_error") from exc
+            finally:
+                _close_fds(send_fds)
+
+            self.last_raw_response_line = line
+            if not line:
+                raise GatewaySidecarError("sidecar_exited_unexpectedly")
+            try:
+                resp = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise GatewaySidecarError("sidecar_protocol_error") from exc
+            if not isinstance(resp, dict):
+                raise GatewaySidecarError("sidecar_protocol_error")
+            if not resp.get("ok"):
+                raise GatewaySidecarError(str(resp.get("error", "sidecar_error")))
+
+            secret_doc: dict[str, Any] | None = None
+            descriptors = resp.get("secret_channel_descriptors")
+            if isinstance(descriptors, list) and descriptors:
+                desc = descriptors[0]
+                if isinstance(desc, Mapping):
+                    kind = desc.get("kind")
+                    if kind == "scm_rights_fd":
+                        if not received_fds:
+                            raise GatewaySidecarError("sidecar_secret_channel_error")
+                        sec_fd = received_fds.pop(0)
+                        secret_doc = _read_secret_payload_fd(sec_fd)
+                    elif kind == "named_pipe":
+                        pipe_name = str(desc.get("pipe_name", ""))
+                        secret_doc = _read_windows_secret_pipe(pipe_name)
+                    else:
+                        raise GatewaySidecarError("sidecar_secret_channel_error")
+            return resp, secret_doc
+        finally:
+            _close_fds(send_fds)
+            _close_fds(received_fds)
+
+    def _rpc(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        outgoing = self._pending_outgoing_secrets
+        self._pending_outgoing_secrets = None
+        resp, secret_doc = self._rpc_with_secrets(payload, outgoing_secrets=outgoing)
+        self._last_secret_doc = secret_doc
         return resp
 
     def acquire(
@@ -1307,11 +2111,38 @@ class GatewaySidecarClient:
                 serialize_connect_config(connect_config) if connect_config is not None else None
             ),
             "csk_home": str(csk_home) if csk_home is not None else None,
-            "static_token": static_token,
             "initial_epoch": initial_epoch,
         }
-        resp = self._rpc(req)
-        return GatewaySession.from_wire(resp["session"])
+        outgoing_secrets: dict[str, Any] = {}
+        if static_token:
+            outgoing_secrets["static_token"] = static_token
+        if (
+            proxy_config.upstream_override is not None
+            and proxy_config.upstream_override.cap_secret
+        ):
+            outgoing_secrets["upstream_cap_secret"] = proxy_config.upstream_override.cap_secret
+
+        self._last_secret_doc = None
+        self._pending_outgoing_secrets = outgoing_secrets or None
+        try:
+            resp = self._rpc(req)
+        finally:
+            self._pending_outgoing_secrets = None
+        secret_doc = self._last_secret_doc
+        self._last_secret_doc = None
+        if secret_doc is None:
+            sess_raw = resp.get("session")
+            if (
+                resp.get("secret_channel_descriptors")
+                or not isinstance(sess_raw, Mapping)
+                or not sess_raw.get("proxy_cap")
+            ):
+                raise GatewaySidecarError("sidecar_secret_channel_error")
+            session = GatewaySession.from_wire(sess_raw)
+        else:
+            session = GatewaySession.from_wire(resp["session"], secrets=secret_doc)
+            self._session_secrets[session.session_id] = dict(secret_doc)
+        return session
 
     def acquire_for_profile(
         self,
@@ -1327,6 +2158,10 @@ class GatewaySidecarClient:
         connect_auth_mode: Literal["capability", "peer_uid"] = "capability",
         captured_proxy: str | None = None,
         static_token: str | None = None,
+        upstream_override: UpstreamOverride | None = None,
+        listen_uds_path: Path | None = None,
+        swap_mode: SwapMode | None = None,
+        prefix_wire_headers: Mapping[str, str] | None = None,
     ) -> GatewaySession:
         """Convenience wrapper building :p1 and optional :p2 configs from a GatewayProfile."""
         epoch_file = csk_home / "state" / "gateways" / f"{profile.id}.epoch"
@@ -1334,6 +2169,10 @@ class GatewaySidecarClient:
             profile,
             captured_proxy=captured_proxy,
             epoch_file=epoch_file,
+            upstream_override=upstream_override,
+            listen_uds_path=listen_uds_path,
+            swap_mode=swap_mode,
+            prefix_wire_headers=prefix_wire_headers,
         )
         connect_cfg: ConnectRelayConfig | None = None
         if include_connect_relay and profile.connect_relay is not None:
@@ -1358,7 +2197,8 @@ class GatewaySidecarClient:
 
     def bind(self, session_id: str, holder_pid: int) -> GatewaySession:
         resp = self._rpc({"op": "Bind", "session_id": session_id, "holder_pid": holder_pid})
-        return GatewaySession.from_wire(resp["session"])
+        cached_secrets = self._session_secrets.get(session_id)
+        return GatewaySession.from_wire(resp["session"], secrets=cached_secrets)
 
     def inspect(self, session_id: str | None = None) -> dict[str, Any]:
         req: dict[str, Any] = {"op": "Inspect"}
@@ -1371,6 +2211,10 @@ class GatewaySidecarClient:
         if session_id is not None:
             req["session_id"] = session_id
         resp = self._rpc(req)
+        if session_id is not None:
+            self._session_secrets.pop(session_id, None)
+        else:
+            self._session_secrets.clear()
         return bool(resp.get("released", False))
 
     def revoke(self, session_id: str | None = None) -> int:
@@ -1382,14 +2226,11 @@ class GatewaySidecarClient:
 
     def detach(self) -> None:
         """Close the control FD without requesting Shutdown (lets bound holders keep running)."""
-        if self._sock_rfile is not None:
-            with contextlib.suppress(Exception):
-                self._sock_rfile.close()
-            self._sock_rfile = None
         if self._sock is not None:
             with contextlib.suppress(Exception):
                 self._sock.close()
             self._sock = None
+        self._recv_buf.clear()
         if self._use_stdio and self._proc is not None:
             if self._proc.stdin is not None:
                 with contextlib.suppress(Exception):
@@ -1411,6 +2252,7 @@ class GatewaySidecarClient:
         if shutdown and self._proc is not None and self._proc.poll() is None:
             with contextlib.suppress(Exception):
                 self._rpc({"op": "Shutdown"})
+        self._session_secrets.clear()
         self.detach()
         if self._proc is not None:
             try:

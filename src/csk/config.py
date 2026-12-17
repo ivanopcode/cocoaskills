@@ -18,7 +18,10 @@ import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .gateway_config import GatewayChainConfig
 
 from . import build_https as build_https_module
 from . import build_ssh as build_ssh_module
@@ -28,16 +31,26 @@ from .audit.source_policy import SourcePolicy, SourcePolicyError, parse_source_p
 
 
 SCHEMA_VERSION = 1
-LATEST_SCHEMA_VERSION = 10
-SUPPORTED_CONFIG_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 5, 6, 9, 10})
-SUPPORTED_SYSTEM_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2, 3})
+LATEST_SCHEMA_VERSION = 11
+SUPPORTED_CONFIG_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 5, 6, 9, 10, 11})
+SUPPORTED_SYSTEM_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 4})
 _SCHEMA_10_TOP_FIELDS: frozenset[str] = frozenset({"network", "catalogs", "defaults", "permissions"})
+_SCHEMA_11_TOP_FIELDS: frozenset[str] = frozenset({"security", "sandbox"})
 _SCHEMA_10_PROJECT_FIELDS: frozenset[str] = frozenset(
     {"default_profile", "default_harness", "gateway", "backend"}
 )
+_SCHEMA_11_PROJECT_FIELDS: frozenset[str] = frozenset({"sandbox"})
 _CANONICAL_HARNESS_IDS: frozenset[str] = frozenset(
     {"claude_code", "codex_cli", "opencode", "pi", "muse", "antigravity"}
 )
+_CUSTODY_TIERS: frozenset[str] = frozenset(
+    {
+        "tier1_same_uid_scripting",
+        "tier2_app_bound_keychain",
+        "tier3_hardware_non_exportable",
+    }
+)
+_WORKSPACE_ISOLATION_MODES: frozenset[str] = frozenset({"ro_git_hooks", "clone_or_cow"})
 _AGENT_MACHINE_FIELDS = (
     "schema_version",
     "environments",
@@ -47,6 +60,8 @@ _AGENT_MACHINE_FIELDS = (
     "catalogs",
     "defaults",
     "permissions",
+    "security",
+    "sandbox",
 )
 SYSTEM_CONFIG_STRICT_CUSTODY_ENV = "CSK_SYSTEM_CONFIG_STRICT_CUSTODY"
 _TRUSTED_ADMIN_GIDS: frozenset[int] = frozenset({0, 80} if sys.platform == "darwin" else {0})
@@ -165,6 +180,23 @@ class MalformedConfig(ConfigError):
     """A corrupt config file. Never include raw JSON or credential-bearing fragments."""
 
 
+WorkspaceIsolationMode = Literal["ro_git_hooks", "clone_or_cow"]
+
+
+@dataclass(frozen=True)
+class SandboxProfileConfig:
+    enabled: bool = False
+    workspace_isolation: WorkspaceIsolationMode = "ro_git_hooks"
+    allow_destructive_bypass_in_sandbox: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "workspace_isolation": self.workspace_isolation,
+            "allow_destructive_bypass_in_sandbox": self.allow_destructive_bypass_in_sandbox,
+        }
+
+
 @dataclass(frozen=True)
 class ProjectConfig:
     alias: str
@@ -176,6 +208,7 @@ class ProjectConfig:
     default_harness: str | None = None
     gateway: str | None = None
     backend: str | None = None
+    sandbox: SandboxProfileConfig | None = None
 
 
 DEFAULT_ALLOWED_MODEL_FETCHERS: tuple[str, ...] = ("https", "huggingface", "local_file")
@@ -201,12 +234,14 @@ class NetworkConfig:
     # Non-serialized effective System Policy floors (never written to config.json).
     system_route_floor: str | None = None
     system_sensitive_egress_floor: bool = False
+    chains: dict[str, GatewayChainConfig] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
         return (
             self.route is None
             and self.gateway is None
             and not self.gateways
+            and not self.chains
             and self.allowed_gateway_origins is None
             and not self.sensitive_egress
             and self.allow_local_models is None
@@ -231,9 +266,10 @@ class DefaultsConfig:
 @dataclass(frozen=True)
 class PermissionsConfig:
     allow_destructive_bypass: bool = False
+    allow_destructive_bypass_in_sandbox: bool = False
 
     def is_empty(self) -> bool:
-        return not self.allow_destructive_bypass
+        return not self.allow_destructive_bypass and not self.allow_destructive_bypass_in_sandbox
 
 
 # Built-in trusted registries shipped with a release. Empty until the central
@@ -336,6 +372,10 @@ class GlobalConfig:
     catalogs: dict[str, dict[str, Any]] = field(default_factory=dict)
     defaults: DefaultsConfig = field(default_factory=DefaultsConfig)
     permissions: PermissionsConfig = field(default_factory=PermissionsConfig)
+    environments_sandbox: dict[str, SandboxProfileConfig] = field(default_factory=dict)
+    security_min_custody_tier: str | None = None
+    sandbox_required_for_bypass: bool = False
+    allow_slot_cloning: bool = True
 
     _user_machine_fields: dict[str, Any] | None = field(default=None, compare=False, repr=False)
 
@@ -1036,7 +1076,7 @@ def _apply_system_config(
     warning for callers that need a silent config read.
     """
     schema = system_data.get("schema_version")
-    if type(schema) is int and schema in (2, 3):
+    if type(schema) is int and schema in (2, 3, 4):
         from .agent_config import merge_system
         return merge_system(system_data, user_data, system_path, quiet)
     if type(schema) is int and schema > max(SUPPORTED_SYSTEM_SCHEMA_VERSIONS):
@@ -1045,7 +1085,7 @@ def _apply_system_config(
             "this system policy requires a newer csk (downgrading is refused)"
         )
     if not isinstance(schema, int) or isinstance(schema, bool) or schema != SCHEMA_VERSION:
-        raise ConfigError(f"System config {system_path} requires schema_version 1, 2, or 3")
+        raise ConfigError(f"System config {system_path} requires schema_version 1, 2, 3, or 4")
     if "security_posture" in system_data:
         raise ConfigError(_posture_field_error(f"System config {system_path}"))
     unknown = sorted(set(system_data) - MANAGER_KEYS - {"locked"})
@@ -1117,6 +1157,35 @@ def _config_schema(data: dict[str, Any], path: Path) -> int:
                                 f"Global config {path} field 'projects.{alias}.{pf}' requires configuration schema 10 or later "
                                 f"(got schema_version {schema})."
                             )
+    if schema < 11:
+        for field_name in sorted(_SCHEMA_11_TOP_FIELDS):
+            if field_name in data:
+                raise ConfigError(
+                    f"Global config {path} field {field_name!r} requires configuration schema 11 or later "
+                    f"(got schema_version {schema}); upgrade schema_version to 11 before setting this field."
+                )
+        net_pre_11 = data.get("network")
+        if isinstance(net_pre_11, dict) and "chains" in net_pre_11:
+            raise ConfigError(
+                f"Global config {path} field 'network.chains' requires configuration schema 11 or later "
+                f"(got schema_version {schema})."
+            )
+        perms_pre_11 = data.get("permissions")
+        if isinstance(perms_pre_11, dict) and "allow_destructive_bypass_in_sandbox" in perms_pre_11:
+            raise ConfigError(
+                f"Global config {path} field 'permissions.allow_destructive_bypass_in_sandbox' requires configuration schema 11 or later "
+                f"(got schema_version {schema})."
+            )
+        projects_pre_11 = data.get("projects")
+        if isinstance(projects_pre_11, dict):
+            for alias, raw_proj in projects_pre_11.items():
+                if isinstance(raw_proj, dict):
+                    for pf in sorted(_SCHEMA_11_PROJECT_FIELDS):
+                        if pf in raw_proj:
+                            raise ConfigError(
+                                f"Global config {path} field 'projects.{alias}.{pf}' requires configuration schema 11 or later "
+                                f"(got schema_version {schema})."
+                            )
     allowed = set(MANAGER_KEYS)
     if schema >= 2:
         allowed.update(("environments", "security_posture"))
@@ -1124,6 +1193,8 @@ def _config_schema(data: dict[str, Any], path: Path) -> int:
         allowed.add("extensions")
     if schema >= 10:
         allowed.update(_SCHEMA_10_TOP_FIELDS)
+    if schema >= 11:
+        allowed.update(_SCHEMA_11_TOP_FIELDS)
     _reject_unknown_fields(data, allowed, "top level")
     return schema
 
@@ -1148,6 +1219,8 @@ def parse_config(
             changed.add("extensions")
         if schema >= 10:
             changed.update(_SCHEMA_10_TOP_FIELDS)
+        if schema >= 11:
+            changed.update(_SCHEMA_11_TOP_FIELDS)
         wire_payload = {k: v for k, v in data.items() if k in changed}
         if schema >= 10 and isinstance(wire_payload.get("network"), dict) and (
             "system_route_floor" in wire_payload["network"]
@@ -1225,7 +1298,7 @@ def parse_config(
         raise ConfigError("Global config field 'disable_builtin_registries' must be a boolean")
 
     experimental = _parse_experimental_config(data.get("experimental"))
-    network = _parse_network_config(data.get("network")) if schema >= 10 else NetworkConfig()
+    network = _parse_network_config(data.get("network"), schema=schema) if schema >= 10 else NetworkConfig()
     if posture == "hardened":
         # Hardened posture is fail-closed: an absent allowlist admits nothing.
         hardened_defaults: dict[str, Any] = {}
@@ -1237,7 +1310,13 @@ def parse_config(
             network = dataclasses.replace(network, **hardened_defaults)
     catalogs = _parse_catalogs_config(data.get("catalogs")) if schema >= 10 else {}
     defaults = _parse_defaults_config(data.get("defaults")) if schema >= 10 else DefaultsConfig()
-    permissions = _parse_permissions_config(data.get("permissions")) if schema >= 10 else PermissionsConfig()
+    permissions = (
+        _parse_permissions_config(data.get("permissions"), schema=schema, posture=posture)
+        if schema >= 10
+        else PermissionsConfig()
+    )
+    security_min_custody_tier = _parse_security_min_custody_tier(data.get("security")) if schema >= 11 else None
+    sandbox_required_for_bypass = _parse_sandbox_required_for_bypass(data.get("sandbox")) if schema >= 11 else False
 
     if "projects" not in data:
         raise ConfigError("Global config requires field 'projects'")
@@ -1249,6 +1328,8 @@ def parse_config(
     project_allowed = {"path", "agents", "project_alias", "checkout_alias"}
     if schema >= 10:
         project_allowed |= _SCHEMA_10_PROJECT_FIELDS
+    if schema >= 11:
+        project_allowed |= _SCHEMA_11_PROJECT_FIELDS
     for alias, raw in projects_raw.items():
         if not isinstance(alias, str) or not identifiers.is_valid_identifier(alias):
             raise ConfigError(
@@ -1334,6 +1415,13 @@ def parse_config(
             raise ConfigError(
                 f"network_route_conflict: projects.{alias}.gateway='direct' conflicts with network.sensitive_egress=true"
             )
+        project_sandbox: SandboxProfileConfig | None = None
+        if schema >= 11 and raw.get("sandbox") is not None:
+            project_sandbox = _parse_sandbox_profile_config(
+                raw["sandbox"],
+                field_name=f"projects.{alias}.sandbox",
+                posture=posture,
+            )
         projects[alias] = ProjectConfig(
             alias=alias,
             path=Path(project_path).expanduser(),
@@ -1344,6 +1432,7 @@ def parse_config(
             default_harness=default_harness,
             gateway=project_gateway,
             backend=project_backend,
+            sandbox=project_sandbox,
         )
 
     posture_sources: dict[str, str] = {}
@@ -1356,6 +1445,19 @@ def parse_config(
     if "security_posture" in data:
         posture_sources["security_posture"] = "lock" if "security_posture" in locked_keys else "explicit"
     environments = data.get("environments", {})
+    environments_sandbox = (
+        _parse_environments_sandbox(environments.get("sandbox"), posture=posture)
+        if schema >= 11 and isinstance(environments, dict)
+        else {}
+    )
+    raw_allow_slot_cloning = (
+        environments.get("allow_slot_cloning", True)
+        if isinstance(environments, dict)
+        else True
+    )
+    if not isinstance(raw_allow_slot_cloning, bool):
+        raise ConfigError("Global config field 'environments.allow_slot_cloning' must be a boolean")
+    allow_slot_cloning = raw_allow_slot_cloning
     for member, gate in (
         ("transitive_system_modules", "transitive-system-modules"),
         ("require_source_signers", "source-signers"),
@@ -1391,15 +1493,27 @@ def parse_config(
         catalogs=catalogs,
         defaults=defaults,
         permissions=permissions,
+        environments_sandbox=environments_sandbox,
+        security_min_custody_tier=security_min_custody_tier,
+        sandbox_required_for_bypass=sandbox_required_for_bypass,
+        allow_slot_cloning=allow_slot_cloning,
         experimental=experimental,
     )
 
 
 def _serialize_config(config: GlobalConfig) -> dict[str, Any]:
+    serialized_envs = dict(config.environments)
+    if config.schema_version >= 11:
+        if config.environments_sandbox and "sandbox" not in serialized_envs:
+            serialized_envs["sandbox"] = {
+                prof: sb.to_dict() for prof, sb in config.environments_sandbox.items()
+            }
+        if not config.allow_slot_cloning and "allow_slot_cloning" not in serialized_envs:
+            serialized_envs["allow_slot_cloning"] = False
     data: dict[str, Any] = {
         "schema_version": config.schema_version,
         **({"extensions": config.extensions} if (config.schema_version == 9 or (config.schema_version >= 10 and config.extensions)) else {}),
-        **({"security_posture": config.security_posture, "environments": config.environments} if config.schema_version >= 2 else {}),
+        **({"security_posture": config.security_posture, "environments": serialized_envs} if config.schema_version >= 2 else {}),
         "skills_root": str(config.skills_root),
         "preferred_locale": config.preferred_locale,
         "default_agents": config.default_agents,
@@ -1417,6 +1531,11 @@ def _serialize_config(config: GlobalConfig) -> dict[str, Any]:
                         **({"default_harness": project.default_harness} if project.default_harness is not None else {}),
                         **({"gateway": project.gateway} if project.gateway is not None else {}),
                         **({"backend": project.backend} if project.backend is not None else {}),
+                        **(
+                            {"sandbox": project.sandbox.to_dict()}
+                            if config.schema_version >= 11 and project.sandbox is not None
+                            else {}
+                        ),
                     }
                     if config.schema_version >= 10
                     else {}
@@ -1434,7 +1553,18 @@ def _serialize_config(config: GlobalConfig) -> dict[str, Any]:
         if not config.defaults.is_empty():
             data["defaults"] = {"harness": config.defaults.harness}
         if not config.permissions.is_empty():
-            data["permissions"] = {"allow_destructive_bypass": config.permissions.allow_destructive_bypass}
+            perms_out: dict[str, Any] = {}
+            if config.permissions.allow_destructive_bypass:
+                perms_out["allow_destructive_bypass"] = True
+            if config.schema_version >= 11 and config.permissions.allow_destructive_bypass_in_sandbox:
+                perms_out["allow_destructive_bypass_in_sandbox"] = True
+            if perms_out:
+                data["permissions"] = perms_out
+    if config.schema_version >= 11:
+        if config.security_min_custody_tier is not None:
+            data["security"] = {"min_custody_tier": config.security_min_custody_tier}
+        if config.sandbox_required_for_bypass:
+            data["sandbox"] = {"required_for_bypass": True}
     audit = _serialize_audit_config(config.audit)
     default_mode = "strict" if config.security_posture == "hardened" else "advisory"
     for member, gate in (("mode", "audit-mode"), ("registry_policy", "registry-policy")):
@@ -1638,6 +1768,46 @@ def effective_allow_destructive_bypass(cfg: GlobalConfig) -> bool:
     return cfg.permissions.allow_destructive_bypass is True
 
 
+def effective_allow_destructive_bypass_in_sandbox(
+    cfg: GlobalConfig,
+    *,
+    profile: str | None = None,
+    project_id: str | None = None,
+) -> bool:
+    """Return effective destructive-bypass-in-sandbox opt-in (``false_wins`` + unconditional ``False`` in ``hardened``)."""
+    if cfg.security_posture == "hardened":
+        return False
+    if cfg.permissions.allow_destructive_bypass_in_sandbox is not True:
+        return False
+    if profile is not None:
+        root_profile = profile.split("@", 1)[0]
+        sb_prof = cfg.environments_sandbox.get(root_profile)
+        if sb_prof is not None and sb_prof.allow_destructive_bypass_in_sandbox is not True:
+            return False
+    if project_id is not None and project_id in cfg.projects:
+        sb_proj = cfg.projects[project_id].sandbox
+        if sb_proj is not None and sb_proj.allow_destructive_bypass_in_sandbox is not True:
+            return False
+    return True
+
+
+def require_allow_destructive_bypass_in_sandbox(
+    cfg: GlobalConfig,
+    *,
+    profile: str | None = None,
+    project_id: str | None = None,
+) -> None:
+    """Refuse an explicit destructive-bypass-in-sandbox request when disallowed by posture or policy."""
+    if cfg.security_posture == "hardened":
+        raise ConfigError(
+            "destructive_bypass_forbidden_in_hardened: allow_destructive_bypass_in_sandbox is unconditionally forbidden in hardened posture"
+        )
+    if not effective_allow_destructive_bypass_in_sandbox(cfg, profile=profile, project_id=project_id):
+        raise ConfigError(
+            "policy_widening_forbidden: allow_destructive_bypass_in_sandbox is not granted across all policy layers"
+        )
+
+
 _BARE_ROOT_PATH_RE = re.compile(r"^(?:[\\/]+|[A-Za-z]:[\\/]*)$")
 
 
@@ -1672,32 +1842,35 @@ def is_absolute_allowed_root(raw_root: str) -> bool:
     return Path(raw_root).expanduser().is_absolute()
 
 
-def _parse_network_config(raw: Any) -> NetworkConfig:
+def _parse_network_config(raw: Any, *, schema: int = 10) -> NetworkConfig:
     if raw is None:
         return NetworkConfig()
     if not isinstance(raw, dict):
         raise ConfigError("network_config_invalid: Global config field 'network' must be an object")
-    _reject_unknown_fields(
-        raw,
-        {
-            "route",
-            "gateway",
-            "gateways",
-            "allowed_gateway_origins",
-            "sensitive_egress",
-            "allow_local_models",
-            "allowed_model_fetchers",
-            "allowed_model_hosts",
-            "local_file_allowed_roots",
-            "allow_gateway_templates",
-            "gateway_aliases",
-            "gateway_bindings",
-            "internal_no_proxy_suffixes",
-            "system_route_floor",
-            "system_sensitive_egress_floor",
-        },
-        "network",
-    )
+    if schema < 11 and "chains" in raw:
+        raise ConfigError(
+            f"Global config field 'network.chains' requires configuration schema 11 or later (got schema_version {schema})."
+        )
+    allowed_network_fields = {
+        "route",
+        "gateway",
+        "gateways",
+        "allowed_gateway_origins",
+        "sensitive_egress",
+        "allow_local_models",
+        "allowed_model_fetchers",
+        "allowed_model_hosts",
+        "local_file_allowed_roots",
+        "allow_gateway_templates",
+        "gateway_aliases",
+        "gateway_bindings",
+        "internal_no_proxy_suffixes",
+        "system_route_floor",
+        "system_sensitive_egress_floor",
+    }
+    if schema >= 11:
+        allowed_network_fields.add("chains")
+    _reject_unknown_fields(raw, allowed_network_fields, "network")
     route = raw.get("route")
     if route is not None and (not isinstance(route, str) or route not in {"direct", "gateway", "proxy", "auto"}):
         raise ConfigError("network_config_invalid: network.route must be 'direct', 'gateway', 'proxy', 'auto', or null")
@@ -1778,6 +1951,40 @@ def _parse_network_config(raw: Any) -> NetworkConfig:
         raw.get("internal_no_proxy_suffixes"),
         "network.internal_no_proxy_suffixes",
     )
+    chains: dict[str, GatewayChainConfig] = {}
+    chains_raw = raw.get("chains")
+    if chains_raw is not None:
+        if not isinstance(chains_raw, dict):
+            raise ConfigError("gateway_chain_invalid: network.chains must be an object")
+        from .gateway_config import GatewayConfigError, parse_gateway_chain_config
+
+        reserved_gw_names: set[str] = {k.lower() for k in gateways} | {k.lower() for k in gateway_aliases}
+        for gw_obj in gateways.values():
+            inline_aliases = gw_obj.get("aliases")
+            if isinstance(inline_aliases, list):
+                for item in inline_aliases:
+                    if isinstance(item, str) and item:
+                        reserved_gw_names.add(item.lower())
+        seen_chain_lower: dict[str, str] = {}
+        for chain_name, chain_obj in chains_raw.items():
+            if not isinstance(chain_name, str):
+                raise ConfigError("gateway_chain_invalid: network.chains keys must be strings")
+            try:
+                parsed_chain = parse_gateway_chain_config(chain_name, chain_obj)
+            except GatewayConfigError as exc:
+                raise ConfigError(str(exc)) from exc
+            cid_lower = parsed_chain.id.lower()
+            if cid_lower in reserved_gw_names:
+                raise ConfigError(
+                    f"gateway_chain_invalid: network.chains.{parsed_chain.id} collides with a gateway ID or alias"
+                )
+            if cid_lower in seen_chain_lower:
+                raise ConfigError(
+                    f"gateway_chain_invalid: network.chains.{parsed_chain.id} collides case-insensitively with "
+                    f"network.chains.{seen_chain_lower[cid_lower]}"
+                )
+            seen_chain_lower[cid_lower] = parsed_chain.id
+            chains[parsed_chain.id] = parsed_chain
     return NetworkConfig(
         route=route,
         gateway=gateway,
@@ -1794,6 +2001,7 @@ def _parse_network_config(raw: Any) -> NetworkConfig:
         internal_no_proxy_suffixes=internal_no_proxy_suffixes,
         system_route_floor=system_route_floor,
         system_sensitive_egress_floor=system_sensitive_egress_floor,
+        chains=chains,
     )
 
 
@@ -1805,6 +2013,8 @@ def _serialize_network_config(network: NetworkConfig) -> dict[str, Any]:
         data["gateway"] = network.gateway
     if network.gateways:
         data["gateways"] = {k: dict(v) for k, v in network.gateways.items()}
+    if network.chains:
+        data["chains"] = {k: v.to_dict() for k, v in network.chains.items()}
     if network.allowed_gateway_origins is not None:
         data["allowed_gateway_origins"] = list(network.allowed_gateway_origins)
     if network.sensitive_egress:
@@ -1857,18 +2067,130 @@ def _parse_defaults_config(raw: Any) -> DefaultsConfig:
     return DefaultsConfig(harness=harness)
 
 
-def _parse_permissions_config(raw: Any) -> PermissionsConfig:
+def _parse_permissions_config(
+    raw: Any,
+    *,
+    schema: int = 10,
+    posture: str = "permissive",
+) -> PermissionsConfig:
     if raw is None:
         return PermissionsConfig()
     if not isinstance(raw, dict):
         raise ConfigError("permissions_config_invalid: Global config field 'permissions' must be an object")
-    _reject_unknown_fields(raw, {"allow_destructive_bypass"}, "permissions")
+    if schema < 11 and "allow_destructive_bypass_in_sandbox" in raw:
+        raise ConfigError(
+            "Global config field 'permissions.allow_destructive_bypass_in_sandbox' requires configuration schema 11 or later"
+        )
+    allowed_fields = {"allow_destructive_bypass"}
+    if schema >= 11:
+        allowed_fields.add("allow_destructive_bypass_in_sandbox")
+    _reject_unknown_fields(raw, allowed_fields, "permissions")
     adb = raw.get("allow_destructive_bypass", False)
     if not isinstance(adb, bool):
         raise ConfigError(
             "permissions_config_invalid: permissions.allow_destructive_bypass must be an explicit boolean"
         )
-    return PermissionsConfig(allow_destructive_bypass=adb)
+    adb_sandbox = raw.get("allow_destructive_bypass_in_sandbox", False)
+    if not isinstance(adb_sandbox, bool):
+        raise ConfigError(
+            "permissions_config_invalid: permissions.allow_destructive_bypass_in_sandbox must be an explicit boolean"
+        )
+    if posture == "hardened" and adb_sandbox is True:
+        raise ConfigError(
+            "destructive_bypass_forbidden_in_hardened: permissions.allow_destructive_bypass_in_sandbox=true is forbidden in hardened posture"
+        )
+    return PermissionsConfig(
+        allow_destructive_bypass=adb,
+        allow_destructive_bypass_in_sandbox=False if posture == "hardened" else adb_sandbox,
+    )
+
+
+def _parse_sandbox_profile_config(
+    raw: Any,
+    *,
+    field_name: str,
+    posture: str = "permissive",
+) -> SandboxProfileConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"sandbox_config_invalid: Global config field '{field_name}' must be an object")
+    _reject_unknown_fields(
+        raw,
+        {"enabled", "workspace_isolation", "allow_destructive_bypass_in_sandbox"},
+        field_name,
+    )
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"sandbox_config_invalid: {field_name}.enabled must be a boolean")
+    ws_iso_raw = raw.get("workspace_isolation", "ro_git_hooks")
+    if ws_iso_raw not in _WORKSPACE_ISOLATION_MODES:
+        raise ConfigError(
+            f"sandbox_config_invalid: {field_name}.workspace_isolation must be 'ro_git_hooks' or 'clone_or_cow'"
+        )
+    ws_iso: WorkspaceIsolationMode = "clone_or_cow" if ws_iso_raw == "clone_or_cow" else "ro_git_hooks"
+    adb_sandbox = raw.get("allow_destructive_bypass_in_sandbox", False)
+    if not isinstance(adb_sandbox, bool):
+        raise ConfigError(
+            f"sandbox_config_invalid: {field_name}.allow_destructive_bypass_in_sandbox must be a boolean"
+        )
+    if posture == "hardened" and adb_sandbox is True:
+        raise ConfigError(
+            f"destructive_bypass_forbidden_in_hardened: {field_name}.allow_destructive_bypass_in_sandbox=true is forbidden in hardened posture"
+        )
+    return SandboxProfileConfig(
+        enabled=enabled,
+        workspace_isolation=ws_iso,
+        allow_destructive_bypass_in_sandbox=False if posture == "hardened" else adb_sandbox,
+    )
+
+
+def _parse_environments_sandbox(
+    raw: Any,
+    *,
+    posture: str = "permissive",
+) -> dict[str, SandboxProfileConfig]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError("sandbox_config_invalid: environments.sandbox must be an object")
+    parsed: dict[str, SandboxProfileConfig] = {}
+    for prof_name, entry in raw.items():
+        if not isinstance(prof_name, str) or not identifiers.is_valid_identifier(prof_name):
+            raise ConfigError(
+                f"sandbox_config_invalid: environments.sandbox key {prof_name!r} must be a portable identifier"
+            )
+        parsed[prof_name] = _parse_sandbox_profile_config(
+            entry,
+            field_name=f"environments.sandbox.{prof_name}",
+            posture=posture,
+        )
+    return parsed
+
+
+def _parse_security_min_custody_tier(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("security_config_invalid: Global config field 'security' must be an object")
+    _reject_unknown_fields(raw, {"min_custody_tier"}, "security")
+    tier = raw.get("min_custody_tier")
+    if tier is not None and (not isinstance(tier, str) or tier not in _CUSTODY_TIERS):
+        raise ConfigError(
+            "security_config_invalid: security.min_custody_tier must be one of "
+            "'tier1_same_uid_scripting', 'tier2_app_bound_keychain', 'tier3_hardware_non_exportable', or null"
+        )
+    return tier
+
+
+def _parse_sandbox_required_for_bypass(raw: Any) -> bool:
+    if raw is None:
+        return False
+    if not isinstance(raw, dict):
+        raise ConfigError("sandbox_config_invalid: Global config field 'sandbox' must be an object")
+    _reject_unknown_fields(raw, {"required_for_bypass"}, "sandbox")
+    req = raw.get("required_for_bypass", False)
+    if not isinstance(req, bool):
+        raise ConfigError("sandbox_config_invalid: sandbox.required_for_bypass must be a boolean")
+    return req
 
 
 def _parse_build_config(raw: Any) -> BuildConfig:

@@ -16,10 +16,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, gateway_config, gateway_sidecar, identifiers, project_resolver, protocol_json
+from . import config, gateway_config, gateway_sidecar, identifiers, model_backend, project_resolver, protocol_json
 from .agent_profiles import load_profile
 from .agent_profiles_store import ProfileError
-from .process_groups import signal_group as _signal_group
 from .station_store import Record, StationError, bounded, name, require
 
 
@@ -174,6 +173,18 @@ class StationGatewayLease:
         route = resolve_station_network_route(csk_home, record)
         if route.route not in {"gateway", "proxy"} or route.gateway is None:
             return None
+        if route.gateway.driver == "policy-proxy" or route.gateway.url is None:
+            raise gateway_config.GatewayConfigError(
+                "gateway_chain_invalid",
+                f"standalone policy-proxy {route.gateway.id!r} requires a downstream egress hop",
+            )
+        machine_cfg = _load_station_machine_config(csk_home)
+        for hop_profile in (route.chain_gateways or (route.gateway,)):
+            gateway_config.enforce_min_custody_tier(
+                machine_cfg.security_min_custody_tier,
+                actual_tier=hop_profile.custody_tier,
+                context=f"gateway {hop_profile.id!r}",
+            )
         is_gui = record.get("kind") == "gui" or record.get("runtime") == "gui"
         captured_proxy = gateway_config.capture_host_proxy_url(os.environ)
         if is_gui:
@@ -218,18 +229,26 @@ class StationGatewayLease:
                 gui_qualification=qualification,
             )
 
+        agent_sec = record.get("agent")
+        station_env_id = str(agent_sec.get("env_id", "")) if isinstance(agent_sec, dict) else ""
+        wire_hdrs = model_backend.expected_placeholder_wire_headers(station_env_id, route.gateway)
         client = client_factory() if client_factory is not None else gateway_sidecar.GatewaySidecarClient()
         try:
+            acquire_kwargs: dict[str, Any] = {
+                "csk_home": csk_home,
+                "posture": route.posture,
+                "holder_pid": holder_pid if holder_pid is not None else os.getpid(),
+                "require_bind": False,
+                "include_connect_relay": True,
+                "connect_auth_mode": "capability",
+                "captured_proxy": captured_proxy,
+                "static_token": static_token,
+            }
+            if wire_hdrs:
+                acquire_kwargs["prefix_wire_headers"] = wire_hdrs
             session = client.acquire_for_profile(
                 route.gateway,
-                csk_home=csk_home,
-                posture=route.posture,
-                holder_pid=holder_pid if holder_pid is not None else os.getpid(),
-                require_bind=False,
-                include_connect_relay=True,
-                connect_auth_mode="capability",
-                captured_proxy=captured_proxy,
-                static_token=static_token,
+                **acquire_kwargs,
             )
         except gateway_sidecar.GatewaySidecarError as exc:
             with contextlib.suppress(Exception):
@@ -418,7 +437,7 @@ class Headless:
         with self.lock:
             if self.stopping or self.child or self.group:
                 raise NoStart("station_not_idle")
-            from .agent_process_lease import bind_process, exited_after_unconfirmed_release, station_reservation
+            from .agent_process_lease import station_reservation, bind_process
             root = self.path.parent.parent
             station_reservation(root, self.fragment, self.record["id"], reserve=True)
             try:
@@ -434,7 +453,7 @@ class Headless:
             try:
                 bind_process(root, self.fragment, child.pid, "csk-station", station=self.record["id"])
             except ValueError as exc:
-                if str(exc) == "environment_lease_release_unconfirmed" and exited_after_unconfirmed_release(child):
+                if str(exc) == "environment_lease_release_unconfirmed" and child.poll() is not None:
                     if child.stdin is not None:
                         with contextlib.suppress(OSError):
                             child.stdin.close()
@@ -485,7 +504,9 @@ class Headless:
                 if child.poll() is not None:
                     self.child = None
                     if sys.platform != "win32":
-                        if not _signal_group(child.pid, 0, child):
+                        try:
+                            os.killpg(child.pid, 0)
+                        except ProcessLookupError:
                             self.group = None
                     else:
                         self.group = None
@@ -508,7 +529,10 @@ class Headless:
             orphan_group = self.group if child is None else None
             if child is not None:
                 if sys.platform != "win32":
-                    _signal_group(child.pid, signal.SIGTERM, child)
+                    try:
+                        os.killpg(child.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
                 elif child.poll() is None:
                     with contextlib.suppress(OSError):
                         child.terminate()
@@ -520,14 +544,18 @@ class Headless:
                     if self.group == orphan_group:
                         self.group = None
                 return True
-            if not _signal_group(orphan_group, signal.SIGTERM):
+            try:
+                os.killpg(orphan_group, signal.SIGTERM)
+            except ProcessLookupError:
                 with self.lock:
                     if self.group == orphan_group:
                         self.group = None
                 return True
             deadline = time.monotonic() + 0.5
             while True:
-                if not _signal_group(orphan_group, 0):
+                try:
+                    os.killpg(orphan_group, 0)
+                except ProcessLookupError:
                     with self.lock:
                         if self.group == orphan_group:
                             self.group = None
@@ -535,10 +563,13 @@ class Headless:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.02)
-            _signal_group(orphan_group, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(orphan_group, signal.SIGKILL)
             kill_deadline = time.monotonic() + 0.5
             while True:
-                if not _signal_group(orphan_group, 0):
+                try:
+                    os.killpg(orphan_group, 0)
+                except ProcessLookupError:
                     with self.lock:
                         if self.group == orphan_group:
                             self.group = None
@@ -552,7 +583,8 @@ class Headless:
             with self.lock:
                 if self.child is child and child.poll() is None:
                     if sys.platform != "win32":
-                        _signal_group(child.pid, signal.SIGKILL, child)
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(child.pid, signal.SIGKILL)
                     else:
                         with contextlib.suppress(OSError):
                             child.kill()
@@ -561,15 +593,20 @@ class Headless:
             return child.poll() is not None
         deadline = time.monotonic() + 0.5
         while True:
-            if not _signal_group(child.pid, 0, child):
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
                 return True
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.02)
-        _signal_group(child.pid, signal.SIGKILL, child)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
         kill_deadline = time.monotonic() + 0.5
         while True:
-            if not _signal_group(child.pid, 0, child):
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
                 return True
             if time.monotonic() >= kill_deadline:
                 return False

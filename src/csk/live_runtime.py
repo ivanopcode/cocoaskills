@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
+import os
 import signal
 import subprocess
 import threading
@@ -14,7 +15,6 @@ from . import gateway_sidecar
 from .agent_run import launch_plan
 from .live_agy import Agy
 from .live_protocol import ACP, Claude, Codex, Pi, Wire
-from .process_groups import signal_group
 from .station_control import mail_descriptor
 from .station_runtime import (
     StationGatewayLease,
@@ -182,13 +182,17 @@ class LiveSession:
                 run_station_cleanup(self._cleanup_callbacks)
             return True
         if child.poll() is None:
-            signal_group(child.pid, signal.SIGTERM, child)
             try:
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=3)
+            except ProcessLookupError:
                 child.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                signal_group(child.pid, signal.SIGKILL, child)
+                os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=3)
-        if not signal_group(child.pid, 0, child):
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError:
             for stream in (child.stdin, child.stdout):
                 if stream:
                     stream.close()

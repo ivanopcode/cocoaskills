@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import stat
-import sys
 import subprocess
 from types import SimpleNamespace
 from typing import Any
@@ -325,20 +324,6 @@ def test_catalog_manifest_rejects_gateway_on_overlay_and_unsafe_model_presets() 
 # 2. Hardened Zero-Hook Git Fetch, Permissions, Offline CLI, Policy & Signers
 # ---------------------------------------------------------------------------
 
-def _remove_tree(path: Path) -> None:
-    """Delete a test repository; Windows marks Git objects read-only, so clear and retry."""
-    import shutil
-
-    def retry(function: Any, target: str, _error: Any) -> None:
-        os.chmod(target, stat.S_IWRITE)
-        function(target)
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=retry)
-    else:
-        shutil.rmtree(path, onerror=retry)
-
-
 def test_catalog_cli_lifecycle_zero_hooks_offline_and_remove(
     env_home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -374,7 +359,9 @@ def test_catalog_cli_lifecycle_zero_hooks_offline_and_remove(
         assert stat.S_IMODE((cdir / "metadata.json").lstat().st_mode) == 0o600
 
     # Delete source repo to prove `list` and `show` are 100% offline & read-only.
-    _remove_tree(repo)
+    import shutil
+
+    shutil.rmtree(repo)
     assert cli.main(["catalog", "list", "--json"]) == EXIT_OK
     listed = json.loads(capsys.readouterr().out)
     assert len(listed["catalogs"]) == 1

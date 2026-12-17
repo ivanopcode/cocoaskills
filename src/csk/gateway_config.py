@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import http.cookiejar
 import ipaddress
@@ -19,19 +20,39 @@ import ssl
 import stat
 import sys
 import tempfile
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 import unicodedata
 import urllib.parse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-if TYPE_CHECKING:
-    import httpx
+import certifi
+import httpx
+import truststore
 
 from . import agent_config, config, git_trust, identifiers, launch_defaults, transactions
 from .agent_env_adapters import ADAPTERS, resolve_harness_id
 
 RouteMode = Literal["direct", "gateway"]
 UnlistedHostsPolicy = Literal["upstream", "refuse"]
-GatewayAuthMode = Literal["oauth_device", "none"]
+GatewayDriver = Literal["managed-gateway", "static-secret-gateway", "policy-proxy"]
+GatewayAuthMode = Literal["oauth_device", "none", "static_secret"]
+GatewaySwapMode = Literal["passthrough", "brokered_placeholder"]
+GatewayLifecycle = Literal["per_session", "shared_pool"]
+GatewayRpmOnLimit = Literal["queue", "refuse_429"]
+CustodyTier = Literal[
+    "tier1_same_uid_scripting",
+    "tier2_app_bound_keychain",
+    "tier3_hardware_non_exportable",
+]
+
+CUSTODY_TIER_TIER1: CustodyTier = "tier1_same_uid_scripting"
+CUSTODY_TIER_TIER2: CustodyTier = "tier2_app_bound_keychain"
+CUSTODY_TIER_TIER3: CustodyTier = "tier3_hardware_non_exportable"
+CUSTODY_TIER_ORDER: dict[str, int] = {
+    CUSTODY_TIER_TIER1: 1,
+    CUSTODY_TIER_TIER2: 2,
+    CUSTODY_TIER_TIER3: 3,
+}
 
 DEFAULT_CAPABILITY_HEADER = "X-Csk-Cap"
 DEFAULT_AUTH_HEADER = "x-gateway-token"
@@ -41,6 +62,20 @@ MIN_MAX_HEADER_BYTES = 4096
 MAX_MAX_HEADER_BYTES = 65536
 DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 300
 DEFAULT_LOGIN_WINDOW_TTL_SECONDS = 300
+DEFAULT_RPM_MAX_QUEUE_WAIT_MS = 30_000
+DEFAULT_TELEMETRY_SINK_PATH = "telemetry/gateway-usage.jsonl"
+MAX_GATEWAY_CHAIN_HOPS = 4
+
+# Native vendor authentication headers permitted ONLY as auth inject headers when
+# auth.swap_mode == "brokered_placeholder" (strictly forbidden in passthrough mode
+# and always forbidden in extra_headers).
+VENDOR_AUTH_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+    }
+)
 
 # Canonical inference/upload hosts always unioned into CLI-mode connect_relay.blocked_hosts[].
 DEFAULT_CLI_BLOCKED_HOSTS: tuple[str, ...] = (
@@ -57,12 +92,14 @@ _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~:@!$&'()*+,;=-]+$")
 _NUMERIC_IP_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+_HHMM_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 # Symmetric forbidden headers blocked on BOTH auth_header (inject_header) and extra_headers.
 FORBIDDEN_HEADER_NAMES: frozenset[str] = frozenset(
     {
         "authorization",
         "x-api-key",
+        "x-goog-api-key",
         "chatgpt-account-id",
         "host",
         "connection",
@@ -307,7 +344,6 @@ def build_httpx_proxy(
     ssl_ctx: ssl.SSLContext,
 ) -> str | httpx.Proxy | None:
     """Wrap ``https://`` upstream proxy URLs in ``httpx.Proxy(..., ssl_context=ssl_ctx)``."""
-    import httpx
     if not proxy_url:
         return None
     if proxy_url.lower().startswith("https://"):
@@ -343,19 +379,52 @@ def _reject_unknown_keys(raw: Mapping[str, Any], allowed: Collection[str], conte
         )
 
 
+def enforce_min_custody_tier(
+    min_custody_tier: str | None,
+    actual_tier: str = CUSTODY_TIER_TIER1,
+    *,
+    context: str = "gateway",
+) -> None:
+    """Fail closed with ``custody_tier_insufficient`` when ``actual_tier`` is below ``min_custody_tier``."""
+    if min_custody_tier is None:
+        return
+    if min_custody_tier not in CUSTODY_TIER_ORDER:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"{context}: unknown security.min_custody_tier {min_custody_tier!r}",
+        )
+    if actual_tier not in CUSTODY_TIER_ORDER:
+        raise GatewayConfigError(
+            "custody_tier_insufficient",
+            f"{context}: unknown actual custody tier {actual_tier!r} cannot satisfy {min_custody_tier!r}",
+        )
+    if CUSTODY_TIER_ORDER[actual_tier] < CUSTODY_TIER_ORDER[min_custody_tier]:
+        raise GatewayConfigError(
+            "custody_tier_insufficient",
+            f"{context}: custody tier {actual_tier!r} does not meet required minimum {min_custody_tier!r}",
+        )
+
+
 def validate_header_name(
     name: Any,
     *,
     context: str,
     capability_header: str = DEFAULT_CAPABILITY_HEADER,
+    allow_vendor_auth: bool = False,
 ) -> str:
-    """Validate an HTTP header name with strictly symmetric forbidden-header rules.
+    """Validate an HTTP header name with symmetric forbidden-header rules.
 
-    Both ``auth.inject_header`` (``auth_header``) and ``extra_headers`` keys are
+    In default ``passthrough`` mode (``allow_vendor_auth=False``), both
+    ``auth.inject_header`` (``auth_header``) and ``extra_headers`` keys are
     checked against the exact same forbidden headers and prefixes (including
-    ``Authorization``, ``X-Api-Key``, ``Chatgpt-Account-Id``, ``Host``, ``Connection``,
-    ``Content-Length``, ``Transfer-Encoding``, ``Proxy-*``, ``X-Forwarded-*``,
-    ``Forwarded``, ``Cookie``, ``X-Csk-*``, ``Sec-Fetch-*``, etc.).
+    ``Authorization``, ``X-Api-Key``, ``x-goog-api-key``, ``Chatgpt-Account-Id``,
+    ``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``,
+    ``Proxy-*``, ``X-Forwarded-*``, ``Forwarded``, ``Cookie``, ``X-Csk-*``,
+    ``Sec-Fetch-*``, etc.).
+
+    When ``allow_vendor_auth=True`` (exclusively for ``auth.swap_mode == "brokered_placeholder"``),
+    native vendor credential headers in ``VENDOR_AUTH_HEADER_NAMES`` are permitted
+    while all transport, framing, cookie, and capability headers remain forbidden.
     """
     if not isinstance(name, str) or not _HEADER_NAME_RE.fullmatch(name):
         raise GatewayConfigError(
@@ -364,7 +433,14 @@ def validate_header_name(
         )
     lower = name.lower()
     cap_lower = capability_header.lower()
-    if lower == cap_lower or lower in FORBIDDEN_HEADER_NAMES or lower.startswith(FORBIDDEN_HEADER_PREFIXES):
+    if lower == cap_lower:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"{context}: forbidden HTTP header {name!r}",
+        )
+    if allow_vendor_auth and lower in VENDOR_AUTH_HEADER_NAMES:
+        return name
+    if lower in FORBIDDEN_HEADER_NAMES or lower.startswith(FORBIDDEN_HEADER_PREFIXES):
         raise GatewayConfigError(
             "gateway_config_invalid",
             f"{context}: forbidden HTTP header {name!r}",
@@ -782,9 +858,264 @@ def _parse_bounded_int(raw: Any, *, context: str, minimum: int, maximum: int) ->
     return raw
 
 
+def validate_telemetry_sink_path(
+    raw: Any,
+    *,
+    context: str = "gateway.telemetry_sink.path",
+) -> str:
+    """Validate a safe relative path under ``csk_home`` (no ``..``, not absolute, no symlinks/controls)."""
+    if not isinstance(raw, str) or not raw or len(raw) > 4096:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"{context}: path must be a non-empty relative path string",
+        )
+    if _has_control_or_newline(raw) or raw.startswith(("~", "/", "\\")) or "\\" in raw or ":" in raw:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"{context}: path must be a safe relative path under csk_home",
+        )
+    if Path(raw).is_absolute() or not identifiers.is_valid_portable_path(raw):
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"{context}: unsafe relative path {raw!r}",
+        )
+    return raw
+
+
+@dataclass(frozen=True)
+class GatewayRpmWindow:
+    """Wall-clock RPM override window in the policy's IANA timezone (supports overnight wrap)."""
+
+    name: str
+    start: str
+    end: str
+    rpm: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.name, str)
+            or not self.name
+            or len(self.name) > 128
+            or _has_control_or_newline(self.name)
+        ):
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                "rpm_policy.windows.name: must be a non-empty string",
+            )
+        if not isinstance(self.start, str) or _HHMM_RE.fullmatch(self.start) is None:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"rpm_policy.windows[{self.name!r}].start: must match HH:MM (00:00..23:59)",
+            )
+        if not isinstance(self.end, str) or _HHMM_RE.fullmatch(self.end) is None:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"rpm_policy.windows[{self.name!r}].end: must match HH:MM (00:00..23:59)",
+            )
+        if isinstance(self.rpm, bool) or not isinstance(self.rpm, int) or self.rpm < 1 or self.rpm > 1_000_000:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"rpm_policy.windows[{self.name!r}].rpm: must be an integer between 1 and 1000000",
+            )
+
+    @property
+    def start_minutes(self) -> int:
+        hour_str, minute_str = self.start.split(":")
+        return int(hour_str) * 60 + int(minute_str)
+
+    @property
+    def end_minutes(self) -> int:
+        hour_str, minute_str = self.end.split(":")
+        return int(hour_str) * 60 + int(minute_str)
+
+    @property
+    def wraps_midnight(self) -> bool:
+        return self.start_minutes > self.end_minutes
+
+    def matches_minute(self, minute_of_day: int) -> bool:
+        """Return True if ``minute_of_day`` (0..1439) falls within ``[start, end)``."""
+        start_m = self.start_minutes
+        end_m = self.end_minutes
+        if start_m == end_m:
+            return True
+        if start_m < end_m:
+            return start_m <= minute_of_day < end_m
+        return minute_of_day >= start_m or minute_of_day < end_m
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "start": self.start,
+            "end": self.end,
+            "rpm": int(self.rpm),
+        }
+
+
+@dataclass(frozen=True)
+class GatewayRpmPolicy:
+    """Closed RPM rate-limiting policy with IANA timezone windows and per-model overrides."""
+
+    default_rpm: int
+    tz: str = "UTC"
+    windows: tuple[GatewayRpmWindow, ...] = ()
+    per_model_rpm: dict[str, int] = field(default_factory=dict)
+    on_limit: GatewayRpmOnLimit = "queue"
+    max_queue_wait_ms: int = DEFAULT_RPM_MAX_QUEUE_WAIT_MS
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.default_rpm, bool)
+            or not isinstance(self.default_rpm, int)
+            or self.default_rpm < 1
+            or self.default_rpm > 1_000_000
+        ):
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                "rpm_policy.default_rpm: must be an integer between 1 and 1000000",
+            )
+        if not isinstance(self.tz, str) or not self.tz or len(self.tz) > 128 or _has_control_or_newline(self.tz):
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                "rpm_policy.tz: must be a valid IANA timezone name",
+            )
+        try:
+            ZoneInfo(self.tz)
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"rpm_policy.tz: unknown IANA timezone {self.tz!r}",
+            ) from exc
+        if self.on_limit not in {"queue", "refuse_429"}:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                "rpm_policy.on_limit: must be 'queue' or 'refuse_429'",
+            )
+        if (
+            isinstance(self.max_queue_wait_ms, bool)
+            or not isinstance(self.max_queue_wait_ms, int)
+            or self.max_queue_wait_ms < 0
+            or self.max_queue_wait_ms > 600_000
+        ):
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                "rpm_policy.max_queue_wait_ms: must be an integer between 0 and 600000",
+            )
+        for model_name, rpm_val in self.per_model_rpm.items():
+            if (
+                not isinstance(model_name, str)
+                or not model_name
+                or len(model_name) > 256
+                or _has_control_or_newline(model_name)
+            ):
+                raise GatewayConfigError(
+                    "gateway_config_invalid",
+                    "rpm_policy.per_model_rpm: model name must be a non-empty string",
+                )
+            if isinstance(rpm_val, bool) or not isinstance(rpm_val, int) or rpm_val < 1 or rpm_val > 1_000_000:
+                raise GatewayConfigError(
+                    "gateway_config_invalid",
+                    f"rpm_policy.per_model_rpm[{model_name!r}]: must be an integer between 1 and 1000000",
+                )
+
+    def effective_rpm(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        model: str | None = None,
+    ) -> int:
+        """Resolve effective RPM: ``per_model_rpm[model]`` > active window ``rpm`` > ``default_rpm``."""
+        if model is not None and model in self.per_model_rpm:
+            return self.per_model_rpm[model]
+        dt = (datetime.now(timezone.utc) if now_utc is None else now_utc).astimezone(ZoneInfo(self.tz))
+        minute_of_day = dt.hour * 60 + dt.minute
+        for win in self.windows:
+            if win.matches_minute(minute_of_day):
+                return win.rpm
+        return self.default_rpm
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "default_rpm": int(self.default_rpm),
+            "tz": self.tz,
+            "windows": [w.to_dict() for w in self.windows],
+            "per_model_rpm": {k: int(v) for k, v in sorted(self.per_model_rpm.items())},
+            "on_limit": self.on_limit,
+            "max_queue_wait_ms": int(self.max_queue_wait_ms),
+        }
+
+
+@dataclass(frozen=True)
+class GatewayTelemetrySink:
+    """Closed metadata-only JSONL telemetry ledger configuration."""
+
+    enabled: bool = False
+    path: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                "telemetry_sink.enabled: must be a boolean",
+            )
+        if self.path is not None:
+            validate_telemetry_sink_path(self.path, context="telemetry_sink.path")
+
+    def effective_relative_path(self) -> str:
+        return self.path if self.path is not None else DEFAULT_TELEMETRY_SINK_PATH
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"enabled": self.enabled}
+        if self.path is not None:
+            out["path"] = self.path
+        return out
+
+
+@dataclass(frozen=True)
+class GatewayChainConfig:
+    """Ordered, acyclic 1..4 hop gateway chain definition."""
+
+    id: str
+    hops: tuple[str, ...]
+    description: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_gateway_identifier(self.id, context="network.chains.id")
+        if not isinstance(self.hops, tuple) or not (1 <= len(self.hops) <= MAX_GATEWAY_CHAIN_HOPS):
+            raise GatewayConfigError(
+                "gateway_chain_invalid",
+                f"network.chains.{self.id}.hops: must contain between 1 and {MAX_GATEWAY_CHAIN_HOPS} hops",
+            )
+        seen: set[str] = set()
+        for idx, hop in enumerate(self.hops):
+            valid_hop = _validate_gateway_identifier(hop, context=f"network.chains.{self.id}.hops[{idx}]")
+            hop_lower = valid_hop.lower()
+            if hop_lower in seen:
+                raise GatewayConfigError(
+                    "gateway_chain_cycle",
+                    f"network.chains.{self.id}.hops: duplicate hop {valid_hop!r}",
+                )
+            seen.add(hop_lower)
+        if self.description is not None:
+            if (
+                not isinstance(self.description, str)
+                or len(self.description) > 1024
+                or _has_control_or_newline(self.description)
+            ):
+                raise GatewayConfigError(
+                    "gateway_config_invalid",
+                    f"network.chains.{self.id}.description: invalid description",
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"hops": list(self.hops)}
+        if self.description is not None:
+            out["description"] = self.description
+        return out
+
+
 @dataclass(frozen=True)
 class GatewayAuthConfig:
-    """Closed OAuth/auth injection configuration for a managed gateway (zero secrets)."""
+    """Closed OAuth/static-secret auth injection configuration for a managed gateway (zero secrets)."""
 
     mode: GatewayAuthMode = "oauth_device"
     issuer: str = ""
@@ -797,10 +1128,57 @@ class GatewayAuthConfig:
     inject_header: str = DEFAULT_AUTH_HEADER
     inject_prefix: str = DEFAULT_AUTH_PREFIX
     expected_subject: str | None = None
+    swap_mode: GatewaySwapMode = "passthrough"
+    prefix_headers: dict[str, str] = field(default_factory=dict)
+    prefix_inject_prefixes: dict[str, str] = field(default_factory=dict)
+    prefix_secret_keys: dict[str, str] = field(default_factory=dict)
 
-    def format_header_value(self, access_token: str) -> str:
-        """Format the injected corporate auth header value for ``access_token``."""
-        return f"{self.inject_prefix}{access_token}"
+    def effective_header_for_prefix(
+        self,
+        prefix: str | None = None,
+        *,
+        provider_key: str | None = None,
+    ) -> tuple[str, str]:
+        """Return ``(header_name, inject_prefix)`` for a prefix route or provider key."""
+        matched_key: str | None = None
+        for candidate in (prefix, provider_key):
+            if candidate is not None and candidate in self.prefix_headers:
+                matched_key = candidate
+                break
+        header = self.prefix_headers[matched_key] if matched_key is not None else self.inject_header
+        for candidate in (matched_key, prefix, provider_key):
+            if candidate is not None and candidate in self.prefix_inject_prefixes:
+                return header, self.prefix_inject_prefixes[candidate]
+        if matched_key is not None:
+            hdr_lower = header.lower()
+            if hdr_lower in {"x-api-key", "x-goog-api-key"}:
+                return header, ""
+            if hdr_lower == "authorization":
+                return header, DEFAULT_AUTH_PREFIX
+        return header, self.inject_prefix
+
+    def secret_key_for_prefix(
+        self,
+        prefix: str | None = None,
+        *,
+        provider_key: str | None = None,
+    ) -> str | None:
+        """Return the configured non-secret lookup key for ``prefix`` / ``provider_key``, if any."""
+        for candidate in (prefix, provider_key):
+            if candidate is not None and candidate in self.prefix_secret_keys:
+                return self.prefix_secret_keys[candidate]
+        return provider_key
+
+    def format_header_value(
+        self,
+        access_token: str,
+        *,
+        prefix: str | None = None,
+        provider_key: str | None = None,
+    ) -> str:
+        """Format the injected upstream auth header value for ``access_token``."""
+        _, value_prefix = self.effective_header_for_prefix(prefix, provider_key=provider_key)
+        return f"{value_prefix}{access_token}"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -808,6 +1186,8 @@ class GatewayAuthConfig:
             "inject_header": self.inject_header,
             "inject_prefix": self.inject_prefix,
         }
+        if self.swap_mode != "passthrough":
+            out["swap_mode"] = self.swap_mode
         if self.issuer:
             out["issuer"] = self.issuer
         if self.client_id:
@@ -824,6 +1204,12 @@ class GatewayAuthConfig:
             out["scopes"] = list(self.scopes)
         if self.expected_subject is not None:
             out["expected_subject"] = self.expected_subject
+        if self.prefix_headers:
+            out["prefix_headers"] = dict(sorted(self.prefix_headers.items()))
+        if self.prefix_inject_prefixes:
+            out["prefix_inject_prefixes"] = dict(sorted(self.prefix_inject_prefixes.items()))
+        if self.prefix_secret_keys:
+            out["prefix_secret_keys"] = dict(sorted(self.prefix_secret_keys.items()))
         return out
 
 
@@ -911,7 +1297,7 @@ class GatewayProfile:
     """Closed, validated network gateway profile (strictly secret-free)."""
 
     id: str
-    url: str
+    url: str | None = None
     aliases: tuple[str, ...] = ()
     auth: GatewayAuthConfig = field(default_factory=lambda: GatewayAuthConfig(mode="none"))
     extra_headers: dict[str, str] = field(default_factory=dict)
@@ -929,13 +1315,44 @@ class GatewayProfile:
     keychain_namespace: str | None = None
     stream_idle_timeout_seconds: int = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS
     max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES
+    driver: GatewayDriver = "managed-gateway"
+    lifecycle: GatewayLifecycle = "per_session"
+    rpm_policy: GatewayRpmPolicy | None = None
+    telemetry_sink: GatewayTelemetrySink | None = None
+
+    def __post_init__(self) -> None:
+        if self.driver not in {"managed-gateway", "static-secret-gateway", "policy-proxy"}:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"gateways.{self.id}.driver: unsupported driver {self.driver!r}",
+            )
+        if self.url is None and self.driver != "policy-proxy":
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"gateways.{self.id}.url: null upstream URL is permitted only when driver='policy-proxy'",
+            )
+        if self.lifecycle not in {"per_session", "shared_pool"}:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"gateways.{self.id}.lifecycle: must be 'per_session' or 'shared_pool'",
+            )
+
+    @property
+    def upstream_base_url(self) -> str | None:
+        return self.url
+
+    @property
+    def custody_tier(self) -> CustodyTier:
+        return CUSTODY_TIER_TIER1
 
     @property
     def auth_header(self) -> str:
         return self.auth.inject_header
 
     @property
-    def origin(self) -> str:
+    def origin(self) -> str | None:
+        if self.url is None:
+            return None
         return url_origin(self.url)
 
     @property
@@ -949,6 +1366,8 @@ class GatewayProfile:
 
     @property
     def base_path(self) -> str:
+        if self.url is None:
+            return ""
         return urllib.parse.urlsplit(self.url).path
 
     def match_provider_prefix(self, request_path: str) -> tuple[str, str] | None:
@@ -976,6 +1395,8 @@ class GatewayProfile:
             "url": self.url,
             "auth": self.auth.to_dict(),
         }
+        if self.driver != "managed-gateway":
+            out["driver"] = self.driver
         if self.aliases:
             out["aliases"] = list(self.aliases)
         if self.extra_headers:
@@ -1008,12 +1429,19 @@ class GatewayProfile:
             out["stream_idle_timeout_seconds"] = int(self.stream_idle_timeout_seconds)
         if self.max_header_bytes != DEFAULT_MAX_HEADER_BYTES:
             out["max_header_bytes"] = self.max_header_bytes
+        if self.lifecycle != "per_session":
+            out["lifecycle"] = self.lifecycle
+        if self.rpm_policy is not None:
+            out["rpm_policy"] = self.rpm_policy.to_dict()
+        if self.telemetry_sink is not None:
+            out["telemetry_sink"] = self.telemetry_sink.to_dict()
         return out
 
 
 _AUTH_CONFIG_KEYS = frozenset(
     {
         "mode",
+        "swap_mode",
         "issuer",
         "client_id",
         "device_authorization_endpoint",
@@ -1025,8 +1453,18 @@ _AUTH_CONFIG_KEYS = frozenset(
         "auth_header",
         "inject_prefix",
         "expected_subject",
+        "prefix_headers",
+        "prefix_inject_prefixes",
+        "prefix_secret_keys",
     }
 )
+
+_RPM_WINDOW_KEYS = frozenset({"name", "start", "end", "rpm"})
+_RPM_POLICY_KEYS = frozenset(
+    {"default_rpm", "tz", "windows", "per_model_rpm", "on_limit", "max_queue_wait_ms"}
+)
+_TELEMETRY_SINK_KEYS = frozenset({"enabled", "path"})
+_GATEWAY_CHAIN_KEYS = frozenset({"hops", "description"})
 
 _HEALTH_PROBE_KEYS = frozenset({"path", "field", "expected_zone", "timeout_seconds"})
 
@@ -1050,7 +1488,9 @@ _CONNECT_RELAY_KEYS = frozenset(
 _GATEWAY_PROFILE_KEYS = frozenset(
     {
         "id",
+        "driver",
         "url",
+        "upstream_base_url",
         "aliases",
         "auth",
         "auth_header",
@@ -1069,6 +1509,9 @@ _GATEWAY_PROFILE_KEYS = frozenset(
         "keychain_namespace",
         "stream_idle_timeout_seconds",
         "max_header_bytes",
+        "lifecycle",
+        "rpm_policy",
+        "telemetry_sink",
     }
 )
 
@@ -1092,28 +1535,175 @@ def _validate_proxy_url(raw: Any, *, context: str) -> str:
     return raw
 
 
+def parse_rpm_policy(raw: Any, *, context: str = "gateway.rpm_policy") -> GatewayRpmPolicy:
+    """Validate and parse a closed ``GatewayRpmPolicy``."""
+    if not isinstance(raw, Mapping):
+        raise GatewayConfigError("gateway_config_invalid", f"{context}: must be an object")
+    _reject_unknown_keys(raw, _RPM_POLICY_KEYS, context)
+    if "default_rpm" not in raw:
+        raise GatewayConfigError("gateway_config_invalid", f"{context}.default_rpm: required")
+    default_rpm = _parse_bounded_int(
+        raw["default_rpm"],
+        context=f"{context}.default_rpm",
+        minimum=1,
+        maximum=1_000_000,
+    )
+    tz_raw = raw.get("tz", "UTC")
+    if not isinstance(tz_raw, str) or not tz_raw:
+        raise GatewayConfigError("gateway_config_invalid", f"{context}.tz: must be a non-empty IANA timezone")
+    windows_raw = raw.get("windows", [])
+    if not isinstance(windows_raw, list) or len(windows_raw) > 64:
+        raise GatewayConfigError("gateway_config_invalid", f"{context}.windows: must be a list (max 64)")
+    windows: list[GatewayRpmWindow] = []
+    for idx, win_raw in enumerate(windows_raw):
+        wctx = f"{context}.windows[{idx}]"
+        if not isinstance(win_raw, Mapping):
+            raise GatewayConfigError("gateway_config_invalid", f"{wctx}: must be an object")
+        _reject_unknown_keys(win_raw, _RPM_WINDOW_KEYS, wctx)
+        for req_field in ("name", "start", "end", "rpm"):
+            if req_field not in win_raw:
+                raise GatewayConfigError("gateway_config_invalid", f"{wctx}.{req_field}: required")
+        windows.append(
+            GatewayRpmWindow(
+                name=win_raw["name"],
+                start=win_raw["start"],
+                end=win_raw["end"],
+                rpm=win_raw["rpm"],
+            )
+        )
+    per_model_raw = raw.get("per_model_rpm", {})
+    if not isinstance(per_model_raw, Mapping):
+        raise GatewayConfigError("gateway_config_invalid", f"{context}.per_model_rpm: must be an object")
+    per_model_rpm: dict[str, int] = {}
+    for model_key, model_val in per_model_raw.items():
+        if not isinstance(model_key, str) or not model_key or len(model_key) > 256 or _has_control_or_newline(model_key):
+            raise GatewayConfigError("gateway_config_invalid", f"{context}.per_model_rpm: invalid model key")
+        per_model_rpm[model_key] = _parse_bounded_int(
+            model_val,
+            context=f"{context}.per_model_rpm[{model_key!r}]",
+            minimum=1,
+            maximum=1_000_000,
+        )
+    on_limit_raw = raw.get("on_limit", "queue")
+    if on_limit_raw not in {"queue", "refuse_429"}:
+        raise GatewayConfigError("gateway_config_invalid", f"{context}.on_limit: must be 'queue' or 'refuse_429'")
+    on_limit: GatewayRpmOnLimit = on_limit_raw
+    max_queue_wait_ms = _parse_bounded_int(
+        raw.get("max_queue_wait_ms", DEFAULT_RPM_MAX_QUEUE_WAIT_MS),
+        context=f"{context}.max_queue_wait_ms",
+        minimum=0,
+        maximum=600_000,
+    )
+    return GatewayRpmPolicy(
+        default_rpm=default_rpm,
+        tz=tz_raw,
+        windows=tuple(windows),
+        per_model_rpm=per_model_rpm,
+        on_limit=on_limit,
+        max_queue_wait_ms=max_queue_wait_ms,
+    )
+
+
+def parse_telemetry_sink(raw: Any, *, context: str = "gateway.telemetry_sink") -> GatewayTelemetrySink:
+    """Validate and parse a closed ``GatewayTelemetrySink``."""
+    if not isinstance(raw, Mapping):
+        raise GatewayConfigError("gateway_config_invalid", f"{context}: must be an object")
+    _reject_unknown_keys(raw, _TELEMETRY_SINK_KEYS, context)
+    if "enabled" not in raw or not isinstance(raw["enabled"], bool):
+        raise GatewayConfigError("gateway_config_invalid", f"{context}.enabled: required boolean")
+    raw_path = raw.get("path")
+    validated_path = (
+        validate_telemetry_sink_path(raw_path, context=f"{context}.path")
+        if raw_path is not None
+        else None
+    )
+    return GatewayTelemetrySink(enabled=raw["enabled"], path=validated_path)
+
+
+def parse_gateway_chain_config(
+    chain_id: str,
+    raw: Any,
+    *,
+    context: str | None = None,
+) -> GatewayChainConfig:
+    """Validate and parse a closed ``GatewayChainConfig``."""
+    valid_id = _validate_gateway_identifier(chain_id, context="network.chains.id")
+    ctx = context or f"network.chains.{valid_id}"
+    if isinstance(raw, GatewayChainConfig):
+        if raw.id != valid_id:
+            raise GatewayConfigError(
+                "gateway_chain_invalid",
+                f"{ctx}: embedded chain id {raw.id!r} does not match key {valid_id!r}",
+            )
+        return raw
+    if not isinstance(raw, Mapping):
+        raise GatewayConfigError("gateway_chain_invalid", f"{ctx}: must be an object")
+    _reject_unknown_keys(raw, _GATEWAY_CHAIN_KEYS, ctx)
+    hops_raw = raw.get("hops")
+    if not isinstance(hops_raw, list) or not (1 <= len(hops_raw) <= MAX_GATEWAY_CHAIN_HOPS):
+        raise GatewayConfigError(
+            "gateway_chain_invalid",
+            f"{ctx}.hops: must be a list of 1 to {MAX_GATEWAY_CHAIN_HOPS} gateway identifiers",
+        )
+    hops: list[str] = []
+    for idx, item in enumerate(hops_raw):
+        hops.append(_validate_gateway_identifier(item, context=f"{ctx}.hops[{idx}]"))
+    description = raw.get("description")
+    if description is not None and not isinstance(description, str):
+        raise GatewayConfigError("gateway_config_invalid", f"{ctx}.description: must be a string")
+    return GatewayChainConfig(id=valid_id, hops=tuple(hops), description=description)
+
+
+def _validate_prefix_map_key(raw_key: Any, *, context: str) -> str:
+    if not isinstance(raw_key, str) or not raw_key:
+        raise GatewayConfigError("gateway_config_invalid", f"{context}: key must be a non-empty string")
+    if raw_key.startswith("/"):
+        if raw_key == "/":
+            return "/"
+        return validate_path_prefix(raw_key, context=context)
+    if not identifiers.is_valid_identifier(raw_key):
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"{context}: key {raw_key!r} must be a path prefix or portable identifier",
+        )
+    return raw_key
+
+
 def parse_gateway_auth_config(
     raw: Any,
     *,
     top_level_auth_header: Any = None,
     capability_header: str = DEFAULT_CAPABILITY_HEADER,
     context: str = "gateway.auth",
+    default_mode: GatewayAuthMode | None = None,
 ) -> GatewayAuthConfig:
     """Validate and parse a closed ``GatewayAuthConfig``."""
     if raw is None:
         raw_map: dict[str, Any] = {}
-        mode_default: GatewayAuthMode = "none"
+        mode_default: GatewayAuthMode = "none" if default_mode is None else default_mode
     elif isinstance(raw, Mapping):
         _reject_unknown_keys(raw, _AUTH_CONFIG_KEYS, context)
         raw_map = dict(raw)
-        mode_default = "oauth_device"
+        mode_default = "oauth_device" if default_mode is None else default_mode
     else:
         raise GatewayConfigError("gateway_config_invalid", f"{context}: must be an object")
 
     mode_raw = raw_map.get("mode", mode_default)
-    if mode_raw not in {"oauth_device", "none"}:
-        raise GatewayConfigError("gateway_config_invalid", f"{context}.mode: must be 'oauth_device' or 'none'")
+    if mode_raw not in {"oauth_device", "none", "static_secret"}:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"{context}.mode: must be 'oauth_device', 'static_secret', or 'none'",
+        )
     mode: GatewayAuthMode = mode_raw
+
+    swap_mode_raw = raw_map.get("swap_mode", "passthrough")
+    if swap_mode_raw not in {"passthrough", "brokered_placeholder"}:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"{context}.swap_mode: must be 'passthrough' or 'brokered_placeholder'",
+        )
+    swap_mode: GatewaySwapMode = swap_mode_raw
+    allow_vendor_auth = swap_mode == "brokered_placeholder"
 
     raw_inject = raw_map.get("inject_header")
     raw_alias_hdr = raw_map.get("auth_header")
@@ -1128,14 +1718,61 @@ def parse_gateway_auth_config(
         chosen_header,
         context=f"{context}.inject_header",
         capability_header=capability_header,
+        allow_vendor_auth=allow_vendor_auth,
     )
 
-    inject_prefix_raw = raw_map.get("inject_prefix", DEFAULT_AUTH_PREFIX)
+    if "inject_prefix" in raw_map and raw_map["inject_prefix"] is not None:
+        inject_prefix_raw = raw_map["inject_prefix"]
+    elif inject_header.lower() in {"x-api-key", "x-goog-api-key"}:
+        inject_prefix_raw = ""
+    else:
+        inject_prefix_raw = DEFAULT_AUTH_PREFIX
     inject_prefix = validate_header_value(
         inject_prefix_raw,
         context=f"{context}.inject_prefix",
         allow_empty=True,
     )
+
+    prefix_headers: dict[str, str] = {}
+    prefix_headers_raw = raw_map.get("prefix_headers")
+    if prefix_headers_raw is not None:
+        if not isinstance(prefix_headers_raw, Mapping):
+            raise GatewayConfigError("gateway_config_invalid", f"{context}.prefix_headers: must be an object")
+        for pk, hdr in prefix_headers_raw.items():
+            norm_pk = _validate_prefix_map_key(pk, context=f"{context}.prefix_headers")
+            prefix_headers[norm_pk] = validate_header_name(
+                hdr,
+                context=f"{context}.prefix_headers[{norm_pk!r}]",
+                capability_header=capability_header,
+                allow_vendor_auth=allow_vendor_auth,
+            )
+
+    prefix_inject_prefixes: dict[str, str] = {}
+    prefix_inject_raw = raw_map.get("prefix_inject_prefixes")
+    if prefix_inject_raw is not None:
+        if not isinstance(prefix_inject_raw, Mapping):
+            raise GatewayConfigError("gateway_config_invalid", f"{context}.prefix_inject_prefixes: must be an object")
+        for pk, pfx_val in prefix_inject_raw.items():
+            norm_pk = _validate_prefix_map_key(pk, context=f"{context}.prefix_inject_prefixes")
+            prefix_inject_prefixes[norm_pk] = validate_header_value(
+                pfx_val,
+                context=f"{context}.prefix_inject_prefixes[{norm_pk!r}]",
+                allow_empty=True,
+            )
+
+    prefix_secret_keys: dict[str, str] = {}
+    prefix_secret_raw = raw_map.get("prefix_secret_keys")
+    if prefix_secret_raw is not None:
+        if not isinstance(prefix_secret_raw, Mapping):
+            raise GatewayConfigError("gateway_config_invalid", f"{context}.prefix_secret_keys: must be an object")
+        for pk, sec_key in prefix_secret_raw.items():
+            norm_pk = _validate_prefix_map_key(pk, context=f"{context}.prefix_secret_keys")
+            if not isinstance(sec_key, str) or not identifiers.is_valid_identifier(sec_key):
+                raise GatewayConfigError(
+                    "gateway_config_invalid",
+                    f"{context}.prefix_secret_keys[{norm_pk!r}]: must be a portable identifier",
+                )
+            prefix_secret_keys[norm_pk] = sec_key
 
     issuer = ""
     client_id = ""
@@ -1207,6 +1844,10 @@ def parse_gateway_auth_config(
         inject_header=inject_header,
         inject_prefix=inject_prefix,
         expected_subject=expected_subject,
+        swap_mode=swap_mode,
+        prefix_headers=prefix_headers,
+        prefix_inject_prefixes=prefix_inject_prefixes,
+        prefix_secret_keys=prefix_secret_keys,
     )
 
 
@@ -1422,7 +2063,50 @@ def parse_gateway_profile(
             f"gateways.{gw_id}: embedded 'id' does not match gateway key",
         )
 
-    url = normalize_gateway_url(raw.get("url"), field_name=f"gateways.{gw_id}.url")
+    driver_raw = raw.get("driver", "managed-gateway")
+    if driver_raw not in {"managed-gateway", "static-secret-gateway", "policy-proxy"}:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"gateways.{gw_id}.driver: must be 'managed-gateway', 'static-secret-gateway', or 'policy-proxy'",
+        )
+    driver: GatewayDriver = driver_raw
+
+    has_url = "url" in raw
+    has_upstream_url = "upstream_base_url" in raw
+    raw_url = raw.get("url")
+    raw_upstream_url = raw.get("upstream_base_url")
+    if driver != "policy-proxy":
+        if has_url and raw_url is None:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"gateways.{gw_id}.url: null is permitted only when driver='policy-proxy'",
+            )
+        if has_upstream_url and raw_upstream_url is None:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"gateways.{gw_id}.upstream_base_url: null is permitted only when driver='policy-proxy'",
+            )
+    url: str | None
+    if raw_url is None and raw_upstream_url is None:
+        if driver == "policy-proxy":
+            url = None
+        else:
+            url = normalize_gateway_url(None, field_name=f"gateways.{gw_id}.url")
+    elif raw_url is not None and raw_upstream_url is not None:
+        norm_url = normalize_gateway_url(raw_url, field_name=f"gateways.{gw_id}.url")
+        norm_upstream = normalize_gateway_url(
+            raw_upstream_url, field_name=f"gateways.{gw_id}.upstream_base_url"
+        )
+        if norm_url != norm_upstream:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"gateways.{gw_id}: conflicting 'url' and 'upstream_base_url' values",
+            )
+        url = norm_url
+    elif raw_url is not None:
+        url = normalize_gateway_url(raw_url, field_name=f"gateways.{gw_id}.url")
+    else:
+        url = normalize_gateway_url(raw_upstream_url, field_name=f"gateways.{gw_id}.upstream_base_url")
 
     cap_raw = raw.get("capability_header", DEFAULT_CAPABILITY_HEADER)
     if not isinstance(cap_raw, str) or not _HEADER_NAME_RE.fullmatch(cap_raw):
@@ -1460,24 +2144,38 @@ def parse_gateway_profile(
         seen_aliases_lower.add(alias_lower)
         aliases.append(alias)
 
+    auth_default_mode: GatewayAuthMode | None = (
+        "static_secret"
+        if driver == "static-secret-gateway"
+        else ("none" if driver == "policy-proxy" else None)
+    )
     auth = parse_gateway_auth_config(
         raw.get("auth"),
         top_level_auth_header=raw.get("auth_header"),
         capability_header=capability_header,
         context=f"gateways.{gw_id}.auth",
+        default_mode=auth_default_mode,
     )
+    if driver == "static-secret-gateway" and auth.mode == "oauth_device":
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"gateways.{gw_id}.auth.mode: static-secret-gateway does not support 'oauth_device'",
+        )
 
     extra_raw = raw.get("extra_headers", {})
     if not isinstance(extra_raw, Mapping):
         raise GatewayConfigError("gateway_config_invalid", f"gateways.{gw_id}.extra_headers: must be an object")
     extra_headers: dict[str, str] = {}
     seen_extra_lower: set[str] = set()
-    auth_header_lower = auth.inject_header.lower()
+    auth_headers_lower: set[str] = {auth.inject_header.lower()} | {
+        hdr.lower() for hdr in auth.prefix_headers.values()
+    }
     for hk, hv in extra_raw.items():
         valid_k = validate_header_name(
             hk,
             context=f"gateways.{gw_id}.extra_headers",
             capability_header=capability_header,
+            allow_vendor_auth=False,
         )
         kl = valid_k.lower()
         if kl in seen_extra_lower:
@@ -1485,7 +2183,7 @@ def parse_gateway_profile(
                 "gateway_config_invalid",
                 f"gateways.{gw_id}.extra_headers: duplicate case-insensitive header {valid_k!r}",
             )
-        if kl == auth_header_lower:
+        if kl in auth_headers_lower:
             raise GatewayConfigError(
                 "gateway_config_invalid",
                 f"gateways.{gw_id}.extra_headers: header {valid_k!r} collides with auth_header",
@@ -1626,6 +2324,28 @@ def parse_gateway_profile(
         maximum=MAX_MAX_HEADER_BYTES,
     )
 
+    lifecycle_raw = raw.get("lifecycle", "per_session")
+    if lifecycle_raw not in {"per_session", "shared_pool"}:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"gateways.{gw_id}.lifecycle: must be 'per_session' or 'shared_pool'",
+        )
+    lifecycle: GatewayLifecycle = lifecycle_raw
+
+    rpm_policy: GatewayRpmPolicy | None = None
+    if raw.get("rpm_policy") is not None:
+        rpm_policy = parse_rpm_policy(
+            raw["rpm_policy"],
+            context=f"gateways.{gw_id}.rpm_policy",
+        )
+
+    telemetry_sink: GatewayTelemetrySink | None = None
+    if raw.get("telemetry_sink") is not None:
+        telemetry_sink = parse_telemetry_sink(
+            raw["telemetry_sink"],
+            context=f"gateways.{gw_id}.telemetry_sink",
+        )
+
     return GatewayProfile(
         id=gw_id,
         url=url,
@@ -1646,6 +2366,10 @@ def parse_gateway_profile(
         keychain_namespace=keychain_ns,
         stream_idle_timeout_seconds=stream_idle,
         max_header_bytes=max_hdr,
+        driver=driver,
+        lifecycle=lifecycle,
+        rpm_policy=rpm_policy,
+        telemetry_sink=telemetry_sink,
     )
 
 
@@ -1725,17 +2449,113 @@ def validate_gateway_layer(
     return profiles, alias_to_id
 
 
+def validate_gateway_chains(
+    chains_raw: Mapping[str, Any] | None,
+    profiles: Mapping[str, GatewayProfile],
+    aliases: Mapping[str, str] | None = None,
+    *,
+    require_hop_targets: bool = True,
+) -> dict[str, GatewayChainConfig]:
+    """Validate ``network.chains`` and refuse chain ID collisions with gateway IDs/aliases."""
+    if not chains_raw:
+        return {}
+
+    reserved_gateway_names: set[str] = {name.lower() for name in profiles}
+    for prof in profiles.values():
+        for al in prof.aliases:
+            reserved_gateway_names.add(al.lower())
+    if aliases:
+        for al_key in aliases:
+            reserved_gateway_names.add(al_key.lower())
+
+    chains: dict[str, GatewayChainConfig] = {}
+    seen_chains_lower: dict[str, str] = {}
+
+    for chain_id, raw_chain in chains_raw.items():
+        chain = parse_gateway_chain_config(chain_id, raw_chain)
+        cid_lower = chain.id.lower()
+        if cid_lower in reserved_gateway_names:
+            raise GatewayConfigError(
+                "gateway_chain_invalid",
+                f"network.chains.{chain.id}: chain ID collides with a gateway ID or alias",
+            )
+        if cid_lower in seen_chains_lower:
+            raise GatewayConfigError(
+                "gateway_chain_invalid",
+                f"network.chains.{chain.id}: chain ID collides case-insensitively with {seen_chains_lower[cid_lower]!r}",
+            )
+        seen_chains_lower[cid_lower] = chain.id
+
+        if require_hop_targets:
+            resolved_hops: list[GatewayProfile] = []
+            seen_canonical_ids: set[str] = set()
+            connect_relay_count = 0
+            for hop_ref in chain.hops:
+                hop_profile = resolve_gateway_reference(hop_ref, profiles, aliases)
+                canon_lower = hop_profile.id.lower()
+                if canon_lower in seen_canonical_ids:
+                    raise GatewayConfigError(
+                        "gateway_chain_cycle",
+                        f"network.chains.{chain.id}: hop {hop_ref!r} aliases duplicate canonical gateway {hop_profile.id!r}",
+                    )
+                seen_canonical_ids.add(canon_lower)
+                if hop_profile.connect_relay is not None:
+                    connect_relay_count += 1
+                resolved_hops.append(hop_profile)
+            if connect_relay_count > 1:
+                raise GatewayConfigError(
+                    "gateway_chain_invalid",
+                    f"network.chains.{chain.id}: at most one hop may configure connect_relay",
+                )
+            egress_hop = resolved_hops[-1]
+            if egress_hop.driver == "policy-proxy" or egress_hop.url is None:
+                raise GatewayConfigError(
+                    "gateway_chain_invalid",
+                    f"network.chains.{chain.id}: final egress hop {egress_hop.id!r} must not be a policy-proxy or lack an upstream URL",
+                )
+        chains[chain.id] = chain
+    return chains
+
+
+def load_gateway_chains_from_config(
+    cfg: config.GlobalConfig,
+    *,
+    profiles: Mapping[str, GatewayProfile] | None = None,
+    aliases: Mapping[str, str] | None = None,
+    require_hop_targets: bool = True,
+) -> dict[str, GatewayChainConfig]:
+    """Validate and return ``chains_by_id`` from an effective ``GlobalConfig``."""
+    if profiles is None or aliases is None:
+        loaded_profiles, loaded_aliases = load_gateways_from_config(cfg)
+        profiles = loaded_profiles if profiles is None else profiles
+        aliases = loaded_aliases if aliases is None else aliases
+    return validate_gateway_chains(
+        cfg.network.chains,
+        profiles,
+        aliases,
+        require_hop_targets=require_hop_targets,
+    )
+
+
 def load_gateways_from_config(
     cfg: config.GlobalConfig,
 ) -> tuple[dict[str, GatewayProfile], dict[str, str]]:
     """Validate and return ``(profiles_by_id, alias_to_id)`` from an effective ``GlobalConfig``."""
     sys_gws = _read_system_policy_gateways() if cfg.security_posture == "hardened" else None
-    return validate_gateway_layer(
+    profiles, aliases = validate_gateway_layer(
         cfg.network.gateways,
         cfg.network.gateway_aliases,
         posture=cfg.security_posture,
         system_gateways=sys_gws,
     )
+    if cfg.network.chains:
+        validate_gateway_chains(
+            cfg.network.chains,
+            profiles,
+            aliases,
+            require_hop_targets=False,
+        )
+    return profiles, aliases
 
 
 def resolve_gateway_reference(
@@ -1768,19 +2588,25 @@ class ResolvedNetworkRoute:
     sensitive_egress: bool
     posture: str
     internal_no_proxy_suffixes: tuple[str, ...] = ()
+    chain_id: str | None = None
+    chain: GatewayChainConfig | None = None
+    chain_gateways: tuple[GatewayProfile, ...] = ()
 
 
 def _resolve_gateway_id_or_direct(
     selector: str | None,
     profiles: Mapping[str, GatewayProfile],
     aliases: Mapping[str, str],
-) -> tuple[str | None, GatewayProfile | None]:
+    chains: Mapping[str, GatewayChainConfig] | None = None,
+) -> tuple[str | None, GatewayProfile | None, GatewayChainConfig | None]:
     if selector is None or selector == "inherit":
-        return None, None
+        return None, None, None
     if selector == "direct":
-        return "direct", None
+        return "direct", None, None
+    if chains and selector in chains:
+        return chains[selector].id, None, chains[selector]
     profile = resolve_gateway_reference(selector, profiles, aliases)
-    return profile.id, profile
+    return profile.id, profile, None
 
 
 def check_allowed_origins(
@@ -1797,7 +2623,7 @@ def check_allowed_origins(
     if allowed_origins is None:
         return
     normalized_allowed = {normalize_origin(o, field_name="network.allowed_gateway_origins") for o in allowed_origins}
-    if profile.origin not in normalized_allowed:
+    if profile.origin is not None and profile.origin not in normalized_allowed:
         raise GatewayConfigError(
             "policy_widening_forbidden",
             f"{context} {profile.id!r} origin {profile.origin!r} is not in network.allowed_gateway_origins",
@@ -1838,6 +2664,11 @@ def resolve_network_route(
     """
     locks = set(agent_config.system_locks() if system_locks is None else system_locks)
     profiles, aliases = load_gateways_from_config(cfg)
+    chains = (
+        validate_gateway_chains(cfg.network.chains, profiles, aliases, require_hop_targets=True)
+        if cfg.network.chains
+        else {}
+    )
     posture = cfg.security_posture
     sensitive_egress = bool(cfg.network.sensitive_egress)
 
@@ -1865,13 +2696,16 @@ def resolve_network_route(
     locked_route = cfg.network.route if sys_route_locked else None
     locked_gw_id: str | None = None
     locked_gw_profile: GatewayProfile | None = None
+    locked_chain: GatewayChainConfig | None = None
     if sys_gw_locked and cfg.network.gateway is not None:
         if cfg.network.gateway.lower() in _RESERVED_GATEWAY_IDS:
             raise GatewayConfigError(
                 "gateway_config_invalid",
                 f"network.gateway={cfg.network.gateway!r} is a reserved name; set network.route instead",
             )
-        locked_gw_id, locked_gw_profile = _resolve_gateway_id_or_direct(cfg.network.gateway, profiles, aliases)
+        locked_gw_id, locked_gw_profile, locked_chain = _resolve_gateway_id_or_direct(
+            cfg.network.gateway, profiles, aliases, chains
+        )
 
     # Check all lower-layer requests against System locks first (monotonic enforcement).
     proj_gw_raw: str | None = None
@@ -1927,7 +2761,7 @@ def resolve_network_route(
                     f"{layer_name} requested direct route while network.gateway is locked to {locked_gw_id!r}",
                 )
             if req_gw is not None and req_gw != "inherit":
-                cand_id, _ = _resolve_gateway_id_or_direct(req_gw, profiles, aliases)
+                cand_id, _, _ = _resolve_gateway_id_or_direct(req_gw, profiles, aliases, chains)
                 if cand_id != locked_gw_id:
                     raise GatewayConfigError(
                         "policy_widening_forbidden",
@@ -1964,24 +2798,70 @@ def resolve_network_route(
         relay_suffixes = relay.internal_no_proxy_suffixes if relay is not None else ()
         return tuple(dict.fromkeys((*top_no_proxy, *relay_suffixes)))
 
+    def _finalize_gateway_or_chain(
+        gw_prof: GatewayProfile | None,
+        chain_cfg: GatewayChainConfig | None,
+        *,
+        resolved_source: str,
+        resolved_locked: bool,
+    ) -> ResolvedNetworkRoute:
+        if chain_cfg is not None:
+            hop_profiles = tuple(resolve_gateway_reference(h, profiles, aliases) for h in chain_cfg.hops)
+            no_proxy_entries: list[str] = list(top_no_proxy)
+            for hop in hop_profiles:
+                check_allowed_origins(
+                    hop,
+                    cfg.network.allowed_gateway_origins,
+                    context=f"chain.{chain_cfg.id}.hop.{hop.id}",
+                )
+                for entry in _merge_and_check_no_proxy(hop):
+                    if entry not in no_proxy_entries:
+                        no_proxy_entries.append(entry)
+            egress = hop_profiles[-1]
+            return ResolvedNetworkRoute(
+                route="gateway",
+                gateway_id=chain_cfg.id,
+                gateway=egress,
+                source=resolved_source,
+                locked=resolved_locked,
+                sensitive_egress=sensitive_egress,
+                posture=posture,
+                internal_no_proxy_suffixes=tuple(no_proxy_entries),
+                chain_id=chain_cfg.id,
+                chain=chain_cfg,
+                chain_gateways=hop_profiles,
+            )
+        assert gw_prof is not None
+        if gw_prof.driver == "policy-proxy" or gw_prof.url is None:
+            raise GatewayConfigError(
+                "gateway_chain_invalid",
+                f"standalone policy-proxy {gw_prof.id!r} requires a downstream egress hop in a gateway chain",
+            )
+        merged_no_proxy = _merge_and_check_no_proxy(gw_prof)
+        check_allowed_origins(gw_prof, cfg.network.allowed_gateway_origins)
+        return ResolvedNetworkRoute(
+            route="gateway",
+            gateway_id=gw_prof.id,
+            gateway=gw_prof,
+            source=resolved_source,
+            locked=resolved_locked,
+            sensitive_egress=sensitive_egress,
+            posture=posture,
+            internal_no_proxy_suffixes=merged_no_proxy,
+        )
+
     # If System Policy locks both or locks gateway/route to gateway, determine effective state.
-    if sys_gw_locked and locked_gw_profile is not None:
+    if sys_gw_locked and (locked_gw_profile is not None or locked_chain is not None):
         if locked_route == "direct":
             raise GatewayConfigError(
                 "network_route_conflict",
                 "locked network.route='direct' conflicts with locked network.gateway",
             )
-        merged_no_proxy = _merge_and_check_no_proxy(locked_gw_profile)
-        check_allowed_origins(locked_gw_profile, cfg.network.allowed_gateway_origins)
-        return ResolvedNetworkRoute(
-            route="gateway",
-            gateway_id=locked_gw_profile.id,
-            gateway=locked_gw_profile,
-            source="system_lock",
-            locked=True,
-            sensitive_egress=sensitive_egress,
-            posture=posture,
-            internal_no_proxy_suffixes=merged_no_proxy,
+        return _finalize_gateway_or_chain(
+            locked_gw_profile,
+            locked_chain,
+            resolved_source="system_lock",
+            resolved_locked=True,
         )
 
     # Walk unlocked precedence layers from lowest to highest.
@@ -2100,23 +2980,17 @@ def resolve_network_route(
             "network_route_conflict",
             f"network.route={eff_route!r} requires a configured gateway selection",
         )
-    gw_id, gw_profile = _resolve_gateway_id_or_direct(eff_gw_selector, profiles, aliases)
-    if gw_profile is None or gw_id is None:
+    gw_id, gw_profile, gw_chain = _resolve_gateway_id_or_direct(eff_gw_selector, profiles, aliases, chains)
+    if (gw_profile is None and gw_chain is None) or gw_id is None:
         raise GatewayConfigError(
             "gateway_config_invalid",
             f"network.gateway={eff_gw_selector!r} does not resolve to a configured gateway",
         )
-    merged_no_proxy = _merge_and_check_no_proxy(gw_profile)
-    check_allowed_origins(gw_profile, cfg.network.allowed_gateway_origins)
-    return ResolvedNetworkRoute(
-        route="gateway",
-        gateway_id=gw_id,
-        gateway=gw_profile,
-        source=source,
-        locked=sys_route_locked or sys_gw_locked,
-        sensitive_egress=sensitive_egress,
-        posture=posture,
-        internal_no_proxy_suffixes=merged_no_proxy,
+    return _finalize_gateway_or_chain(
+        gw_profile,
+        gw_chain,
+        resolved_source=source,
+        resolved_locked=sys_route_locked or sys_gw_locked,
     )
 
 
@@ -2133,7 +3007,13 @@ def map_profile_providers(
     or canonical origin matching a declared ``provider_prefixes`` key). Any unmapped
     external URL fails closed with ``network_route_conflict``.
     """
-    target_base = (local_proxy_base_url or gateway.url).rstrip("/")
+    raw_base = local_proxy_base_url if local_proxy_base_url is not None else gateway.url
+    if raw_base is None:
+        raise GatewayConfigError(
+            "gateway_chain_invalid",
+            f"gateway {gateway.id!r} has no upstream URL and requires a local proxy base URL",
+        )
+    target_base = raw_base.rstrip("/")
     gw_origin = gateway.origin
     gw_base_path = gateway.base_path
     mapped: dict[str, dict[str, dict[str, Any]]] = {}
@@ -2177,7 +3057,7 @@ def _rewrite_provider_endpoint(
     provider_id: str,
     norm_endpoint: str,
     *,
-    gw_origin: str,
+    gw_origin: str | None,
     gw_base_path: str,
     target_base: str,
 ) -> str | None:
@@ -2210,7 +3090,7 @@ def _rewrite_provider_endpoint(
         return f"{target_base}{prefix}{rest}"
 
     # 2. Already targeting this gateway's origin + base_path + declared provider prefix.
-    if ep_origin == gw_origin:
+    if gw_origin is not None and ep_origin == gw_origin:
         if not gw_base_path:
             rel_path = ep_path
         elif ep_path == gw_base_path:
@@ -2374,7 +3254,6 @@ def _collect_os_root_pem_bytes() -> bytes:
     or ``ssl.create_default_context()``) so an untrusted process environment variable
     cannot poison the synthesized combined CA bundle.
     """
-    import certifi
     if sys.platform == "win32":
         enum_certs = getattr(ssl, "enum_certificates", None)
         if callable(enum_certs):
@@ -2435,7 +3314,6 @@ def build_gateway_ssl_context(
 
     Suitable for both ``httpx.AsyncClient(verify=ctx)`` and ``asyncio.open_connection(ssl=ctx)``.
     """
-    import truststore
     corp_pem: bytes | None = None
     if ca_bundle_path is not None:
         _, corp_pem = validate_ca_bundle_path(ca_bundle_path)

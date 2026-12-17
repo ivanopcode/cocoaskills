@@ -64,7 +64,6 @@ from csk import (
     station_runtime,
     station_store,
 )
-from process_state_support import interpreter_images
 from usage_closure import is_closed_usage_error
 
 
@@ -408,31 +407,13 @@ def gui_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path
     return mgr, home, base
 
 
-def _await_capture(path: Path, timeout: float = 15.0) -> dict[str, Any]:
-    """Read the JSON a fake desktop app writes once it is running.
-
-    ``start()`` returns as soon as the runtime binds the app, which can come
-    before the app has written its capture (the Codex fixture first scrapes a
-    login shell). Wait for a complete document instead of racing the app.
-    """
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-            return data
-        except (FileNotFoundError, json.JSONDecodeError):
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.05)
-
-
 def _make_script_app_observer_factory(fake_app: Path) -> Any:
     """Wrap real LinuxObserver/DarwinObserver so shebang test fixtures expose ``fake_app`` as exe path.
 
     All kernel checks (/proc on Linux, libproc/KERN_PROCARGS2 on macOS) execute
     verbatim against the real host OS kernel without stubbing.
     """
-    resolved_py = interpreter_images()
+    resolved_py = str(Path(sys.executable).resolve())
     base_cls: type[Any] = (
         station_gui_observer.DarwinObserver
         if sys.platform == "darwin"
@@ -444,7 +425,7 @@ def _make_script_app_observer_factory(fake_app: Path) -> Any:
             ident = super().identity(pid)
             if ident is None:
                 return None
-            if str(Path(ident[5]).resolve()) in resolved_py and self.has_argv_flag(pid, str(fake_app)):
+            if str(Path(ident[5]).resolve()) == resolved_py and self.has_argv_flag(pid, str(fake_app)):
                 return (ident[0], ident[1], ident[2], ident[3], ident[4], str(fake_app))
             return ident
 
@@ -847,7 +828,7 @@ def test_n26_claude_desktop_gateway_launch_hardened_ca_and_nss_hint(
     try:
         runtime.start()
         assert runtime.bound is True
-        observed = _await_capture(capture)
+        observed = json.loads(capture.read_text(encoding="utf-8"))
         args: list[str] = observed["argv"]
         child_env: dict[str, str] = observed["env"]
 
@@ -1029,7 +1010,7 @@ def test_n26_codex_desktop_userdata_shell_pin_and_post_update_relaunch_refusal(
     try:
         runtime.start()
         assert runtime.bound is True
-        observed = _await_capture(capture)
+        observed = json.loads(capture.read_text(encoding="utf-8"))
         args = observed["argv"]
         child_env = observed["env"]
         scraped = observed["scraped_login_shell_env"]
@@ -1193,7 +1174,7 @@ def test_n26_opencode_desktop_config_merge_and_utility_process_verification(
         # isolated XDG_DATA_HOME, :p2 proxy, and verified utility child process.
         runtime.start()
         assert runtime.bound is True
-        observed = _await_capture(capture)
+        observed = json.loads(capture.read_text(encoding="utf-8"))
         child_env = observed["env"]
         utility_pid = int(observed["utility_pid"])
 

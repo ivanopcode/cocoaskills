@@ -13,9 +13,9 @@ Security invariants:
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
 import hashlib
@@ -38,6 +38,29 @@ from .gateway_config import GatewayProfile, normalize_gateway_url
 
 EPOCH_SCHEMA_VERSION = 1
 DEFAULT_KEYCHAIN_SERVICE = "csk.gateway"
+
+STATIC_SECRET_PAYLOAD_KIND = "static_secret"
+CUSTODY_TIER_TIER1_SAME_UID = "tier1_same_uid_scripting"
+CUSTODY_TIER_TIER2_APP_BOUND = "tier2_app_bound_keychain"
+CUSTODY_TIER_TIER3_HARDWARE = "tier3_hardware_non_exportable"
+CUSTODY_TIER_RANK: dict[str, int] = {
+    CUSTODY_TIER_TIER1_SAME_UID: 1,
+    CUSTODY_TIER_TIER2_APP_BOUND: 2,
+    CUSTODY_TIER_TIER3_HARDWARE: 3,
+}
+
+
+def check_custody_tier(actual_tier: str, min_custody_tier: str | None) -> None:
+    """Fail closed with ``custody_tier_insufficient`` if ``actual_tier`` is below ``min_custody_tier``."""
+    if not min_custody_tier:
+        return
+    actual_rank = CUSTODY_TIER_RANK.get(actual_tier)
+    required_rank = CUSTODY_TIER_RANK.get(min_custody_tier)
+    if actual_rank is None or required_rank is None or actual_rank < required_rank:
+        raise GatewayKeychainError(
+            "custody_tier_insufficient",
+            f"custody tier {actual_tier!r} does not satisfy required minimum {min_custody_tier!r}",
+        )
 
 WINDOWS_CRED_MAX_BLOB_BYTES = 2560
 WINDOWS_CHUNK_THRESHOLD_BYTES = 2000
@@ -164,7 +187,7 @@ def jcs_canonicalize(value: Any) -> bytes:
 
 def compute_slot_key(
     gateway_id: str,
-    base_url: str,
+    base_url: str | None,
     broker_url: str | None,
     issuer: str,
     client_id: str,
@@ -173,7 +196,7 @@ def compute_slot_key(
 
     ``SHA256(JCS([id, normalized_base_url, normalized_broker_url_or_empty, normalized_issuer, client_id]))``.
     """
-    norm_base = normalize_gateway_url(base_url, field_name="url")
+    norm_base = normalize_gateway_url(base_url, field_name="url") if base_url else ""
     norm_broker = normalize_gateway_url(broker_url, field_name="connect_relay.broker_url") if broker_url else ""
     norm_issuer = normalize_gateway_url(issuer, field_name="auth.issuer") if issuer else ""
     canonical = jcs_canonicalize([gateway_id, norm_base, norm_broker, norm_issuer, client_id])
@@ -471,6 +494,197 @@ class GatewaySessionSecret:
         )
 
 
+def _validate_static_secret_value(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not value or not value.strip():
+        raise GatewayKeychainError("gateway_keychain_corrupt", f"{field_name} must be a non-empty string")
+    if len(value) > 65_536:
+        raise GatewayKeychainError("gateway_keychain_corrupt", f"{field_name} exceeds maximum length")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise GatewayKeychainError(
+            "gateway_keychain_corrupt",
+            f"{field_name} must not contain control characters or newlines",
+        )
+    return value
+
+
+def _normalize_static_secret_prefix(prefix: Any) -> str:
+    if not isinstance(prefix, str) or not prefix:
+        raise GatewayKeychainError(
+            "gateway_keychain_corrupt",
+            f"static secret key/prefix must be a non-empty string: {prefix!r}",
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in prefix):
+        raise GatewayKeychainError(
+            "gateway_keychain_corrupt",
+            f"static secret key/prefix contains invalid characters: {prefix!r}",
+        )
+    if prefix.startswith("/"):
+        return "/" if prefix == "/" else "/" + prefix.strip("/")
+    if not identifiers.is_valid_identifier(prefix):
+        raise GatewayKeychainError(
+            "gateway_keychain_corrupt",
+            f"static secret key must be a '/' path prefix or valid identifier: {prefix!r}",
+        )
+    return prefix
+
+
+@dataclass(frozen=True)
+class GatewayStaticSecret:
+    """Static secret payload stored strictly in the OS secret store under the canonical JCS slot.
+
+    Supports both a primary static secret and an optional per-prefix secret map.
+    ``__repr__`` redacts all secret material so tracebacks and logs never leak secrets.
+    """
+
+    slot_key: str
+    gateway_id: str
+    epoch: int
+    login_generation: int
+    secret: str = ""
+    prefix_secrets: dict[str, str] = field(default_factory=dict)
+    updated_at: int = 0
+    custody_tier: str = CUSTODY_TIER_TIER1_SAME_UID
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "updated_at",
+            _coerce_int_seconds(self.updated_at, code="gateway_keychain_corrupt", field_name="updated_at"),
+        )
+        if not isinstance(self.secret, str):
+            raise GatewayKeychainError("gateway_keychain_corrupt", "static secret must be a string")
+        if self.secret:
+            _validate_static_secret_value(self.secret, field_name="secret")
+        if not isinstance(self.prefix_secrets, Mapping):
+            raise GatewayKeychainError("gateway_keychain_corrupt", "prefix_secrets must be a mapping")
+        cleaned_prefixes: dict[str, str] = {}
+        for raw_prefix, raw_val in self.prefix_secrets.items():
+            norm_prefix = _normalize_static_secret_prefix(raw_prefix)
+            cleaned_val = _validate_static_secret_value(raw_val, field_name=f"prefix_secrets[{norm_prefix!r}]")
+            cleaned_prefixes[norm_prefix] = cleaned_val
+        object.__setattr__(self, "prefix_secrets", cleaned_prefixes)
+        if not self.secret and not cleaned_prefixes:
+            raise GatewayKeychainError(
+                "gateway_keychain_corrupt",
+                "static secret record must contain a primary secret or at least one prefix secret",
+            )
+        if not isinstance(self.custody_tier, str) or not self.custody_tier:
+            raise GatewayKeychainError("gateway_keychain_corrupt", "custody_tier must be a non-empty string")
+
+    def __repr__(self) -> str:
+        prefixes = sorted(self.prefix_secrets.keys())
+        return (
+            f"GatewayStaticSecret(gateway_id={self.gateway_id!r}, epoch={self.epoch}, "
+            f"login_generation={self.login_generation}, custody_tier={self.custody_tier!r}, "
+            f"has_primary={bool(self.secret)}, prefixes={prefixes!r}, secret='<redacted>')"
+        )
+
+    def secret_for_prefix(
+        self,
+        provider_prefix: str | None = None,
+        *,
+        secret_key: str | None = None,
+    ) -> str | None:
+        """Return the real secret bound to ``provider_prefix`` / ``secret_key``, falling back to primary."""
+        if provider_prefix is not None:
+            norm = _normalize_static_secret_prefix(provider_prefix)
+            if norm in self.prefix_secrets:
+                return self.prefix_secrets[norm]
+        if secret_key is not None:
+            norm_key = _normalize_static_secret_prefix(secret_key)
+            if norm_key in self.prefix_secrets:
+                return self.prefix_secrets[norm_key]
+        return self.secret if self.secret else None
+
+    def all_secrets(self) -> tuple[str, ...]:
+        """Return a deterministic deduplicated tuple of all active secrets in this record."""
+        seen: set[str] = set()
+        ordered: list[str] = []
+        if self.secret and self.secret not in seen:
+            seen.add(self.secret)
+            ordered.append(self.secret)
+        for prefix in sorted(self.prefix_secrets):
+            val = self.prefix_secrets[prefix]
+            if val and val not in seen:
+                seen.add(val)
+                ordered.append(val)
+        return tuple(ordered)
+
+    def to_payload_bytes(self) -> bytes:
+        doc: dict[str, Any] = {
+            "schema_version": 1,
+            "kind": STATIC_SECRET_PAYLOAD_KIND,
+            "slot_key": self.slot_key,
+            "gateway_id": self.gateway_id,
+            "epoch": self.epoch,
+            "login_generation": self.login_generation,
+            "secret": self.secret,
+            "prefix_secrets": dict(sorted(self.prefix_secrets.items())),
+            "updated_at": int(self.updated_at),
+            "custody_tier": self.custody_tier,
+        }
+        raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(raw) > _MAX_SECRET_PAYLOAD_BYTES:
+            raise GatewayKeychainError("gateway_keychain_corrupt", "static secret payload exceeds maximum size")
+        return raw
+
+    @classmethod
+    def from_payload_bytes(cls, raw: bytes) -> GatewayStaticSecret:
+        if len(raw) > _MAX_SECRET_PAYLOAD_BYTES:
+            raise GatewayKeychainError("gateway_keychain_corrupt", "static secret payload exceeds maximum size")
+        try:
+            doc = protocol_json.loads(raw)
+        except protocol_json.ProtocolJSONError as exc:
+            raise GatewayKeychainError("gateway_keychain_corrupt", "invalid JSON in secret store") from exc
+        if (
+            not isinstance(doc, dict)
+            or doc.get("schema_version") != 1
+            or doc.get("kind") != STATIC_SECRET_PAYLOAD_KIND
+        ):
+            raise GatewayKeychainError("gateway_keychain_corrupt", "unsupported static secret payload schema")
+        try:
+            slot_key = doc["slot_key"]
+            gw_id = doc["gateway_id"]
+            epoch = doc["epoch"]
+            login_gen = doc["login_generation"]
+            secret_val = doc.get("secret", "")
+            prefix_secrets_raw = doc.get("prefix_secrets", {})
+            updated_at = doc.get("updated_at", 0)
+            custody_tier = doc.get("custody_tier", CUSTODY_TIER_TIER1_SAME_UID)
+        except KeyError as exc:
+            raise GatewayKeychainError(
+                "gateway_keychain_corrupt",
+                "missing required static secret payload field",
+            ) from exc
+        if (
+            not isinstance(slot_key, str)
+            or len(slot_key) != 64
+            or not isinstance(gw_id, str)
+            or type(epoch) is not int
+            or epoch < 0
+            or type(login_gen) is not int
+            or login_gen < 0
+            or not isinstance(secret_val, str)
+            or not isinstance(prefix_secrets_raw, dict)
+            or isinstance(updated_at, bool)
+            or not isinstance(updated_at, (int, float))
+            or (isinstance(updated_at, float) and not math.isfinite(updated_at))
+            or not isinstance(custody_tier, str)
+            or not custody_tier
+        ):
+            raise GatewayKeychainError("gateway_keychain_corrupt", "malformed static secret payload field types")
+        return cls(
+            slot_key=slot_key,
+            gateway_id=gw_id,
+            epoch=epoch,
+            login_generation=login_gen,
+            secret=secret_val,
+            prefix_secrets=prefix_secrets_raw,
+            updated_at=int(updated_at),
+            custody_tier=custody_tier,
+        )
+
+
 @dataclass(frozen=True)
 class GatewayCustodyMetadata:
     """Strictly non-secret offline custody inspection summary for CLI status & doctor."""
@@ -489,6 +703,7 @@ class GatewayCustodyMetadata:
     expired: bool
     healthy: bool
     issue: str | None = None
+    custody_tier: str = CUSTODY_TIER_TIER1_SAME_UID
 
     def __post_init__(self) -> None:
         if self.expires_at is not None:
@@ -516,6 +731,7 @@ class GatewayCustodyMetadata:
             "epoch": self.epoch,
             "login_generation": self.login_generation,
             "storage_tier": self.storage_tier,
+            "custody_tier": self.custody_tier,
             "logged_in_at": self.logged_in_at,
             "updated_at": self.updated_at,
             "expires_at": int(self.expires_at) if self.expires_at is not None else None,
@@ -1457,39 +1673,6 @@ def _ensure_private_dir(path: Path, *, create: bool, strict_0700: bool = True) -
     return True
 
 
-# Windows refuses to replace a file while another handle holds it open without
-# FILE_SHARE_DELETE, and every Python reader opens files that way. A running
-# gateway relay reads its ``.epoch`` file every poll interval in a worker
-# thread, so ``csk gateway login`` can land inside such a read; antivirus
-# scanners and the search indexer hold fresh files the same way. Each of these
-# holders closes its handle within milliseconds, so the replace is retried for
-# a bounded time and then fails as before.
-_IS_WINDOWS = sys.platform == "win32"
-_WINDOWS_REPLACE_RETRY_WINERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
-_WINDOWS_REPLACE_RETRY_SECONDS = 2.0
-_WINDOWS_REPLACE_RETRY_MAX_DELAY = 0.05
-
-
-def _replace_waiting_for_windows_readers(source: Path, target: Path) -> None:
-    """``os.replace`` that waits out a transient Windows holder of ``target``."""
-    if not _IS_WINDOWS:
-        os.replace(source, target)
-        return
-    deadline = time.monotonic() + _WINDOWS_REPLACE_RETRY_SECONDS
-    delay = 0.005
-    while True:
-        try:
-            os.replace(source, target)
-            return
-        except PermissionError as exc:
-            if getattr(exc, "winerror", None) not in _WINDOWS_REPLACE_RETRY_WINERRORS:
-                raise
-            if time.monotonic() >= deadline:
-                raise
-        time.sleep(delay)
-        delay = min(delay * 2, _WINDOWS_REPLACE_RETRY_MAX_DELAY)
-
-
 def _write_file_0600_atomic(path: Path, data: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=".gw-", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
@@ -1504,7 +1687,7 @@ def _write_file_0600_atomic(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        _replace_waiting_for_windows_readers(tmp_path, path)
+        os.replace(tmp_path, path)
     finally:
         if fd >= 0:
             os.close(fd)
@@ -2004,6 +2187,146 @@ class GatewayCredentialStore:
                 pass
         return tombstone, True
 
+    def store_static_secret(
+        self,
+        gateway: GatewayProfile,
+        secret: str = "",
+        *,
+        prefix_secrets: Mapping[str, str] | None = None,
+    ) -> GatewayEpochState:
+        """Persist a static secret (and optional per-prefix secrets) under the canonical JCS slot.
+
+        When rotating an already-active secret, bumps ``.epoch`` with a ``revoked=True``
+        tombstone BEFORE replacing the secret and advancing ``(epoch, login_generation)``
+        so every live proxy stream bound to the prior secret terminates immediately.
+        """
+        expected_slot = slot_key_for_gateway(gateway)
+        service = keychain_service_for_gateway(gateway)
+        account = keychain_account_for_slot(expected_slot)
+        now = self._clock()
+        now_iso = _utc_now_iso(now)
+
+        # Validate secret inputs BEFORE modifying any custody state.
+        prefix_map = dict(prefix_secrets) if prefix_secrets is not None else {}
+        GatewayStaticSecret(
+            slot_key=expected_slot,
+            gateway_id=gateway.id,
+            epoch=1,
+            login_generation=1,
+            secret=secret,
+            prefix_secrets=prefix_map,
+            updated_at=int(now),
+            custody_tier=CUSTODY_TIER_TIER1_SAME_UID,
+        )
+
+        prev = self.read_epoch(gateway.id)
+        if prev is not None and not prev.revoked:
+            # Bump .epoch tombstone BEFORE rotating so active streams terminate immediately
+            # AND cumulative revocation count (epoch - login_generation) increases by 1.
+            tombstone = GatewayEpochState(
+                gateway_id=gateway.id,
+                slot_key=expected_slot,
+                epoch=prev.epoch + 1,
+                login_generation=prev.login_generation,
+                revoked=True,
+                updated_at=now_iso,
+                logged_in_at=prev.logged_in_at,
+                expires_at=None,
+                storage_tier=prev.storage_tier,
+            )
+            self.write_epoch_atomic(tombstone)
+            if prev.slot_key != expected_slot:
+                try:
+                    self.backend.delete(service, keychain_account_for_slot(prev.slot_key))
+                except GatewayKeychainError:
+                    pass
+            new_epoch = prev.epoch + 2
+            new_gen = prev.login_generation + 1
+        else:
+            prev_epoch = prev.epoch if prev is not None else 0
+            prev_gen = prev.login_generation if prev is not None else 0
+            new_epoch = prev_epoch + 1
+            new_gen = prev_gen + 1
+
+        record = GatewayStaticSecret(
+            slot_key=expected_slot,
+            gateway_id=gateway.id,
+            epoch=new_epoch,
+            login_generation=new_gen,
+            secret=secret,
+            prefix_secrets=prefix_map,
+            updated_at=int(now),
+            custody_tier=CUSTODY_TIER_TIER1_SAME_UID,
+        )
+        self.backend.set(service, account, record.to_payload_bytes())
+        published = GatewayEpochState(
+            gateway_id=gateway.id,
+            slot_key=expected_slot,
+            epoch=new_epoch,
+            login_generation=new_gen,
+            revoked=False,
+            updated_at=now_iso,
+            logged_in_at=now_iso,
+            expires_at=None,
+            storage_tier=self.backend.tier,
+        )
+        self.write_epoch_atomic(published)
+        return published
+
+    def load_static_secret(self, gateway: GatewayProfile) -> GatewayStaticSecret:
+        """Load and cross-check a static secret record against ``.epoch``, failing closed on disagreement."""
+        expected_slot = slot_key_for_gateway(gateway)
+        service = keychain_service_for_gateway(gateway)
+        account = keychain_account_for_slot(expected_slot)
+
+        epoch_state = self.read_epoch(gateway.id)
+        if epoch_state is not None and epoch_state.revoked:
+            raise GatewayKeychainError(
+                "gateway_session_revoked",
+                f"gateway {gateway.id!r} static secret is revoked (epoch {epoch_state.epoch}); run csk gateway set-secret {gateway.id}",
+            )
+
+        raw_secret = self.backend.get(service, account)
+        if epoch_state is None:
+            if raw_secret is not None:
+                raise GatewayKeychainError(
+                    "gateway_custody_mismatch",
+                    f"OS secret store contains credentials for {gateway.id!r} without matching .epoch custody state",
+                )
+            raise GatewayKeychainError(
+                "gateway_not_authenticated",
+                f"gateway {gateway.id!r} has no stored secret; run csk gateway set-secret {gateway.id}",
+            )
+
+        if epoch_state.slot_key != expected_slot:
+            raise GatewayKeychainError(
+                "gateway_custody_mismatch",
+                f"gateway {gateway.id!r} configuration identity changed since secret was stored; re-run csk gateway set-secret",
+            )
+        if raw_secret is None:
+            raise GatewayKeychainError(
+                "gateway_custody_mismatch",
+                f"gateway {gateway.id!r} .epoch expects active secret (epoch {epoch_state.epoch}) but OS store is empty",
+            )
+
+        record = GatewayStaticSecret.from_payload_bytes(raw_secret)
+        if (
+            record.gateway_id != gateway.id
+            or record.slot_key != expected_slot
+            or record.epoch != epoch_state.epoch
+            or record.login_generation != epoch_state.login_generation
+        ):
+            raise GatewayKeychainError(
+                "gateway_custody_mismatch",
+                f"gateway {gateway.id!r} .epoch (epoch={epoch_state.epoch}, gen={epoch_state.login_generation}) "
+                f"disagrees with OS secret store (epoch={record.epoch}, gen={record.login_generation})",
+            )
+        return record
+
+    def delete_static_secret(self, gateway: GatewayProfile) -> tuple[GatewayEpochState, bool]:
+        """Bump ``.epoch`` tombstone BEFORE deleting the static secret from the OS secret store."""
+        return self.revoke_and_delete(gateway)
+
     def inspect_metadata_offline(
         self,
         gateway: GatewayProfile,
@@ -2117,7 +2440,10 @@ class GatewayCredentialStore:
             issue = "gateway_custody_mismatch: gateway identity changed since login"
         elif check_backend:
             try:
-                self.load_session(gateway)
+                if gateway.auth.mode == "static_secret":
+                    self.load_static_secret(gateway)
+                else:
+                    self.load_session(gateway)
             except GatewayKeychainError as exc:
                 healthy = False
                 issue = str(exc)
@@ -2138,4 +2464,43 @@ class GatewayCredentialStore:
             expired=expired,
             healthy=healthy,
             issue=issue,
+            custody_tier=CUSTODY_TIER_TIER1_SAME_UID,
         )
+
+
+def store_static_secret(
+    csk_home: Path,
+    gateway: GatewayProfile,
+    secret: str = "",
+    *,
+    prefix_secrets: Mapping[str, str] | None = None,
+    store: GatewayCredentialStore | None = None,
+    posture: str = "permissive",
+) -> GatewayEpochState:
+    """Store (or rotate, bumping ``.epoch`` first) a static secret for ``gateway``."""
+    active_store = GatewayCredentialStore(csk_home, posture=posture) if store is None else store
+    return active_store.store_static_secret(gateway, secret, prefix_secrets=prefix_secrets)
+
+
+def load_static_secret(
+    csk_home: Path,
+    gateway: GatewayProfile,
+    *,
+    store: GatewayCredentialStore | None = None,
+    posture: str = "permissive",
+) -> GatewayStaticSecret:
+    """Load and cross-check the stored static secret for ``gateway``."""
+    active_store = GatewayCredentialStore(csk_home, posture=posture) if store is None else store
+    return active_store.load_static_secret(gateway)
+
+
+def delete_static_secret(
+    csk_home: Path,
+    gateway: GatewayProfile,
+    *,
+    store: GatewayCredentialStore | None = None,
+    posture: str = "permissive",
+) -> tuple[GatewayEpochState, bool]:
+    """Bump ``.epoch`` tombstone BEFORE deleting the static secret for ``gateway``."""
+    active_store = GatewayCredentialStore(csk_home, posture=posture) if store is None else store
+    return active_store.delete_static_secret(gateway)

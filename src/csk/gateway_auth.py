@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import errno
@@ -33,10 +33,9 @@ import stat
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
-if TYPE_CHECKING:
-    import httpx
+import httpx
 
 from . import identifiers, locking, protocol_json
 from .gateway_config import (
@@ -47,11 +46,14 @@ from .gateway_config import (
     normalize_gateway_url,
 )
 from .gateway_keychain import (
+    CUSTODY_TIER_TIER1_SAME_UID,
     GatewayCredentialStore,
     GatewayEpochState,
     GatewayKeychainError,
     GatewaySessionSecret,
+    GatewayStaticSecret,
     _ensure_private_dir,
+    check_custody_tier,
     compute_bound_account_id,
     slot_key_for_gateway,
 )
@@ -445,7 +447,6 @@ def _build_gateway_async_client(
     proxy_url: str | None = None,
     timeout_seconds: float = 15.0,
 ) -> httpx.AsyncClient:
-    import httpx
     ssl_ctx = build_gateway_ssl_context(gateway.ca_bundle_path)
     effective_proxy = proxy_url if proxy_url is not None else gateway.upstream_proxy
     proxy_arg = build_httpx_proxy(effective_proxy, ssl_ctx)
@@ -508,10 +509,11 @@ async def verify_health_probe(
     Redirects are strictly disabled (3xx with ``Location`` raises ``gateway_redirect_refused``).
     Uses ``truststore`` + ``ca_bundle_path`` when creating its own ``httpx.AsyncClient``.
     """
-    import httpx
     probe = gateway.health_probe
     if probe is None:
         return HealthProbeResult(ok=True, skipped=True, detail="no health_probe configured")
+    if not gateway.url:
+        raise GatewayAuthError("gateway_config_invalid", f"gateway {gateway.id!r} has no upstream URL for health_probe")
 
     probe_url = f"{gateway.url}{probe.path}"
     headers: dict[str, str] = {"Accept": "application/json", "Accept-Encoding": "identity"}
@@ -590,7 +592,6 @@ async def _resolve_oauth_endpoints(
     client: httpx.AsyncClient,
 ) -> tuple[str, str]:
     """Resolve ``(device_authorization_endpoint, token_endpoint)`` from config or OIDC discovery."""
-    import httpx
     dev_ep = gateway.auth.device_authorization_endpoint
     tok_ep = gateway.auth.token_endpoint
     if dev_ep and tok_ep:
@@ -703,7 +704,6 @@ async def login_device_flow(
     flow. When committing under ``GatewayLock``, if any concurrent logout or newer login
     advanced ``.epoch``, the commit is REFUSED with ``gateway_epoch_changed``.
     """
-    import httpx
     if gateway.auth.mode != "oauth_device":
         raise GatewayAuthError(
             "gateway_config_invalid",
@@ -976,6 +976,53 @@ async def async_logout_gateway(
         return tombstone
 
 
+def set_static_secret(
+    csk_home: Path,
+    gateway: GatewayProfile,
+    secret: str = "",
+    *,
+    prefix_secrets: Mapping[str, str] | None = None,
+    store: GatewayCredentialStore | None = None,
+    posture: str = "permissive",
+    lock_timeout_seconds: float = DEFAULT_GATEWAY_LOCK_TIMEOUT_SECONDS,
+) -> GatewayEpochState:
+    """Store or rotate a static secret under ``GatewayLock`` (bumping ``.epoch`` on rotation)."""
+    if gateway.auth.mode != "static_secret":
+        raise GatewayAuthError(
+            "gateway_config_invalid",
+            f"gateway {gateway.id!r} auth.mode={gateway.auth.mode!r} does not support static_secret",
+        )
+    active_store = GatewayCredentialStore(csk_home, posture=posture) if store is None else store
+    with GatewayLock(csk_home, gateway.id, timeout_seconds=lock_timeout_seconds):
+        return active_store.store_static_secret(gateway, secret, prefix_secrets=prefix_secrets)
+
+
+async def async_set_static_secret(
+    csk_home: Path,
+    gateway: GatewayProfile,
+    secret: str = "",
+    *,
+    prefix_secrets: Mapping[str, str] | None = None,
+    store: GatewayCredentialStore | None = None,
+    posture: str = "permissive",
+    lock_timeout_seconds: float = DEFAULT_GATEWAY_LOCK_TIMEOUT_SECONDS,
+) -> GatewayEpochState:
+    """Async variant of :func:`set_static_secret` acquiring ``GatewayLock`` OFF the event loop."""
+    if gateway.auth.mode != "static_secret":
+        raise GatewayAuthError(
+            "gateway_config_invalid",
+            f"gateway {gateway.id!r} auth.mode={gateway.auth.mode!r} does not support static_secret",
+        )
+    active_store = GatewayCredentialStore(csk_home, posture=posture) if store is None else store
+    async with async_gateway_lock(csk_home, gateway.id, timeout_seconds=lock_timeout_seconds):
+        return await asyncio.to_thread(
+            active_store.store_static_secret,
+            gateway,
+            secret,
+            prefix_secrets=prefix_secrets,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Double-Checked Single-Flight Token Manager & Revocation Observer
 # ---------------------------------------------------------------------------
@@ -1013,6 +1060,7 @@ class GatewayTokenManager:
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         clock: Callable[[], float] | None = None,
         epoch_poll_interval_seconds: float = DEFAULT_EPOCH_POLL_INTERVAL_SECONDS,
+        min_custody_tier: str | None = None,
     ) -> None:
         self.csk_home = csk_home
         self.gateway = gateway
@@ -1028,9 +1076,11 @@ class GatewayTokenManager:
         self.proxy_url = proxy_url
         self._http_client_factory = http_client_factory
         self.epoch_poll_interval_seconds = epoch_poll_interval_seconds
+        self._min_custody_tier = min_custody_tier
 
         self._inproc_lock = asyncio.Lock()
         self._cached_secret: GatewaySessionSecret | None = None
+        self._cached_static: GatewayStaticSecret | None = None
         self._bound_identity: BoundIdentity | None = None
         self._bound_account_id: str | None = None
         self._bound_epoch_account_seen = False
@@ -1043,6 +1093,27 @@ class GatewayTokenManager:
         self._watcher_task: asyncio.Task[None] | None = None
         self._pending_refresh_tasks: set[asyncio.Task[str]] = set()
         self._slot_key = slot_key_for_gateway(gateway)
+
+    @property
+    def custody_tier(self) -> str:
+        """Honest credential custody tier label for this manager."""
+        return CUSTODY_TIER_TIER1_SAME_UID
+
+    def get_all_active_secrets(self) -> tuple[str, ...]:
+        """Return all real secret strings currently held by this manager for streaming redaction."""
+        if self._cached_static is not None:
+            return self._cached_static.all_secrets()
+        if self._cached_secret is not None:
+            out: list[str] = []
+            if self._cached_secret.access_token:
+                out.append(self._cached_secret.access_token)
+            if (
+                self._cached_secret.refresh_token
+                and self._cached_secret.refresh_token not in out
+            ):
+                out.append(self._cached_secret.refresh_token)
+            return tuple(out)
+        return ()
 
     @property
     def is_revoked(self) -> bool:
@@ -1109,6 +1180,7 @@ class GatewayTokenManager:
         self._revoked = True
         self._revocation_reason = reason
         self._cached_secret = None
+        self._cached_static = None
         if self._listeners_fired:
             return
         self._listeners_fired = True
@@ -1119,6 +1191,7 @@ class GatewayTokenManager:
         self._revoked = True
         self._revocation_reason = reason
         self._cached_secret = None
+        self._cached_static = None
         if self._listeners_fired:
             return
         self._listeners_fired = True
@@ -1147,6 +1220,7 @@ class GatewayTokenManager:
         if epoch_state is None:
             if (
                 self._cached_secret is not None
+                or self._cached_static is not None
                 or self._bound_identity is not None
                 or self._bound_epoch is not None
             ):
@@ -1231,6 +1305,7 @@ class GatewayTokenManager:
         task = self._watcher_task
         self._watcher_task = None
         self._cached_secret = None
+        self._cached_static = None
         if task is not None and not task.done():
             task.cancel()
             try:
@@ -1319,15 +1394,94 @@ class GatewayTokenManager:
             return self._http_client_factory()
         return _build_gateway_async_client(self.gateway, proxy_url=self.proxy_url)
 
+    def _resolve_static_token(
+        self,
+        record: GatewayStaticSecret,
+        provider_prefix: str | None,
+    ) -> str:
+        provider_key: str | None = None
+        if provider_prefix is not None:
+            for prov_name, pfx in self.gateway.provider_prefixes.items():
+                if pfx == provider_prefix:
+                    provider_key = prov_name
+                    break
+        sec_key = self.gateway.auth.secret_key_for_prefix(
+            provider_prefix,
+            provider_key=provider_key,
+        )
+        val = record.secret_for_prefix(provider_prefix, secret_key=sec_key)
+        if not val:
+            raise GatewayAuthError(
+                "gateway_token_unavailable",
+                f"gateway {self.gateway.id!r} has no static secret bound for prefix {provider_prefix!r}",
+            )
+        return val
+
+    async def _get_static_secret_token(self, provider_prefix: str | None = None) -> str:
+        revoked, reason, epoch_state = await asyncio.to_thread(self._evaluate_epoch_revocation)
+        if revoked:
+            await self._atrigger_revocation(reason or "gateway_session_revoked")
+            raise GatewayAuthError(reason or "gateway_session_revoked", "gateway session is revoked")
+
+        cached = self._cached_static
+        if (
+            cached is not None
+            and epoch_state is not None
+            and cached.epoch == epoch_state.epoch
+            and cached.login_generation == epoch_state.login_generation
+        ):
+            return self._resolve_static_token(cached, provider_prefix)
+
+        async with self._inproc_lock:
+            revoked, reason, epoch_state = await asyncio.to_thread(self._evaluate_epoch_revocation)
+            if revoked:
+                await self._atrigger_revocation(reason or "gateway_session_revoked")
+                raise GatewayAuthError(reason or "gateway_session_revoked", "gateway session is revoked")
+
+            cached = self._cached_static
+            if (
+                cached is not None
+                and epoch_state is not None
+                and cached.epoch == epoch_state.epoch
+                and cached.login_generation == epoch_state.login_generation
+            ):
+                return self._resolve_static_token(cached, provider_prefix)
+
+            async with async_gateway_lock(
+                self.csk_home,
+                self.gateway.id,
+                timeout_seconds=self.lock_timeout_seconds,
+            ):
+                revoked, reason, _ = await asyncio.to_thread(self._evaluate_epoch_revocation)
+                if revoked:
+                    await self._atrigger_revocation(reason or "gateway_session_revoked")
+                    raise GatewayAuthError(reason or "gateway_session_revoked", "gateway session is revoked")
+                try:
+                    disk_static = await asyncio.to_thread(self.store.load_static_secret, self.gateway)
+                except GatewayKeychainError as exc:
+                    if exc.code in {"gateway_session_revoked", "gateway_custody_mismatch"}:
+                        await self._atrigger_revocation(exc.code)
+                    raise GatewayAuthError(exc.code, exc.detail) from exc
+                self._cached_static = disk_static
+                self._bound_epoch = disk_static.epoch
+                self._bound_login_generation = disk_static.login_generation
+                return self._resolve_static_token(disk_static, provider_prefix)
+
+    async def get_secret_for_prefix(self, provider_prefix: str | None = None) -> str:
+        """Return the real credential bound to ``provider_prefix``."""
+        return await self.get_access_token(provider_prefix=provider_prefix)
+
     async def get_access_token(
         self,
         *,
         force_refresh: bool = False,
         failed_token: str | None = None,
+        provider_prefix: str | None = None,
     ) -> str:
         """Return a valid corporate gateway access token with double-checked single-flight refresh.
 
         - If ``gateway.auth.mode == "none"``, returns ``""``.
+        - If ``gateway.auth.mode == "static_secret"``, reads from keychain and enforces ``.epoch`` revocation.
         - Verifies ``.epoch`` revocation first.
         - Coalesces concurrent refreshes in-process and cross-process via ``GatewayLock``
           (acquired OFF the event loop).
@@ -1337,6 +1491,13 @@ class GatewayTokenManager:
         """
         if self.gateway.auth.mode == "none":
             return ""
+        if self._min_custody_tier is not None:
+            try:
+                check_custody_tier(self.custody_tier, self._min_custody_tier)
+            except GatewayKeychainError as exc:
+                raise GatewayAuthError(exc.code, exc.detail) from exc
+        if self.gateway.auth.mode == "static_secret":
+            return await self._get_static_secret_token(provider_prefix=provider_prefix)
 
         # Fast path (lock-free): verify .epoch is not revoked and cached token is still fresh.
         revoked, reason, epoch_state = await asyncio.to_thread(self._evaluate_epoch_revocation)
@@ -1487,7 +1648,6 @@ class GatewayTokenManager:
         current_epoch: GatewayEpochState,
     ) -> str:
         """Perform IdP refresh HTTP I/O OUTSIDE ``GatewayLock``, then re-acquire lock to commit."""
-        import httpx
         assert disk_secret.refresh_token is not None
         captured_login_gen = current_epoch.login_generation
         captured_refresh_token = disk_secret.refresh_token

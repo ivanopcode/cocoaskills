@@ -811,7 +811,14 @@ def _assert_profile_origins_allowed(
 ) -> None:
     if allowed_origins is None:
         return
-    _assert_origin_allowed(profile.origin, allowed_origins, context=context)
+    if profile.origin is not None:
+        _assert_origin_allowed(profile.origin, allowed_origins, context=context)
+    elif profile.driver != "policy-proxy":
+        raise CatalogError(
+            "policy_widening_forbidden",
+            f"{context}: gateway origin is missing and cannot satisfy network.allowed_gateway_origins "
+            "(gateway_origin_disallowed)",
+        )
     broker_orig = profile.connect_broker_origin
     if broker_orig is not None:
         _assert_origin_allowed(
@@ -827,10 +834,17 @@ def _profile_origins_allowed(
 ) -> tuple[bool, str | None]:
     if allowed_origins is None:
         return True, None
-    if profile.origin not in allowed_origins:
+    if profile.origin is not None:
+        if profile.origin not in allowed_origins:
+            return (
+                False,
+                f"gateway origin {profile.origin!r} is not permitted by "
+                "network.allowed_gateway_origins (gateway_origin_disallowed)",
+            )
+    elif profile.driver != "policy-proxy":
         return (
             False,
-            f"gateway origin {profile.origin!r} is not permitted by "
+            "gateway origin is missing and not permitted by "
             "network.allowed_gateway_origins (gateway_origin_disallowed)",
         )
     broker_orig = profile.connect_broker_origin

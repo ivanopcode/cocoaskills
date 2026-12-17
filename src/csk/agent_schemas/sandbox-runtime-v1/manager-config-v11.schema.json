@@ -1,0 +1,1013 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relux-works.github.io/curator-spec/schemas/sandbox-runtime-v1/manager-config-v11.schema.json",
+  "title": "CocoaSkills manager configuration schema 11",
+  "description": "Schema 10 plus gateway drivers, placeholder swap modes, shared-pool lifecycle, RPM policies, telemetry sinks, gateway chains, sandboxed_bypass permissions, per-profile and per-project sandbox settings, and security/sandbox policy controls.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "skills_root",
+    "projects"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 11,
+      "type": "integer"
+    },
+    "skills_root": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/skills_root"
+    },
+    "default_agents": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/default_agents"
+    },
+    "preferred_locale": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/preferred_locale"
+    },
+    "adapter_mode": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/adapter_mode"
+    },
+    "worktree_alias_pattern": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/worktree_alias_pattern"
+    },
+    "projects": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "../v1/common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/projectV11"
+      }
+    },
+    "allowed_sources": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/allowed_sources"
+    },
+    "audit": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/audit"
+    },
+    "audit_registries": {
+      "type": "array",
+      "items": {
+        "$ref": "../v1/manager-config-v3.schema.json#/$defs/registry"
+      }
+    },
+    "disable_builtin_registries": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/disable_builtin_registries"
+    },
+    "git": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/git"
+    },
+    "builds": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/builds"
+    },
+    "build_ssh": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/buildSsh"
+    },
+    "build_https": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/buildHttps"
+    },
+    "experimental": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/experimental"
+    },
+    "security_posture": {
+      "enum": [
+        "permissive",
+        "hardened"
+      ],
+      "default": "permissive"
+    },
+    "environments": {
+      "$ref": "#/$defs/environmentsV11"
+    },
+    "extensions": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/extensions"
+    },
+    "network": {
+      "$ref": "#/$defs/networkV11"
+    },
+    "catalogs": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/catalogs"
+    },
+    "defaults": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/defaults"
+    },
+    "permissions": {
+      "$ref": "#/$defs/permissionsV11"
+    },
+    "security": {
+      "$ref": "#/$defs/securityPolicy"
+    },
+    "sandbox": {
+      "$ref": "#/$defs/sandboxPolicy"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "custodyTier": {
+      "enum": [
+        "tier1_same_uid_scripting",
+        "tier2_app_bound_keychain",
+        "tier3_hardware_non_exportable"
+      ]
+    },
+    "securityPolicy": {
+      "type": "object",
+      "properties": {
+        "min_custody_tier": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/custodyTier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "sandboxPolicy": {
+      "type": "object",
+      "properties": {
+        "required_for_bypass": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "sandboxConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "workspace_isolation": {
+          "enum": [
+            "ro_git_hooks",
+            "clone_or_cow"
+          ],
+          "default": "ro_git_hooks"
+        },
+        "allow_destructive_bypass_in_sandbox": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "projectV11": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "agents": {
+          "$ref": "../v1/common.schema.json#/$defs/identifierSet"
+        },
+        "project_alias": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checkout_alias": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_profile": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_harness": {
+          "oneOf": [
+            {
+              "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/canonicalHarness"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gateway": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backend": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^local:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$",
+              "maxLength": 134
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sandbox": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sandboxConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "rpmWindow": {
+      "type": "object",
+      "required": [
+        "name",
+        "start",
+        "end",
+        "rpm"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "start": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "end": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "rpm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        }
+      },
+      "additionalProperties": false
+    },
+    "rpmPolicy": {
+      "type": "object",
+      "required": [
+        "default_rpm"
+      ],
+      "properties": {
+        "default_rpm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "tz": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "default": "UTC"
+        },
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rpmWindow"
+          },
+          "maxItems": 64,
+          "default": []
+        },
+        "per_model_rpm": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "default": {}
+        },
+        "on_limit": {
+          "enum": [
+            "queue",
+            "refuse_429"
+          ],
+          "default": "queue"
+        },
+        "max_queue_wait_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600000,
+          "default": 30000
+        }
+      },
+      "additionalProperties": false
+    },
+    "telemetrySink": {
+      "type": "object",
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "path": {
+          "oneOf": [
+            {
+              "allOf": [
+                {
+                  "$ref": "../v1/common.schema.json#/$defs/portablePath"
+                },
+                {
+                  "not": {
+                    "pattern": "^~"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "gatewayAuthV11": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "oauth_device",
+            "none",
+            "static_secret"
+          ]
+        },
+        "swap_mode": {
+          "enum": [
+            "passthrough",
+            "brokered_placeholder"
+          ],
+          "default": "passthrough"
+        },
+        "issuer": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client_id": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "device_authorization_endpoint": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "token_endpoint": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revocation_endpoint": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "audience": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scopes": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+              },
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inject_header": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "auth_header": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inject_prefix": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expected_subject": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prefix_headers": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "additionalProperties": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          },
+          "default": {}
+        },
+        "prefix_inject_prefixes": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "default": {}
+        },
+        "prefix_secret_keys": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "additionalProperties": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "gatewayProfileV11": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "driver": {
+          "enum": [
+            "managed-gateway",
+            "static-secret-gateway",
+            "policy-proxy"
+          ],
+          "default": "managed-gateway"
+        },
+        "url": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "upstream_base_url": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "uniqueItems": true
+        },
+        "auth": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/gatewayAuthV11"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "auth_header": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "extra_headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        },
+        "capability_header": {
+          "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+        },
+        "provider_prefixes": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          }
+        },
+        "provider_upstream_map": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          }
+        },
+        "blocked_agent_path_prefixes": {
+          "type": "array",
+          "items": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          },
+          "uniqueItems": true
+        },
+        "ca_bundle_path": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "upstream_proxy": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "connect_relay": {
+          "oneOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "health_probe": {
+          "oneOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template_ref": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template_digest": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "keychain_namespace": {
+          "oneOf": [
+            {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stream_idle_timeout_seconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600
+        },
+        "max_header_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 65536
+        },
+        "lifecycle": {
+          "enum": [
+            "per_session",
+            "shared_pool"
+          ],
+          "default": "per_session"
+        },
+        "rpm_policy": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/rpmPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "telemetry_sink": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/telemetrySink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "driver"
+            ],
+            "properties": {
+              "driver": {
+                "const": "policy-proxy"
+              }
+            }
+          },
+          "then": {},
+          "else": {
+            "properties": {
+              "url": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "upstream_base_url": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              }
+            },
+            "anyOf": [
+              {
+                "required": [
+                  "url"
+                ]
+              },
+              {
+                "required": [
+                  "upstream_base_url"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "gatewayChain": {
+      "type": "object",
+      "required": [
+        "hops"
+      ],
+      "properties": {
+        "hops": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          }
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1024
+        }
+      },
+      "additionalProperties": false
+    },
+    "networkV11": {
+      "type": "object",
+      "properties": {
+        "route": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/route"
+        },
+        "gateway": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/gateway"
+        },
+        "gateways": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/gatewayProfileV11"
+          },
+          "default": {}
+        },
+        "chains": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/gatewayChain"
+          },
+          "default": {}
+        },
+        "allowed_gateway_origins": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/allowed_gateway_origins"
+        },
+        "sensitive_egress": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/sensitive_egress"
+        },
+        "allow_local_models": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/allow_local_models"
+        },
+        "allowed_model_fetchers": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/allowed_model_fetchers"
+        },
+        "allowed_model_hosts": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/allowed_model_hosts"
+        },
+        "local_file_allowed_roots": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/local_file_allowed_roots"
+        },
+        "allow_gateway_templates": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/allow_gateway_templates"
+        },
+        "gateway_aliases": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/gateway_aliases"
+        },
+        "gateway_bindings": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/gateway_bindings"
+        },
+        "internal_no_proxy_suffixes": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/network/properties/internal_no_proxy_suffixes"
+        }
+      },
+      "additionalProperties": false
+    },
+    "permissionsV11": {
+      "type": "object",
+      "properties": {
+        "allow_destructive_bypass": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_destructive_bypass_in_sandbox": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "environmentsV11": {
+      "type": "object",
+      "properties": {
+        "current_profile": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/current_profile"
+        },
+        "scoped_current": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/scoped_current"
+        },
+        "overlays": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/overlays"
+        },
+        "overlay_default_weight": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/overlay_default_weight"
+        },
+        "overlays_allowed": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/overlays_allowed"
+        },
+        "precedence": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/precedence"
+        },
+        "forms": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/forms"
+        },
+        "system_prompt_files": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/system_prompt_files"
+        },
+        "targets": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/targets"
+        },
+        "isolation": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/isolation"
+        },
+        "permissions": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "enum": [
+              "native",
+              "sandboxed_bypass",
+              "yolo"
+            ]
+          },
+          "default": {}
+        },
+        "sandbox": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/sandboxConfig"
+          },
+          "default": {}
+        },
+        "allow_slot_cloning": {
+          "type": "boolean",
+          "default": true
+        },
+        "xdg_seed_allowlist": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/xdg_seed_allowlist"
+        },
+        "passable_env_names": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/passable_env_names"
+        },
+        "mcp_package_allowlist": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/mcp_package_allowlist"
+        },
+        "shadow_acknowledged": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/shadow_acknowledged"
+        },
+        "secret_material_waivers": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/secret_material_waivers"
+        },
+        "transitive_system_modules": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/transitive_system_modules"
+        },
+        "system_module_waivers": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/system_module_waivers"
+        },
+        "backup_retention": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/backup_retention"
+        },
+        "require_current_profile": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/require_current_profile"
+        },
+        "in_place_mode": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/in_place_mode"
+        },
+        "provider_directories": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/provider_directories"
+        },
+        "source_signers": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/source_signers"
+        },
+        "require_source_signers": {
+          "$ref": "../v1/manager-config-v3.schema.json#/$defs/environments/properties/require_source_signers"
+        },
+        "credential_store": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/credentialStore"
+        },
+        "credential_source": {
+          "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/credentialSource"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -704,56 +704,15 @@ def _parse_darwin_pcblist_n(data: bytes, peer_port: int, local_port: int) -> int
     ``struct xinpgen`` (24 bytes, whose second word is a count, not a kind) ends
     the walk.
     """
-    loopback_bytes = socket.inet_aton("127.0.0.1")
-    want_lport = socket.htons(peer_port)
-    want_fport = socket.htons(local_port)
-    return _darwin_pcblist_n_uid(
-        data,
-        lambda lport, fport, laddr, faddr: (
-            lport == want_lport
-            and fport == want_fport
-            and laddr == loopback_bytes
-            and faddr == loopback_bytes
-        ),
-    )
-
-
-def _parse_darwin_pcblist_n_listener(data: bytes, port: int) -> int | None:
-    """Return the owning ``so_uid`` of the IPv4 TCP listener on ``port``.
-
-    A listener has no foreign endpoint: its foreign port is zero and its
-    foreign address is ``0.0.0.0``. It may be bound to ``127.0.0.1`` or to
-    ``0.0.0.0``, and both accept loopback connections.
-    """
-    loopback_bytes = socket.inet_aton("127.0.0.1")
-    any_bytes = bytes(4)
-    want_lport = socket.htons(port)
-    return _darwin_pcblist_n_uid(
-        data,
-        lambda lport, fport, laddr, faddr: (
-            lport == want_lport
-            and fport == 0
-            and faddr == any_bytes
-            and laddr in (loopback_bytes, any_bytes)
-        ),
-    )
-
-
-def _darwin_pcblist_n_uid(
-    data: bytes,
-    matches: Callable[[int, int, bytes, bytes], bool],
-) -> int | None:
-    """Walk a pcblist_n dump and return the ``so_uid`` of the first matching IPv4 PCB.
-
-    ``matches`` receives the network-order local and foreign ports and the
-    local and foreign IPv4 addresses of each ``XSO_INPCB`` record.
-    """
     if len(data) < _XINPGEN_LEN:
         return None
     xig_len = struct.unpack_from("=I", data, 0)[0]
     if xig_len < _XINPGEN_LEN or xig_len > len(data):
         return None
     offset = (xig_len + 7) & ~7
+    loopback_bytes = socket.inet_aton("127.0.0.1")
+    want_lport = socket.htons(peer_port)
+    want_fport = socket.htons(local_port)
 
     matched_inpp: int | None = None
     data_len = len(data)
@@ -769,7 +728,13 @@ def _darwin_pcblist_n_uid(
                 vflag = data[offset + _XINPCB_N_VFLAG_OFF]
                 faddr = data[offset + _XINPCB_N_FADDR4_OFF : offset + _XINPCB_N_FADDR4_OFF + 4]
                 laddr = data[offset + _XINPCB_N_LADDR4_OFF : offset + _XINPCB_N_LADDR4_OFF + 4]
-                if (vflag & _INP_IPV4) != 0 and matches(lport, fport, laddr, faddr):
+                if (
+                    (vflag & _INP_IPV4) != 0
+                    and lport == want_lport
+                    and fport == want_fport
+                    and laddr == loopback_bytes
+                    and faddr == loopback_bytes
+                ):
                     matched_inpp = int(inpp)
         elif rec_kind == _XSO_SOCKET:
             if matched_inpp is not None:
@@ -831,30 +796,7 @@ def _darwin_lookup_peer_uid(
 ) -> int | None:
     """Lookup peer UID for loopback TCP connection via Darwin net.inet.tcp.pcblist_n."""
     data = _darwin_fetch_pcblist_n(sysctl_call)
-    uid = _parse_darwin_pcblist_n(data, peer_port, local_port)
-    if uid is None and sysctl_call is None and _darwin_current_user_holds_tcp_socket(
-        _darwin_tcp_matcher(peer_port, local_port, listener=False)
-    ):
-        return os.geteuid()
-    return uid
-
-
-def _darwin_lookup_listener_uid(
-    port: int,
-    *,
-    sysctl_call: DarwinSysctlCall | None = None,
-) -> int | None:
-    """Lookup the owning UID of the IPv4 TCP listener on ``port``.
-
-    pcblist_n answers first; on the real system a listener it does not report
-    is looked up among the current user's processes.
-    """
-    uid = _parse_darwin_pcblist_n_listener(_darwin_fetch_pcblist_n(sysctl_call), port)
-    if uid is None and sysctl_call is None and _darwin_current_user_holds_tcp_socket(
-        _darwin_tcp_matcher(port, 0, listener=True)
-    ):
-        return os.geteuid()
-    return uid
+    return _parse_darwin_pcblist_n(data, peer_port, local_port)
 
 
 def _darwin_bind_libproc(libproc: Any) -> None:
@@ -877,8 +819,6 @@ def _darwin_bind_libproc(libproc: Any) -> None:
         ctypes.c_int,
     ]
     libproc.proc_pidfdinfo.restype = ctypes.c_int
-    libproc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
-    libproc.proc_listpids.restype = ctypes.c_int
 
 
 def _darwin_list_child_pids(libproc: Any, pid: int) -> list[int]:
@@ -903,109 +843,6 @@ def _darwin_list_child_pids(libproc: Any, pid: int) -> list[int]:
         if cpid > 0:
             out.append(cpid)
     return out
-
-
-_PROC_UID_ONLY = 4
-_DARWIN_LOOPBACK_U32: int = struct.unpack("=I", socket.inet_aton("127.0.0.1"))[0]
-DarwinTcpMatch = Callable[[int, int, int, int], bool]
-
-
-def _darwin_tcp_matcher(peer_port: int, local_port: int, *, listener: bool) -> DarwinTcpMatch:
-    """Match an IPv4 TCP ``in_sockinfo`` by network-order ports and addresses.
-
-    The connection form accepts the loopback socket whose local port is
-    ``peer_port`` and whose foreign port is ``local_port``. The listener form
-    accepts the socket listening on ``peer_port``: foreign port zero, foreign
-    address ``0.0.0.0``, bound to ``127.0.0.1`` or ``0.0.0.0``.
-    """
-    want_lport = socket.htons(peer_port)
-    if listener:
-        return lambda lport, fport, laddr, faddr: (
-            lport == want_lport and fport == 0 and faddr == 0 and laddr in (_DARWIN_LOOPBACK_U32, 0)
-        )
-    want_fport = socket.htons(local_port)
-    return lambda lport, fport, laddr, faddr: (
-        lport == want_lport
-        and fport == want_fport
-        and laddr == _DARWIN_LOOPBACK_U32
-        and faddr == _DARWIN_LOOPBACK_U32
-    )
-
-
-def _darwin_pid_has_tcp_socket(libproc: Any, pid: int, matches: DarwinTcpMatch) -> bool:
-    """Report whether ``pid`` holds an IPv4 TCP socket accepted by ``matches``."""
-    # PROC_PIDLISTFDS = 1 (8B/fd), PROC_PIDFDSOCKETINFO = 3 (792B)
-    fd_bytes = int(libproc.proc_pidinfo(pid, 1, 0, None, 0))
-    if fd_bytes <= 0:
-        return False
-    fd_buf = ctypes.create_string_buffer(fd_bytes + 512)
-    actual_fd_bytes = int(libproc.proc_pidinfo(pid, 1, 0, fd_buf, len(fd_buf)))
-    if actual_fd_bytes <= 0:
-        return False
-    actual_fd_bytes = min(actual_fd_bytes, len(fd_buf))
-    for off in range(0, actual_fd_bytes - 7, 8):
-        fd_num, fd_type = struct.unpack_from("=iI", fd_buf.raw, off)
-        if fd_type != 2:  # PROX_FDTYPE_SOCKET
-            continue
-        sbuf = ctypes.create_string_buffer(792)
-        sn = int(libproc.proc_pidfdinfo(pid, fd_num, 3, sbuf, len(sbuf)))
-        if sn < 792:
-            continue
-        # struct socket_fdinfo: struct proc_fileinfo pfi (24B) + struct socket_info psi
-        # Inside psi (offset 24): soi_stat(136B) + soi_so(8) + soi_pcb(8) + soi_type(4) +
-        # soi_protocol(4) + soi_family(4) + soi_options(2) + soi_linger(2) + soi_state(2) +
-        # soi_qlen(2) + soi_incqlen(2) + soi_qlimit(2) + soi_timeo(2) + soi_error(2) +
-        # soi_oobmark(4) + soi_rcv(24) + soi_snd(24) + soi_kind(4) + pad(4) + soi_proto
-        soi_family = struct.unpack_from("=i", sbuf.raw, 24 + 160)[0]
-        soi_kind = struct.unpack_from("=i", sbuf.raw, 24 + 232)[0]
-        if soi_family != socket.AF_INET or soi_kind != 2:  # SOCKINFO_TCP
-            continue
-        # in_sockinfo starts at offset 24 + 240 = 264:
-        # insi_fport(4), insi_lport(4), insi_gencnt(8), insi_flags(4), insi_flow(4),
-        # insi_vflag(1), insi_ip_ttl(1), rfu(4 -> aligned at +28), insi_faddr(16 at +32),
-        # insi_laddr(16 at +48)
-        fport, lport = struct.unpack_from("=ii", sbuf.raw, 264)
-        faddr_u32 = struct.unpack_from("=I", sbuf.raw, 264 + 32 + 12)[0]
-        laddr_u32 = struct.unpack_from("=I", sbuf.raw, 264 + 48 + 12)[0]
-        if matches(lport & 0xFFFF, fport & 0xFFFF, laddr_u32, faddr_u32):
-            return True
-    return False
-
-
-def _darwin_load_libproc() -> Any:
-    try:
-        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    except OSError as exc:
-        raise BrowserProxyUnsupportedError("gateway_browser_proxy_unsupported") from exc
-    _darwin_bind_libproc(libproc)
-    return libproc
-
-
-def _darwin_current_uid_pids(libproc: Any) -> list[int]:
-    """List the PIDs owned by the current effective UID through ``proc_listpids``."""
-    uid = os.geteuid()
-    needed = int(libproc.proc_listpids(_PROC_UID_ONLY, uid, None, 0))
-    if needed <= 0:
-        return []
-    count = needed // ctypes.sizeof(ctypes.c_int32) + 64
-    pids = (ctypes.c_int32 * count)()
-    got = int(libproc.proc_listpids(_PROC_UID_ONLY, uid, pids, ctypes.sizeof(pids)))
-    if got <= 0:
-        return []
-    return [int(pid) for pid in pids[: min(got // ctypes.sizeof(ctypes.c_int32), count)] if pid > 0]
-
-
-def _darwin_current_user_holds_tcp_socket(matches: DarwinTcpMatch, *, libproc: Any = None) -> bool:
-    """Report whether a process of the current user holds a matching TCP socket.
-
-    Recent macOS releases (observed on 27.2) report only the caller's own
-    sockets through ``net.inet.tcp.pcblist_n``. libproc still inspects every
-    process of the current user, so a socket found there belongs to this user.
-    A socket of another user stays invisible, and the lookup reports nothing.
-    """
-    if libproc is None:
-        libproc = _darwin_load_libproc()
-    return any(_darwin_pid_has_tcp_socket(libproc, pid, matches) for pid in _darwin_current_uid_pids(libproc))
 
 
 def _darwin_collect_child_tree(
@@ -1035,20 +872,16 @@ def _darwin_verify_child_tree_peer(
     expected_uid: int,
     *,
     libproc: Any = None,
-    listener: bool = False,
 ) -> bool:
-    """Verify peer socket belongs to ``root_pid`` child tree + ``expected_uid`` on macOS.
-
-    With ``listener`` the socket sought is the IPv4 TCP listener on
-    ``peer_port`` (foreign port zero, foreign address ``0.0.0.0``, bound to
-    ``127.0.0.1`` or ``0.0.0.0``); ``local_port`` is then ignored.
-    """
+    """Verify peer socket belongs to ``root_pid`` child tree + ``expected_uid`` on macOS."""
     if libproc is None:
-        libproc = _darwin_load_libproc()
-    else:
-        _darwin_bind_libproc(libproc)
+        try:
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        except OSError as exc:
+            raise BrowserProxyUnsupportedError("gateway_browser_proxy_unsupported") from exc
+    _darwin_bind_libproc(libproc)
 
-    # PROC_PIDTBSDINFO = 3 (136B)
+    # PROC_PIDTBSDINFO = 3 (136B), PROC_PIDLISTFDS = 1 (8B/fd), PROC_PIDFDSOCKETINFO = 3 (792B)
     def _pid_uid(pid: int) -> int | None:
         buf = ctypes.create_string_buffer(136)
         n = int(libproc.proc_pidinfo(pid, 3, 0, buf, len(buf)))
@@ -1062,8 +895,53 @@ def _darwin_verify_child_tree_peer(
     tree = _darwin_collect_child_tree(libproc, root_pid, expected_uid, _pid_uid)
     if not tree:
         return False
-    matches = _darwin_tcp_matcher(peer_port, local_port, listener=listener)
-    return any(_darwin_pid_has_tcp_socket(libproc, pid, matches) for pid in tree)
+
+    loopback_u32 = struct.unpack("=I", socket.inet_aton("127.0.0.1"))[0]
+    want_lport = socket.htons(peer_port)
+    want_fport = socket.htons(local_port)
+
+    for pid in tree:
+        fd_bytes = int(libproc.proc_pidinfo(pid, 1, 0, None, 0))
+        if fd_bytes <= 0:
+            continue
+        fd_buf = ctypes.create_string_buffer(fd_bytes + 512)
+        actual_fd_bytes = int(libproc.proc_pidinfo(pid, 1, 0, fd_buf, len(fd_buf)))
+        if actual_fd_bytes <= 0:
+            continue
+        actual_fd_bytes = min(actual_fd_bytes, len(fd_buf))
+        for off in range(0, actual_fd_bytes - 7, 8):
+            fd_num, fd_type = struct.unpack_from("=iI", fd_buf.raw, off)
+            if fd_type != 2:  # PROX_FDTYPE_SOCKET
+                continue
+            sbuf = ctypes.create_string_buffer(792)
+            sn = int(libproc.proc_pidfdinfo(pid, fd_num, 3, sbuf, len(sbuf)))
+            if sn < 792:
+                continue
+            # struct socket_fdinfo: struct proc_fileinfo pfi (24B) + struct socket_info psi
+            # Inside psi (offset 24): soi_stat(136B) + soi_so(8) + soi_pcb(8) + soi_type(4) +
+            # soi_protocol(4) + soi_family(4) + soi_options(2) + soi_linger(2) + soi_state(2) +
+            # soi_qlen(2) + soi_incqlen(2) + soi_qlimit(2) + soi_timeo(2) + soi_error(2) +
+            # soi_oobmark(4) + soi_rcv(24) + soi_snd(24) + soi_kind(4) + pad(4) + soi_proto
+            soi_family = struct.unpack_from("=i", sbuf.raw, 24 + 160)[0]
+            soi_kind = struct.unpack_from("=i", sbuf.raw, 24 + 232)[0]
+            if soi_family != socket.AF_INET or soi_kind != 2:  # SOCKINFO_TCP
+                continue
+            # in_sockinfo starts at offset 24 + 240 = 264:
+            # insi_fport(4), insi_lport(4), insi_gencnt(8), insi_flags(4), insi_flow(4),
+            # insi_vflag(1), insi_ip_ttl(1), rfu(4 -> aligned at +28), insi_faddr(16 at +32),
+            # insi_laddr(16 at +48)
+            fport, lport = struct.unpack_from("=ii", sbuf.raw, 264)
+            faddr_u32 = struct.unpack_from("=I", sbuf.raw, 264 + 32 + 12)[0]
+            laddr_u32 = struct.unpack_from("=I", sbuf.raw, 264 + 48 + 12)[0]
+            if (
+                (lport & 0xFFFF) == want_lport
+                and (fport & 0xFFFF) == want_fport
+                and laddr_u32 == loopback_u32
+                and faddr_u32 == loopback_u32
+            ):
+                return True
+    return False
+
 
 # ---------------------------------------------------------------------------
 # Windows kernel TCP tables and process trees (explicit 64-bit ctypes prototypes)

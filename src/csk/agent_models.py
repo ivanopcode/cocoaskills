@@ -317,7 +317,6 @@ def check_catalogue(
     import subprocess
     import time
     from .live_protocol import Wire
-    from .process_groups import signal_group
 
     model = _option(argv[1:], ("--model", "-m"), env_id=env_id)
     args = {"opencode": ["models"], "pi":["--list-models"], "muse":["exec","--list-models"], "antigravity":["models"],
@@ -375,16 +374,18 @@ def check_catalogue(
             if proc.stdout:
                 proc.stdout.close()
             if proc.poll() is None:
-                # The probe may exit between poll() and the signal; macOS then answers EPERM.
                 if sys.platform != "win32":
-                    signal_group(proc.pid, signal.SIGTERM, proc)
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
                 else:
                     proc.terminate()
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     if sys.platform != "win32":
-                        signal_group(proc.pid, signal.SIGKILL, proc)
+                        os.killpg(proc.pid, signal.SIGKILL)
                     else:
                         proc.kill()
                     proc.wait()

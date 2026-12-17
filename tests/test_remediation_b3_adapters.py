@@ -1210,7 +1210,6 @@ def test_fix34_opencode_ancestor_gate_without_git_relative_xdg_semver_and_win32_
     nested = fake_home / "work" / "non-git-proj" / "sub"
     nested.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("USERPROFILE", str(fake_home))  # Path.home() reads USERPROFILE on Windows
 
     # Positive control: clean ancestor opencode.jsonc (no provider/providers) passes and is returned.
     clean_anc = fake_home / "work" / "opencode.jsonc"

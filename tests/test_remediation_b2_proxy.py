@@ -804,7 +804,7 @@ def _patch_proc_net_tcp(monkeypatch: pytest.MonkeyPatch, content: str | BaseExce
     orig = Path.read_text
 
     def fake_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
-        if self.as_posix() == "/proc/net/tcp":
+        if str(self) == "/proc/net/tcp":
             if isinstance(content, BaseException):
                 raise content
             return content
@@ -1003,108 +1003,6 @@ def test_fix07_pcblist_n_ipv6_only_and_non_loopback_rejected() -> None:
     assert gateway_connect._parse_darwin_pcblist_n(remote, 50000, 40000) is None
 
 
-
-# Claim: the listener variant finds the IPv4 TCP listener on a port, bound to
-# 127.0.0.1 or to 0.0.0.0, and ignores an established connection on the same
-# local port, an IPv6-only PCB and a listener on another port.
-def test_pcblist_n_listener_matches_only_the_ipv4_listener() -> None:
-    data = (
-        _xinpgen(4)
-        + _pcb_group(0x1010, 50000, 40000, uid=501)  # established on the same local port
-        + _pcb_group(0x2020, 50000, 0, uid=777, faddr="0.0.0.0")  # listener on 127.0.0.1
-        + _pcb_group(0x3030, 50001, 0, uid=888, laddr="0.0.0.0", faddr="0.0.0.0")  # listener on any
-        + _pcb_group(0x4040, 50002, 0, uid=999, vflag=0x2, faddr="0.0.0.0")  # IPv6-only listener
-        + _xinpgen(4)
-    )
-    assert gateway_connect._parse_darwin_pcblist_n_listener(data, 50000) == 777
-    assert gateway_connect._parse_darwin_pcblist_n_listener(data, 50001) == 888
-    assert gateway_connect._parse_darwin_pcblist_n_listener(data, 50002) is None
-    assert gateway_connect._parse_darwin_pcblist_n_listener(data, 50003) is None
-    # Control: the connection lookup still matches only the established 4-tuple.
-    assert gateway_connect._parse_darwin_pcblist_n(data, 50000, 40000) == 501
-    assert gateway_connect._parse_darwin_pcblist_n(data, 50000, 0) is None
-
-
-# Claim: on macOS the live listener lookup reports this process's UID for a
-# loopback listener it owns, also after a probe connection to it has closed,
-# and reports nothing for a port without a listener.
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS pcblist_n")
-def test_darwin_listener_uid_survives_a_closed_probe() -> None:
-    with socket.socket() as srv:
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-        probe = socket.create_connection(("127.0.0.1", port))
-        conn, _ = srv.accept()
-        conn.close()
-        probe.close()
-        assert gateway_connect._darwin_lookup_listener_uid(port) == os.getuid()
-    assert gateway_connect._darwin_lookup_listener_uid(port) is None
-
-
-
-# Claim: on macOS the listener and connection lookups find the sockets of
-# another process of the current user, which pcblist_n hides on recent macOS;
-# a port nobody listens on stays unknown.
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc")
-def test_darwin_lookups_find_another_process_of_the_current_user() -> None:
-    import subprocess
-
-    server = subprocess.Popen(
-        [sys.executable, "-c",
-         "import socket,time\n"
-         "s=socket.socket();s.bind(('127.0.0.1',0));s.listen(4)\n"
-         "print(s.getsockname()[1],flush=True)\n"
-         "c,_=s.accept();time.sleep(30)"],
-        stdout=subprocess.PIPE, text=True,
-    )
-    try:
-        assert server.stdout is not None
-        port = int(server.stdout.readline())
-        assert gateway_connect._darwin_lookup_listener_uid(port) == os.geteuid()
-        with socket.create_connection(("127.0.0.1", port)) as client:
-            client_port = client.getsockname()[1]
-            deadline = time.monotonic() + 5
-            uid = None
-            while uid is None and time.monotonic() < deadline:
-                uid = gateway_connect._darwin_lookup_peer_uid(port, client_port)
-                time.sleep(0.02)
-            assert uid == os.geteuid()
-    finally:
-        server.kill()
-        server.wait(timeout=10)
-    with socket.socket() as unused:
-        unused.bind(("127.0.0.1", 0))
-        free_port = unused.getsockname()[1]
-    assert gateway_connect._darwin_lookup_listener_uid(free_port) is None
-
-# Claim: on macOS the listener mode of the process-tree check accepts the
-# engine process that owns the loopback listener and refuses another process.
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc")
-def test_darwin_tree_check_finds_the_listener_owner() -> None:
-    import subprocess
-
-    owner = subprocess.Popen(
-        [sys.executable, "-c",
-         "import socket,sys,time\n"
-         "s=socket.socket();s.bind(('127.0.0.1',0));s.listen(1)\n"
-         "print(s.getsockname()[1],flush=True);time.sleep(30)"],
-        stdout=subprocess.PIPE, text=True,
-    )
-    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    try:
-        assert owner.stdout is not None
-        port = int(owner.stdout.readline())
-        uid = os.getuid()
-        assert gateway_connect._darwin_verify_child_tree_peer(port, 0, owner.pid, uid, listener=True)
-        assert not gateway_connect._darwin_verify_child_tree_peer(port, 0, other.pid, uid, listener=True)
-        # Control: the connection mode does not mistake the listener for a connection.
-        assert not gateway_connect._darwin_verify_child_tree_peer(port, 0, owner.pid, uid)
-    finally:
-        for child in (owner, other):
-            child.kill()
-            child.wait(timeout=10)
-
 def _fake_sysctl(data_versions: list[bytes], fail_with: list[int]) -> tuple[Callable[[Any, Any], tuple[int, int]], list[str]]:
     log: list[str] = []
     state = {"version": 0, "fills": 0}
@@ -1171,7 +1069,6 @@ class _FakeLibproc:
         self.proc_listchildpids = _FakeFn(self._listchildpids)
         self.proc_pidinfo = _FakeFn(lambda *a: 0)
         self.proc_pidfdinfo = _FakeFn(lambda *a: 0)
-        self.proc_listpids = _FakeFn(lambda *a: 0)
 
     def _listchildpids(self, pid: int, buf: Any, size: int) -> int:
         kids = self._children.get(pid, [])
@@ -1207,39 +1104,6 @@ def test_fix08_proc_listchildpids_overreport_bounded_and_argtypes_declared() -> 
     assert lib.proc_listchildpids.restype is ctypes.c_int
     assert lib.proc_pidinfo.argtypes[2] is ctypes.c_uint64
     assert lib.proc_pidfdinfo.restype is ctypes.c_int
-    assert lib.proc_listpids.argtypes == [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
-    assert lib.proc_listpids.restype is ctypes.c_int
-
-
-class _FakeListpids:
-    """proc_listpids returns a BYTE count for both the sizing and the fill call."""
-
-    def __init__(self, pids: list[int], *, overreport_bytes: int = 0) -> None:
-        self.pids = pids
-        self.overreport_bytes = overreport_bytes
-        self.calls: list[tuple[int, int, int]] = []
-        self.proc_listpids = _FakeFn(self._listpids)
-
-    def _listpids(self, kind: int, info: int, buf: Any, size: int) -> int:
-        self.calls.append((kind, info, size))
-        if buf is None:
-            return 4 * len(self.pids)
-        for i, pid in enumerate(self.pids[: size // 4]):
-            buf[i] = pid
-        return 4 * len(self.pids) + self.overreport_bytes
-
-
-# Claim: the current-user PID listing reads proc_listpids as a byte count,
-# filters by the effective UID, skips empty slots and stays inside the buffer
-# when the kernel over-reports.
-def test_current_uid_pids_reads_a_byte_count_and_skips_empty_slots(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The listing itself is macOS-only; a fixed effective UID lets the parsing run on every host.
-    monkeypatch.setattr(gateway_connect.os, "geteuid", lambda: 501, raising=False)
-    lib = _FakeListpids([0, 41, 42, 0, 43], overreport_bytes=4096)
-    assert gateway_connect._darwin_current_uid_pids(lib) == [41, 42, 43]
-    sizing, fill = lib.calls
-    assert sizing == (gateway_connect._PROC_UID_ONLY, 501, 0)
-    assert fill[2] == 4 * (5 + 64)
 
 
 # ---------------------------------------------------------------------------

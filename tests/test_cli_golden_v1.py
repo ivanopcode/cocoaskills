@@ -543,19 +543,10 @@ def test_cli_v1_golden_byte_identical(
             b"options:\n"
             b"  -h, --help     show this help message and exit\n"
         )
-        # The choices list with ",set" fills the 80-column usage line. argparse
-        # in Python 3.12 and older wraps the trailing "..." onto its own line;
-        # 3.13 keeps it beside the choices.
-        usage_choices = (
-            b"                   {init,add,install,update,status,remove,set,trust,resolve}\n"
-            b"                   ...\n\n"
-            if sys.version_info < (3, 13)
-            else b"                   {init,add,install,update,status,remove,set,trust,resolve} ...\n\n"
-        )
         new = (
             b"usage: csk project [-h]\n"
-            + usage_choices
-            + b"positional arguments:\n"
+            b"                   {init,add,install,update,status,remove,set,trust,resolve} ...\n\n"
+            b"positional arguments:\n"
             b"  {init,add,install,update,status,remove,set,trust,resolve}\n"
             b"    init                Create project Skillfile.json and local Git exclude\n"
             b"                        block.\n"

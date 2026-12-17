@@ -13,8 +13,11 @@ Implements the six-stage request/response security pipeline:
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 import contextlib
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import errno
 import hmac
@@ -23,14 +26,16 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import stat
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+import struct
+import sys
+from typing import Any, Literal, Protocol, runtime_checkable
 import urllib.parse
 
-if TYPE_CHECKING:
-    import h11
-    import httpx
+import h11
+import httpx
 
 from . import gateway_auth, gateway_config, gateway_keychain
 
@@ -49,11 +54,21 @@ DEFAULT_REQUEST_HEADER_TIMEOUT = 15.0
 DEFAULT_REQUEST_BODY_IDLE_TIMEOUT = 60.0
 DEFAULT_EPOCH_POLL_INTERVAL = 0.25
 
+ProxyAuthMode = Literal["oauth_device", "static_secret", "none"]
+SwapMode = Literal["passthrough", "brokered_placeholder"]
+UpstreamTransportMode = Literal["uds", "loopback_http"]
+
+PLACEHOLDER_PREFIX = "csk-ph-"
 _ALLOWED_METHODS: frozenset[bytes] = frozenset({b"GET", b"HEAD", b"POST"})
-# Client-held provider credentials forwarded verbatim on :p1 (corporate credentials
-# travel in the configured inject header, which never collides with these names).
+# Client-held provider credentials forwarded verbatim on :p1 in passthrough mode
+# (corporate credentials travel in the configured inject header, which never collides with these names).
 CLIENT_PROVIDER_AUTH_HEADERS: frozenset[bytes] = frozenset(
     {b"authorization", b"x-api-key", b"chatgpt-account-id"}
+)
+# Native vendor auth headers unconditionally stripped in brokered_placeholder mode
+# BEFORE injecting ONLY the real credential bound to the exact matched provider prefix.
+BROKERED_STRIP_AUTH_HEADERS: frozenset[bytes] = frozenset(
+    {b"authorization", b"x-api-key", b"chatgpt-account-id", b"x-goog-api-key"}
 )
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _FIXED_HOP_BY_HOP_HEADERS: frozenset[bytes] = frozenset(
@@ -86,6 +101,10 @@ _SUPPORTED_HTTP_VERSION = b"HTTP/1.1"
 _TRANSIENT_EPOCH_ERRNOS: frozenset[int] = frozenset(
     {errno.EAGAIN, errno.EINTR, errno.EBUSY, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)}
 )
+_REQUEST_ROUTE_CONTEXT: ContextVar[tuple[str | None, str | None]] = ContextVar(
+    "_csk_gateway_proxy_route_context",
+    default=(None, None),
+)
 
 
 # Shared no-op cookie storage (upstream ``Set-Cookie`` is never stored or replayed).
@@ -107,7 +126,6 @@ def build_upstream_async_client(
     - ``https://`` upstream proxies keep the gateway ``ssl_context`` (truststore +
       ``ca_bundle_path``) for the proxy TLS handshake as well.
     """
-    import httpx
     if transport is not None:
         return httpx.AsyncClient(
             trust_env=False,
@@ -412,16 +430,38 @@ class StaticTokenProvider:
         epoch_file: Path | None = None,
         initial_epoch: int | None = None,
         allow_empty: bool = False,
+        prefix_secrets: Mapping[str, str] | None = None,
     ) -> None:
         self._token = token
         self._epoch_file = epoch_file
         self._initial_epoch = initial_epoch
         self._allow_empty = allow_empty
+        self._prefix_secrets: dict[str, str] = (
+            {_normalize_prefix(k): str(v) for k, v in prefix_secrets.items()}
+            if prefix_secrets
+            else {}
+        )
         self._revoked = False
         self._callbacks: list[Callable[[], Any]] = []
 
     def set_token(self, token: str) -> None:
         self._token = token
+
+    def set_prefix_secret(self, prefix: str, secret: str) -> None:
+        self._prefix_secrets[_normalize_prefix(prefix)] = secret
+
+    def get_all_active_secrets(self) -> tuple[str, ...]:
+        seen: set[str] = set()
+        out: list[str] = []
+        if self._token and self._token not in seen:
+            seen.add(self._token)
+            out.append(self._token)
+        for prefix in sorted(self._prefix_secrets):
+            val = self._prefix_secrets[prefix]
+            if val and val not in seen:
+                seen.add(val)
+                out.append(val)
+        return tuple(out)
 
     def register_revocation_callback(self, callback: Callable[[], Any]) -> None:
         if callback not in self._callbacks:
@@ -463,9 +503,18 @@ class StaticTokenProvider:
             return True
         return False
 
-    async def get_access_token(self) -> str:
+    async def get_secret_for_prefix(self, provider_prefix: str | None = None) -> str:
+        return await self.get_access_token(provider_prefix=provider_prefix)
+
+    async def get_access_token(self, *, provider_prefix: str | None = None) -> str:
         if self.is_revoked():
             raise GatewayRevokedError("gateway_session_revoked")
+        if provider_prefix is not None:
+            norm = _normalize_prefix(provider_prefix)
+            if norm in self._prefix_secrets:
+                val = self._prefix_secrets[norm]
+                if val:
+                    return val
         if not self._token and not self._allow_empty:
             raise GatewayTokenUnavailableError("gateway_token_unavailable")
         return self._token
@@ -483,7 +532,11 @@ class CallableTokenProvider:
         self._getter = getter
         self._revoked_checker = revoked_checker
         self._revoked = False
+        self._last_token = ""
         self._callbacks: list[Callable[[], Any]] = []
+
+    def get_all_active_secrets(self) -> tuple[str, ...]:
+        return (self._last_token,) if self._last_token else ()
 
     def register_revocation_callback(self, callback: Callable[[], Any]) -> None:
         if callback not in self._callbacks:
@@ -495,6 +548,7 @@ class CallableTokenProvider:
 
     def revoke(self) -> None:
         self._revoked = True
+        self._last_token = ""
         for cb in list(self._callbacks):
             with contextlib.suppress(Exception):
                 cb()
@@ -516,7 +570,17 @@ class CallableTokenProvider:
             raise GatewayRevokedError("gateway_session_revoked")
         if not token:
             raise GatewayTokenUnavailableError("gateway_token_unavailable")
+        self._last_token = token
         return token
+
+
+class _ByteRedactor(Protocol):
+    @property
+    def holdback_len(self) -> int: ...
+    def feed(self, chunk: bytes) -> bytes: ...
+    def finalize(self) -> bytes: ...
+    def reset(self) -> None: ...
+    def redact_bytes(self, data: bytes) -> bytes: ...
 
 
 class StreamingKMPRedactor:
@@ -629,6 +693,282 @@ class StreamingKMPRedactor:
         head = clone.feed(data)
         tail = clone.finalize()
         return head + tail
+
+
+_PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+
+
+def expand_secret_variants(secret_values: Iterable[str | bytes]) -> tuple[bytes, ...]:
+    """Expand raw secret values into all byte forms redacted simultaneously.
+
+    For each non-empty secret, emits:
+      - raw UTF-8 bytes;
+      - bearer-stripped token bytes if prefixed with ``Bearer `` (case-insensitive);
+      - URL-encoded forms (``quote(..., safe="")``, ``quote_plus``, and lowercase hex);
+      - base64 and URL-safe base64 encodings.
+    """
+    seen: set[bytes] = set()
+    ordered: list[bytes] = []
+
+    def _add(item: bytes) -> None:
+        if item and item not in seen:
+            seen.add(item)
+            ordered.append(item)
+
+    def _add_all_encodings(raw: bytes, text: str | None) -> None:
+        _add(raw)
+        if text is not None:
+            q_strict = urllib.parse.quote(text, safe="")
+            _add(q_strict.encode("ascii"))
+            q_strict_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_strict)
+            _add(q_strict_lower.encode("ascii"))
+            q_plus = urllib.parse.quote_plus(text)
+            _add(q_plus.encode("ascii"))
+            q_plus_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_plus)
+            _add(q_plus_lower.encode("ascii"))
+        else:
+            q_bytes = urllib.parse.quote_from_bytes(raw, safe=b"")
+            _add(q_bytes.encode("ascii"))
+            q_bytes_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_bytes)
+            _add(q_bytes_lower.encode("ascii"))
+        _add(base64.b64encode(raw))
+        _add(base64.urlsafe_b64encode(raw))
+
+    for secret in secret_values:
+        if isinstance(secret, str):
+            if not secret:
+                continue
+            raw = secret.encode("utf-8")
+            _add_all_encodings(raw, secret)
+            if len(secret) > 7 and secret[:7].lower() == "bearer ":
+                stripped = secret[7:]
+                if stripped:
+                    _add_all_encodings(stripped.encode("utf-8"), stripped)
+        else:
+            raw = bytes(secret)
+            if not raw:
+                continue
+            try:
+                decoded: str | None = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = None
+            _add_all_encodings(raw, decoded)
+            if len(raw) > 7 and raw[:7].lower() == b"bearer ":
+                stripped_raw = raw[7:]
+                if stripped_raw:
+                    try:
+                        stripped_dec: str | None = stripped_raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        stripped_dec = None
+                    _add_all_encodings(stripped_raw, stripped_dec)
+    return tuple(ordered)
+
+
+class MultiSecretStreamingRedactor:
+    """Multi-pattern streaming failure-automaton (Aho-Corasick / multi-KMP) redactor.
+
+    Redacts every secret needle simultaneously across arbitrary response chunk
+    boundaries with mathematically bounded holdback:
+
+        ``0 <= holdback_len <= max(len(needle) for needle in needles) - 1``
+
+    Non-matching bytes are emitted immediately without waiting for subsequent chunks.
+    """
+
+    def __init__(
+        self,
+        needles: Iterable[bytes | str],
+        *,
+        replacement: bytes = b"[REDACTED]",
+    ) -> None:
+        deduped: list[bytes] = []
+        seen: set[bytes] = set()
+        for item in needles:
+            raw = item.encode("utf-8") if isinstance(item, str) else bytes(item)
+            if raw and raw not in seen:
+                seen.add(raw)
+                deduped.append(raw)
+        if not deduped:
+            raise ValueError("redactor requires at least one non-empty secret needle")
+
+        self._needles: tuple[bytes, ...] = tuple(deduped)
+        self._max_needle_len: int = max(len(n) for n in deduped)
+        self._replacement: bytes = replacement
+
+        # Build Aho-Corasick trie + failure links + longest match length at each state.
+        transitions: list[dict[int, int]] = [{}]
+        depths: list[int] = [0]
+        match_lens: list[int] = [0]
+
+        for needle in deduped:
+            state = 0
+            for byte_val in needle:
+                nxt = transitions[state].get(byte_val)
+                if nxt is None:
+                    nxt = len(transitions)
+                    transitions[state][byte_val] = nxt
+                    transitions.append({})
+                    depths.append(depths[state] + 1)
+                    match_lens.append(0)
+                state = nxt
+            if len(needle) > match_lens[state]:
+                match_lens[state] = len(needle)
+
+        fail: list[int] = [0] * len(transitions)
+        queue: deque[int] = deque()
+        for nxt in transitions[0].values():
+            fail[nxt] = 0
+            queue.append(nxt)
+
+        while queue:
+            u = queue.popleft()
+            for byte_val, v in transitions[u].items():
+                queue.append(v)
+                f = fail[u]
+                while f != 0 and byte_val not in transitions[f]:
+                    f = fail[f]
+                fail[v] = transitions[f].get(byte_val, 0)
+                if match_lens[fail[v]] > match_lens[v]:
+                    match_lens[v] = match_lens[fail[v]]
+
+        self._transitions: tuple[dict[int, int], ...] = tuple(transitions)
+        self._fail: tuple[int, ...] = tuple(fail)
+        self._depths: tuple[int, ...] = tuple(depths)
+        self._match_lens: tuple[int, ...] = tuple(match_lens)
+        first_bytes = bytes(sorted(transitions[0].keys()))
+        self._single_first_byte: bytes | None = first_bytes if len(first_bytes) == 1 else None
+        self._first_byte_re: re.Pattern[bytes] | None = (
+            None
+            if self._single_first_byte is not None
+            else re.compile(b"[" + re.escape(first_bytes) + b"]")
+        )
+        self._state: int = 0
+        self._pending: bytearray = bytearray()
+
+    @classmethod
+    def from_secrets(
+        cls,
+        secret_values: Iterable[str | bytes],
+        *,
+        replacement: bytes = b"[REDACTED]",
+        expand_variants: bool = True,
+    ) -> MultiSecretStreamingRedactor | None:
+        """Build a redactor for all provided secrets (expanding variants when requested)."""
+        if expand_variants:
+            needles = expand_secret_variants(secret_values)
+        else:
+            needles = tuple(
+                s.encode("utf-8") if isinstance(s, str) else bytes(s)
+                for s in secret_values
+                if s
+            )
+        if not needles:
+            return None
+        return cls(needles, replacement=replacement)
+
+    @property
+    def max_needle_len(self) -> int:
+        return self._max_needle_len
+
+    @property
+    def needle_count(self) -> int:
+        return len(self._needles)
+
+    @property
+    def holdback_len(self) -> int:
+        """Current number of held-back bytes (strictly <= max_needle_len - 1)."""
+        return len(self._pending)
+
+    def _run_chunk(
+        self,
+        chunk: bytes,
+        state: int,
+        pending: bytearray,
+    ) -> tuple[bytes, int]:
+        if not chunk:
+            return b"", state
+        transitions = self._transitions
+        fail = self._fail
+        depths = self._depths
+        match_lens = self._match_lens
+        replacement = self._replacement
+        single_first = self._single_first_byte
+        first_re = self._first_byte_re
+        out = bytearray()
+
+        pos = 0
+        chunk_len = len(chunk)
+        while pos < chunk_len:
+            if state == 0:
+                if single_first is not None:
+                    idx = chunk.find(single_first, pos)
+                else:
+                    assert first_re is not None
+                    m = first_re.search(chunk, pos)
+                    idx = m.start() if m is not None else -1
+                if idx == -1:
+                    out.extend(chunk[pos:])
+                    break
+                if idx > pos:
+                    out.extend(chunk[pos:idx])
+                pos = idx
+
+            b = chunk[pos]
+            pos += 1
+            while state != 0 and b not in transitions[state]:
+                next_state = fail[state]
+                drop = len(pending) - depths[next_state]
+                if drop > 0:
+                    out.extend(pending[:drop])
+                    del pending[:drop]
+                state = next_state
+
+            nxt = transitions[state].get(b)
+            if nxt is not None:
+                state = nxt
+                pending.append(b)
+                mlen = match_lens[state]
+                if mlen > 0:
+                    safe_prefix = len(pending) - mlen
+                    if safe_prefix > 0:
+                        out.extend(pending[:safe_prefix])
+                    out.extend(replacement)
+                    pending.clear()
+                    state = 0
+            else:
+                out.append(b)
+
+        return bytes(out), state
+
+    def feed(self, chunk: bytes) -> bytes:
+        """Process ``chunk`` and emit all bytes guaranteed not to complete a match."""
+        emitted, self._state = self._run_chunk(chunk, self._state, self._pending)
+        return emitted
+
+    def finalize(self) -> bytes:
+        """Flush any remaining held-back partial prefix bytes on clean EOF and reset."""
+        if not self._pending:
+            self._state = 0
+            return b""
+        tail = bytes(self._pending)
+        self._pending.clear()
+        self._state = 0
+        return tail
+
+    def reset(self) -> None:
+        """Discard any held-back partial match (e.g. on aborted/revoked stream)."""
+        self._pending.clear()
+        self._state = 0
+
+    def redact_bytes(self, data: bytes) -> bytes:
+        """Stateless one-shot redaction of ``data`` without mutating stream state."""
+        if not data:
+            return b""
+        local_pending = bytearray()
+        head, _ = self._run_chunk(data, 0, local_pending)
+        if local_pending:
+            return head + bytes(local_pending)
+        return head
 
 
 def build_ssl_context(*, ca_bundle_path: str | Path | None = None) -> ssl.SSLContext:
@@ -851,17 +1191,129 @@ def prescan_raw_request_headers(
         raise GatewayProxyError("gateway_cl_te_conflict", status=400)
 
 
+def _default_wire_header_for_prefix(
+    prefix: str,
+    *,
+    provider_name: str | None = None,
+    auth_inject_header: str = DEFAULT_AUTH_INJECT_HEADER,
+) -> str:
+    """Choose the default expected wire auth header for a provider route in brokered_placeholder mode."""
+    name = (provider_name or "").strip().lower()
+    if name == "anthropic":
+        return "x-api-key"
+    if name in ("gemini", "google"):
+        return "x-goog-api-key"
+    if name in ("openai", "openrouter"):
+        return "authorization"
+    norm = _normalize_prefix(prefix).lower()
+    segments = [seg for seg in norm.split("/") if seg]
+    if "anthropic" in segments:
+        return "x-api-key"
+    if "gemini" in segments or "google" in segments:
+        return "x-goog-api-key"
+    if "openai" in segments or "openrouter" in segments:
+        return "authorization"
+    inject_lower = auth_inject_header.lower()
+    if inject_lower in {"authorization", "x-api-key", "x-goog-api-key"}:
+        return inject_lower
+    return "authorization"
+
+
+def mint_brokered_placeholder() -> str:
+    """Mint a fresh 256-bit CSPRNG brokered placeholder (``csk-ph-<64hex>``)."""
+    return f"{PLACEHOLDER_PREFIX}{secrets.token_hex(32)}"
+
+
+def _verify_uds_peer_uid(writer: asyncio.StreamWriter) -> bool:
+    """Verify same-UID peer ownership on a POSIX AF_UNIX connection (fail closed on mismatch)."""
+    if sys.platform == "win32":
+        return True
+    geteuid = getattr(os, "geteuid", None)
+    if not callable(geteuid):
+        return True
+    expected_uid = int(geteuid())
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return False
+    try:
+        if sys.platform.startswith("linux"):
+            so_peercred = getattr(socket, "SO_PEERCRED", None)
+            if so_peercred is None:
+                return True
+            raw = sock.getsockopt(socket.SOL_SOCKET, int(so_peercred), struct.calcsize("3i"))
+            _, peer_uid, _ = struct.unpack("3i", raw)
+            return int(peer_uid) == expected_uid
+        if sys.platform == "darwin":
+            # SOL_LOCAL (0) / LOCAL_PEERCRED (0x001): struct xucred { u_int cr_version; uid_t cr_uid; ... }
+            raw = sock.getsockopt(0, 0x001, 76)
+            if len(raw) < 8:
+                return False
+            _, peer_uid = struct.unpack("II", raw[:8])
+            return int(peer_uid) == expected_uid
+    except OSError:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class UpstreamOverride:
+    """Explicit next-hop upstream transport override for chained gateways (UDS or loopback HTTP)."""
+
+    transport: UpstreamTransportMode
+    endpoint: str
+    host_header: str = "localhost"
+    cap_header_name: str = DEFAULT_CAPABILITY_HEADER
+    cap_secret: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.transport not in ("uds", "loopback_http"):
+            raise ValueError(f"gateway_config_invalid: unsupported upstream_override transport {self.transport!r}")
+        if not isinstance(self.endpoint, str) or not self.endpoint or any(ord(c) < 0x20 or ord(c) == 0x7F for c in self.endpoint):
+            raise ValueError("gateway_config_invalid: upstream_override.endpoint must be a non-empty string")
+        if self.transport == "loopback_http":
+            parsed = urllib.parse.urlsplit(self.endpoint)
+            if (
+                parsed.scheme != "http"
+                or parsed.hostname not in ("127.0.0.1", "localhost")
+                or parsed.port is None
+                or self.endpoint.endswith("/")
+                or parsed.query
+                or parsed.fragment
+                or parsed.username is not None
+                or parsed.password is not None
+            ):
+                raise ValueError(
+                    "gateway_config_invalid: loopback_http upstream_override.endpoint must be http://127.0.0.1:<port>"
+                )
+        if (
+            not isinstance(self.host_header, str)
+            or not self.host_header
+            or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in self.host_header)
+        ):
+            raise ValueError("gateway_config_invalid: invalid upstream_override.host_header")
+        if not _TCHAR_RE.fullmatch(self.cap_header_name.encode("ascii")):
+            raise ValueError("gateway_config_invalid: invalid upstream_override.cap_header_name")
+        if self.cap_secret is not None:
+            if not isinstance(self.cap_secret, str) or not self.cap_secret or any(
+                ord(c) < 0x20 or ord(c) == 0x7F for c in self.cap_secret
+            ):
+                raise ValueError("gateway_config_invalid: invalid upstream_override.cap_secret")
+
+
 @dataclass(frozen=True)
 class ReverseProxyConfig:
-    """Configuration for a per-session loopback reverse proxy (:p1)."""
+    """Configuration for a per-session or pooled loopback/UDS reverse proxy (:p1)."""
 
-    upstream_base_url: str
+    upstream_base_url: str | None
     provider_prefixes: tuple[str, ...]
     blocked_agent_path_prefixes: tuple[str, ...] = ()
     capability_header: str = DEFAULT_CAPABILITY_HEADER
-    auth_mode: Literal["oauth_device", "none"] = "oauth_device"
+    auth_mode: ProxyAuthMode = "oauth_device"
     auth_inject_header: str = DEFAULT_AUTH_INJECT_HEADER
     auth_inject_prefix: str = DEFAULT_AUTH_INJECT_PREFIX
+    swap_mode: SwapMode = "passthrough"
+    prefix_wire_headers: tuple[tuple[str, str], ...] = ()
+    prefix_inject_headers: tuple[tuple[str, str, str], ...] = ()
     extra_headers: tuple[tuple[str, str], ...] = ()
     captured_proxy: str | None = field(default=None, repr=False)
     ca_bundle_path: str | None = None
@@ -876,16 +1328,27 @@ class ReverseProxyConfig:
     max_header_count: int = DEFAULT_MAX_HEADER_COUNT
     epoch_file: Path | None = None
     epoch_poll_interval: float = DEFAULT_EPOCH_POLL_INTERVAL
+    upstream_override: UpstreamOverride | None = None
+    listen_uds_path: Path | None = None
+    uds_expected_host: str = "localhost"
+    capability_token: str | None = field(default=None, repr=False)
     httpx_transport: httpx.AsyncBaseTransport | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        parsed = urllib.parse.urlsplit(self.upstream_base_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("gateway_config_invalid: upstream_base_url must be http(s) with host")
-        if self.upstream_base_url.endswith("/"):
-            raise ValueError("gateway_config_invalid: upstream_base_url must not have a trailing slash")
-        if parsed.query or parsed.fragment:
-            raise ValueError("gateway_config_invalid: upstream_base_url must not contain query or fragment")
+        if self.upstream_base_url is None and self.upstream_override is None:
+            raise ValueError("gateway_config_invalid: upstream_base_url or upstream_override is required")
+        if self.upstream_base_url is not None:
+            parsed = urllib.parse.urlsplit(self.upstream_base_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError("gateway_config_invalid: upstream_base_url must be http(s) with host")
+            if self.upstream_base_url.endswith("/"):
+                raise ValueError("gateway_config_invalid: upstream_base_url must not have a trailing slash")
+            if parsed.query or parsed.fragment:
+                raise ValueError("gateway_config_invalid: upstream_base_url must not contain query or fragment")
+        if self.auth_mode not in ("oauth_device", "static_secret", "none"):
+            raise ValueError(f"gateway_config_invalid: unsupported auth_mode {self.auth_mode!r}")
+        if self.swap_mode not in ("passthrough", "brokered_placeholder"):
+            raise ValueError(f"gateway_config_invalid: unsupported swap_mode {self.swap_mode!r}")
         if not _TCHAR_RE.fullmatch(self.capability_header.encode("ascii")):
             raise ValueError("gateway_config_invalid: invalid capability_header")
         if not _TCHAR_RE.fullmatch(self.auth_inject_header.encode("ascii")):
@@ -894,6 +1357,25 @@ class ReverseProxyConfig:
             _normalize_prefix(prefix)
         for prefix in self.blocked_agent_path_prefixes:
             _normalize_prefix(prefix)
+        for pfx, hdr in self.prefix_wire_headers:
+            _normalize_prefix(pfx)
+            if not _TCHAR_RE.fullmatch(hdr.encode("ascii")):
+                raise ValueError(f"gateway_config_invalid: invalid prefix_wire_header {hdr!r}")
+        for pfx, inj_hdr, _inj_pfx in self.prefix_inject_headers:
+            _normalize_prefix(pfx)
+            if not _TCHAR_RE.fullmatch(inj_hdr.encode("ascii")):
+                raise ValueError(f"gateway_config_invalid: invalid prefix_inject_header {inj_hdr!r}")
+        if (
+            not isinstance(self.uds_expected_host, str)
+            or not self.uds_expected_host
+            or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in self.uds_expected_host)
+        ):
+            raise ValueError("gateway_config_invalid: invalid uds_expected_host")
+        if self.capability_token is not None:
+            if not isinstance(self.capability_token, str) or not self.capability_token or any(
+                ord(c) < 0x20 or ord(c) == 0x7F for c in self.capability_token
+            ):
+                raise ValueError("gateway_config_invalid: invalid capability_token")
 
     @classmethod
     def from_gateway_profile(
@@ -904,17 +1386,66 @@ class ReverseProxyConfig:
         epoch_file: Path | None = None,
         ssl_context: ssl.SSLContext | None = None,
         httpx_transport: httpx.AsyncBaseTransport | None = None,
+        upstream_override: UpstreamOverride | None = None,
+        listen_uds_path: Path | None = None,
+        swap_mode: SwapMode | None = None,
+        prefix_wire_headers: Mapping[str, str] | None = None,
+        prefix_inject_headers: Mapping[str, tuple[str, str]] | None = None,
+        capability_token: str | None = None,
     ) -> ReverseProxyConfig:
         """Build a ReverseProxyConfig directly from a validated GatewayProfile."""
         effective_proxy = captured_proxy if captured_proxy is not None else profile.upstream_proxy
+        raw_auth_mode = str(profile.auth.mode)
+        auth_mode_lit: ProxyAuthMode = (
+            "static_secret"
+            if raw_auth_mode == "static_secret"
+            else ("none" if raw_auth_mode == "none" else "oauth_device")
+        )
+        raw_swap_mode = str(swap_mode if swap_mode is not None else profile.auth.swap_mode)
+        swap_mode_lit: SwapMode = (
+            "brokered_placeholder" if raw_swap_mode == "brokered_placeholder" else "passthrough"
+        )
+        wire_map: dict[str, str] = {}
+        inj_map: dict[str, tuple[str, str]] = {}
+        for prov_name, pfx in profile.provider_prefixes.items():
+            norm_pfx = _normalize_prefix(pfx)
+            eff_hdr, eff_pfx = profile.auth.effective_header_for_prefix(
+                norm_pfx,
+                provider_key=prov_name,
+            )
+            inj_map[norm_pfx] = (eff_hdr, eff_pfx)
+            wire_map[norm_pfx] = _default_wire_header_for_prefix(
+                norm_pfx,
+                provider_name=prov_name,
+                auth_inject_header=eff_hdr,
+            )
+        for cfg_pfx in profile.auth.prefix_headers:
+            if cfg_pfx.startswith("/"):
+                norm_pfx = _normalize_prefix(cfg_pfx)
+                eff_hdr, eff_pfx = profile.auth.effective_header_for_prefix(norm_pfx)
+                inj_map.setdefault(norm_pfx, (eff_hdr, eff_pfx))
+                wire_map.setdefault(
+                    norm_pfx,
+                    _default_wire_header_for_prefix(norm_pfx, auth_inject_header=eff_hdr),
+                )
+        if prefix_wire_headers is not None:
+            for pfx, hdr in prefix_wire_headers.items():
+                wire_map[_normalize_prefix(pfx)] = hdr.lower()
+        if prefix_inject_headers is not None:
+            for pfx, (hdr, pfx_val) in prefix_inject_headers.items():
+                inj_map[_normalize_prefix(pfx)] = (hdr, pfx_val)
+        inj_tuples = tuple((pfx, hdr, pfx_val) for pfx, (hdr, pfx_val) in sorted(inj_map.items()))
         return cls(
             upstream_base_url=profile.url,
             provider_prefixes=tuple(profile.provider_prefixes.values()),
             blocked_agent_path_prefixes=profile.blocked_agent_path_prefixes,
             capability_header=profile.capability_header,
-            auth_mode=profile.auth.mode,
+            auth_mode=auth_mode_lit,
             auth_inject_header=profile.auth.inject_header,
             auth_inject_prefix=profile.auth.inject_prefix,
+            swap_mode=swap_mode_lit,
+            prefix_wire_headers=tuple(sorted(wire_map.items())),
+            prefix_inject_headers=inj_tuples,
             extra_headers=tuple(sorted(profile.extra_headers.items())),
             captured_proxy=effective_proxy,
             ca_bundle_path=profile.ca_bundle_path,
@@ -922,6 +1453,9 @@ class ReverseProxyConfig:
             stream_idle_timeout=profile.stream_idle_timeout_seconds,
             max_header_bytes=profile.max_header_bytes,
             epoch_file=epoch_file,
+            upstream_override=upstream_override,
+            listen_uds_path=listen_uds_path,
+            capability_token=capability_token,
             httpx_transport=httpx_transport,
         )
 
@@ -929,35 +1463,78 @@ class ReverseProxyConfig:
     def from_mapping(
         cls,
         *,
-        upstream_base_url: str,
+        upstream_base_url: str | None,
         provider_prefixes: Iterable[str],
         blocked_agent_path_prefixes: Iterable[str] = (),
         capability_header: str = DEFAULT_CAPABILITY_HEADER,
+        auth_mode: ProxyAuthMode = "oauth_device",
         auth_inject_header: str = DEFAULT_AUTH_INJECT_HEADER,
         auth_inject_prefix: str = DEFAULT_AUTH_INJECT_PREFIX,
+        swap_mode: SwapMode = "passthrough",
+        prefix_wire_headers: Mapping[str, str] | None = None,
+        prefix_inject_headers: Mapping[str, tuple[str, str]] | None = None,
         extra_headers: Mapping[str, str] | None = None,
         captured_proxy: str | None = None,
         ca_bundle_path: str | None = None,
         ssl_context: ssl.SSLContext | None = None,
         stream_idle_timeout: float = DEFAULT_STREAM_IDLE_TIMEOUT,
         epoch_file: Path | None = None,
+        upstream_override: UpstreamOverride | None = None,
+        listen_uds_path: Path | None = None,
+        capability_token: str | None = None,
         httpx_transport: httpx.AsyncBaseTransport | None = None,
     ) -> ReverseProxyConfig:
+        wire_tuples = (
+            tuple((_normalize_prefix(str(k)), str(v).lower()) for k, v in sorted(prefix_wire_headers.items()))
+            if prefix_wire_headers
+            else ()
+        )
+        inj_tuples = (
+            tuple(
+                (_normalize_prefix(str(k)), str(v[0]), str(v[1]))
+                for k, v in sorted(prefix_inject_headers.items())
+            )
+            if prefix_inject_headers
+            else ()
+        )
         return cls(
             upstream_base_url=upstream_base_url,
             provider_prefixes=tuple(provider_prefixes),
             blocked_agent_path_prefixes=tuple(blocked_agent_path_prefixes),
             capability_header=capability_header,
+            auth_mode=auth_mode,
             auth_inject_header=auth_inject_header,
             auth_inject_prefix=auth_inject_prefix,
+            swap_mode=swap_mode,
+            prefix_wire_headers=wire_tuples,
+            prefix_inject_headers=inj_tuples,
             extra_headers=tuple((str(k), str(v)) for k, v in (extra_headers or {}).items()),
             captured_proxy=captured_proxy,
             ca_bundle_path=ca_bundle_path,
             ssl_context=ssl_context,
             stream_idle_timeout=stream_idle_timeout,
             epoch_file=epoch_file,
+            upstream_override=upstream_override,
+            listen_uds_path=listen_uds_path,
+            capability_token=capability_token,
             httpx_transport=httpx_transport,
         )
+
+
+@dataclass
+class SessionCapEntry:
+    """Per-session capability and prefix-bound brokered placeholder registration."""
+
+    session_id: str
+    cap: str = field(repr=False)
+    placeholders: dict[str, str] = field(default_factory=dict, repr=False)
+    expected_wire_headers: dict[str, str] = field(default_factory=dict)
+    revoked_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    active_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False, compare=False)
+
+    @property
+    def cap_bytes(self) -> bytes:
+        return self.cap.encode("ascii")
 
 
 def _format_error_response(
@@ -991,7 +1568,7 @@ def _format_error_response(
 
 
 class ReverseProxyServer:
-    """Per-session loopback reverse-proxy bound to 127.0.0.1:0."""
+    """Per-session or multi-session loopback (+ optional UDS) reverse-proxy (:p1)."""
 
     def __init__(
         self,
@@ -1000,19 +1577,49 @@ class ReverseProxyServer:
     ) -> None:
         self._config = config
         self._token_provider = token_provider
-        self._capability = secrets.token_hex(32)
-        self._cap_bytes = self._capability.encode("ascii")
         self._cap_header_lower = config.capability_header.lower().encode("ascii")
         self._auth_header_lower = config.auth_inject_header.lower().encode("ascii")
         self._extra_header_names_lower: frozenset[bytes] = frozenset(
             k.lower().encode("ascii") for k, _ in config.extra_headers
         )
+        self._normalized_prefixes: tuple[str, ...] = tuple(
+            _normalize_prefix(p) for p in config.provider_prefixes
+        )
+        self._configured_wire_headers: dict[str, str] = {
+            _normalize_prefix(p): h.lower() for p, h in config.prefix_wire_headers
+        }
+        self._configured_inject_headers: dict[str, tuple[str, str]] = {
+            _normalize_prefix(p): (h, pfx) for p, h, pfx in config.prefix_inject_headers
+        }
 
-        parsed = urllib.parse.urlsplit(config.upstream_base_url)
-        self._upstream_origin = f"{parsed.scheme}://{parsed.netloc}"
-        self._upstream_base_path = parsed.path.rstrip("/")
+        if config.upstream_override is not None:
+            override = config.upstream_override
+            if override.transport == "uds":
+                self._upstream_origin = f"http://{override.host_header}"
+                self._upstream_base_path = ""
+            else:
+                parsed = urllib.parse.urlsplit(override.endpoint)
+                self._upstream_origin = f"{parsed.scheme}://{parsed.netloc}"
+                self._upstream_base_path = parsed.path.rstrip("/")
+        else:
+            assert config.upstream_base_url is not None
+            parsed = urllib.parse.urlsplit(config.upstream_base_url)
+            self._upstream_origin = f"{parsed.scheme}://{parsed.netloc}"
+            self._upstream_base_path = parsed.path.rstrip("/")
+
+        self._sessions: dict[str, SessionCapEntry] = {}
+        default_entry = self.register_session(
+            "default",
+            cap=config.capability_token,
+        )
+        self._default_session_id = default_entry.session_id
+        self._capability = default_entry.cap
+        self._cap_bytes = default_entry.cap_bytes
 
         self._server: asyncio.AbstractServer | None = None
+        self._uds_server: asyncio.AbstractServer | None = None
+        self._uds_path: Path | None = config.listen_uds_path
+        self._expected_uds_host_bytes: bytes = config.uds_expected_host.encode("ascii")
         self._client: httpx.AsyncClient | None = None
         self._port: int = 0
         self._expected_host_bytes: bytes = b""
@@ -1025,6 +1632,87 @@ class ReverseProxyServer:
         self._unsubscribe_revocation: Callable[[], None] | None = None
         self._closed = False
 
+    def _effective_route_prefixes(self) -> tuple[str, ...]:
+        if self._normalized_prefixes:
+            return self._normalized_prefixes
+        if self._config.swap_mode == "brokered_placeholder":
+            return ("/",)
+        return ()
+
+    def _mint_session_placeholders(
+        self,
+        *,
+        prefix_wire_headers: Mapping[str, str] | None = None,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        if self._config.swap_mode != "brokered_placeholder":
+            return {}, {}
+        overrides = (
+            {_normalize_prefix(k): v.lower() for k, v in prefix_wire_headers.items()}
+            if prefix_wire_headers
+            else {}
+        )
+        placeholders: dict[str, str] = {}
+        wire_headers: dict[str, str] = {}
+        for prefix in self._effective_route_prefixes():
+            wire_hdr = (
+                overrides.get(prefix)
+                or self._configured_wire_headers.get(prefix)
+                or _default_wire_header_for_prefix(
+                    prefix,
+                    auth_inject_header=self._config.auth_inject_header,
+                )
+            )
+            placeholders[prefix] = mint_brokered_placeholder()
+            wire_headers[prefix] = wire_hdr
+        return placeholders, wire_headers
+
+    def register_session(
+        self,
+        session_id: str,
+        *,
+        cap: str | None = None,
+        prefix_wire_headers: Mapping[str, str] | None = None,
+    ) -> SessionCapEntry:
+        """Register a session capability (and distinct prefix-bound placeholders if enabled)."""
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id must be a non-empty string")
+        cap_val = cap if cap is not None else secrets.token_hex(32)
+        placeholders, wire_headers = self._mint_session_placeholders(
+            prefix_wire_headers=prefix_wire_headers,
+        )
+        entry = SessionCapEntry(
+            session_id=session_id,
+            cap=cap_val,
+            placeholders=placeholders,
+            expected_wire_headers=wire_headers,
+        )
+        self._sessions[session_id] = entry
+        return entry
+
+    def revoke_session(self, session_id: str) -> bool:
+        """Revoke one session capability and cancel only its in-flight streams."""
+        entry = self._sessions.pop(session_id, None)
+        if entry is None:
+            return False
+        if not entry.revoked_event.is_set():
+            entry.revoked_event.set()
+        for task in list(entry.active_tasks):
+            if not task.done():
+                task.cancel()
+        return True
+
+    def revoke_all_sessions(self) -> int:
+        """Revoke all registered session capabilities and abort all their streams."""
+        entries = list(self._sessions.values())
+        self._sessions.clear()
+        for entry in entries:
+            if not entry.revoked_event.is_set():
+                entry.revoked_event.set()
+            for task in list(entry.active_tasks):
+                if not task.done():
+                    task.cancel()
+        return len(entries)
+
     @property
     def port(self) -> int:
         if self._port <= 0:
@@ -1036,6 +1724,10 @@ class ReverseProxyServer:
         return f"http://127.0.0.1:{self.port}"
 
     @property
+    def uds_path(self) -> Path | None:
+        return self._uds_path if self._uds_server is not None else None
+
+    @property
     def capability(self) -> str:
         return self._capability
 
@@ -1044,19 +1736,38 @@ class ReverseProxyServer:
         return self._config.capability_header
 
     @property
+    def swap_mode(self) -> SwapMode:
+        return self._config.swap_mode
+
+    @property
+    def placeholders(self) -> dict[str, str]:
+        entry = self._sessions.get(self._default_session_id)
+        return dict(entry.placeholders) if entry is not None else {}
+
+    @property
+    def placeholder_wire_headers(self) -> dict[str, str]:
+        entry = self._sessions.get(self._default_session_id)
+        return dict(entry.expected_wire_headers) if entry is not None else {}
+
+    @property
     def revoked(self) -> bool:
         return self._revoked_event.is_set() or _provider_is_revoked(self._token_provider)
 
     def revoke(self) -> None:
-        """Immediately signal revocation, aborting all in-flight streams."""
+        """Immediately signal server-wide revocation, aborting all in-flight streams."""
         if not self._revoked_event.is_set():
             self._revoked_event.set()
+        for entry in list(self._sessions.values()):
+            if not entry.revoked_event.is_set():
+                entry.revoked_event.set()
+            for task in list(entry.active_tasks):
+                if not task.done():
+                    task.cancel()
         for task in list(self._active_tasks):
             if not task.done():
                 task.cancel()
 
     async def start(self) -> None:
-        import httpx
         if self._server is not None:
             return
         timeout = httpx.Timeout(
@@ -1072,6 +1783,24 @@ class ReverseProxyServer:
                 timeout=timeout,
                 transport=self._config.httpx_transport,
             )
+        elif self._config.upstream_override is not None:
+            override = self._config.upstream_override
+            if override.transport == "uds":
+                if sys.platform == "win32":
+                    raise GatewayProxyError("gateway_uds_unsupported", status=500)
+                uds_transport = httpx.AsyncHTTPTransport(uds=override.endpoint)
+                self._client = build_upstream_async_client(
+                    ssl_context=ssl.create_default_context(),
+                    proxy_url=None,
+                    timeout=timeout,
+                    transport=uds_transport,
+                )
+            else:
+                self._client = build_upstream_async_client(
+                    ssl_context=ssl.create_default_context(),
+                    proxy_url=None,
+                    timeout=timeout,
+                )
         else:
             ssl_ctx = self._config.ssl_context or build_ssl_context(
                 ca_bundle_path=self._config.ca_bundle_path
@@ -1099,10 +1828,42 @@ class ReverseProxyServer:
         self._port = int(sockets[0].getsockname()[1])
         self._expected_host_bytes = f"127.0.0.1:{self._port}".encode("ascii")
 
+        if self._config.listen_uds_path is not None:
+            await self._start_uds_listener(self._config.listen_uds_path)
+
         self._unsubscribe_revocation = _subscribe_revocation(self._token_provider, self.revoke)
 
         if self._config.epoch_file is not None:
             self._epoch_watcher_task = asyncio.create_task(self._watch_epoch_file())
+
+    async def _start_uds_listener(self, uds_path: Path) -> None:
+        if sys.platform == "win32" or not hasattr(socket, "AF_UNIX") or not hasattr(asyncio, "start_unix_server"):
+            await self.stop()
+            raise GatewayProxyError("gateway_uds_unsupported", status=500)
+        gateway_keychain._ensure_private_dir(uds_path.parent, create=True, strict_0700=True)
+        if os.path.lexists(uds_path):
+            st = uds_path.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+                await self.stop()
+                raise GatewayProxyError("gateway_uds_path_unsafe", status=500)
+            uds_path.unlink()
+        af_unix = getattr(socket, "AF_UNIX")
+        uds_sock = socket.socket(af_unix, socket.SOCK_STREAM)
+        try:
+            uds_sock.bind(str(uds_path))
+            os.chmod(uds_path, 0o700)
+            uds_sock.listen(128)
+            uds_sock.setblocking(False)
+            start_unix: Any = getattr(asyncio, "start_unix_server")
+            self._uds_server = await start_unix(self._on_uds_client_connected, sock=uds_sock)
+            self._uds_path = uds_path
+        except BaseException:
+            with contextlib.suppress(OSError):
+                uds_sock.close()
+            with contextlib.suppress(OSError):
+                uds_path.unlink(missing_ok=True)
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         if self._closed:
@@ -1126,6 +1887,17 @@ class ReverseProxyServer:
                 await self._server.wait_closed()
             self._server = None
 
+        if self._uds_server is not None:
+            self._uds_server.close()
+            with contextlib.suppress(Exception):
+                await self._uds_server.wait_closed()
+            self._uds_server = None
+        if self._uds_path is not None:
+            with contextlib.suppress(OSError):
+                if os.path.lexists(self._uds_path) and stat.S_ISSOCK(self._uds_path.lstat().st_mode):
+                    self._uds_path.unlink(missing_ok=True)
+
+        self.revoke_all_sessions()
         for task in list(self._active_tasks):
             if not task.done():
                 task.cancel()
@@ -1191,7 +1963,16 @@ class ReverseProxyServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        task = asyncio.create_task(self._handle_connection(reader, writer))
+        task = asyncio.create_task(self._handle_connection(reader, writer, via_uds=False))
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+
+    def _on_uds_client_connected(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        task = asyncio.create_task(self._handle_connection(reader, writer, via_uds=True))
         self._active_tasks.add(task)
         task.add_done_callback(self._active_tasks.discard)
 
@@ -1269,15 +2050,60 @@ class ReverseProxyServer:
             return None
         return parts[0], parts[1], headers
 
+    def _match_session_capability(self, provided_cap: bytes) -> SessionCapEntry | None:
+        """Constant-time lookup across registered sessions without early short-circuit."""
+        matched: SessionCapEntry | None = None
+        for entry in list(self._sessions.values()):
+            is_match = hmac.compare_digest(provided_cap, entry.cap_bytes)
+            if is_match and matched is None:
+                matched = entry
+        return matched
+
+    def _match_provider_prefix(self, raw_path: str) -> str | None:
+        """Return the longest full-segment matching provider prefix, or None."""
+        routes = self._effective_route_prefixes()
+        best: str | None = None
+        for prefix in routes:
+            if _matches_segment_prefix(raw_path, prefix):
+                if best is None or len(prefix) > len(best):
+                    best = prefix
+        return best
+
+    @staticmethod
+    def _verify_brokered_placeholder(
+        raw_headers: list[tuple[bytes, bytes]],
+        *,
+        expected_wire_header: str,
+        expected_placeholder: str,
+    ) -> None:
+        """Verify exact expected_wire_header carries exact prefix-bound placeholder (constant-time)."""
+        expected_hdr_lower = expected_wire_header.lower().encode("ascii")
+        expected_ph_bytes = expected_placeholder.encode("ascii")
+        matching_vals = [val for name, val in raw_headers if name.lower() == expected_hdr_lower]
+        if len(matching_vals) != 1:
+            raise GatewayProxyError("gateway_placeholder_invalid", status=403)
+        raw_val = matching_vals[0].strip(b" \t")
+        if expected_hdr_lower == b"authorization":
+            parts = raw_val.split(b" ", 1)
+            if len(parts) != 2 or parts[0].lower() != b"bearer":
+                raise GatewayProxyError("gateway_placeholder_invalid", status=403)
+            if not hmac.compare_digest(parts[1], expected_ph_bytes):
+                raise GatewayProxyError("gateway_placeholder_invalid", status=403)
+        else:
+            if not hmac.compare_digest(raw_val, expected_ph_bytes):
+                raise GatewayProxyError("gateway_placeholder_invalid", status=403)
+
     def _validate_stage2_and_stage4(
         self,
         method: bytes,
         target: bytes,
         raw_headers: list[tuple[bytes, bytes]],
-    ) -> list[tuple[bytes, bytes]]:
-        """Validate Stage 1 post-parse, Stage 2 (Host/Cap/Anti-Browser), and Stage 4.
+        *,
+        expected_host: bytes | None = None,
+    ) -> tuple[list[tuple[bytes, bytes]], SessionCapEntry, str]:
+        """Validate Stage 1 post-parse, Stage 2 (Host/Cap/Anti-Browser), Stage 3 (Path/Placeholder), and Stage 4.
 
-        Returns validated raw headers with the capability header already stripped.
+        Returns ``(validated_headers_without_cap, matched_session, matched_prefix)``.
         """
         cl_count = 0
         has_te = False
@@ -1325,10 +2151,11 @@ class ReverseProxyServer:
         if not target.startswith(b"/"):
             raise GatewayProxyError("gateway_origin_form_required", status=403)
 
-        # Stage 2: Exact single Host == 127.0.0.1:<p1>.
+        # Stage 2: Exact single Host == 127.0.0.1:<p1> (TCP) or localhost (UDS).
+        host_target = self._expected_host_bytes if expected_host is None else expected_host
         if len(host_values) != 1:
             raise GatewayProxyError("gateway_host_mismatch", status=403)
-        if not hmac.compare_digest(host_values[0].strip(), self._expected_host_bytes):
+        if not hmac.compare_digest(host_values[0].strip(), host_target):
             raise GatewayProxyError("gateway_host_mismatch", status=403)
 
         # Stage 2: Anti-browser and protocol-upgrade refusal.
@@ -1339,12 +2166,15 @@ class ReverseProxyServer:
         if has_upgrade or "upgrade" in conn_tokens:
             raise GatewayProxyError("gateway_upgrade_forbidden", status=403)
 
-        # Stage 2: Exact single capability header (constant-time).
-        if len(cap_values) != 1 or not hmac.compare_digest(cap_values[0].strip(), self._cap_bytes):
+        # Stage 2: Exact single capability header (constant-time lookup in session table).
+        if len(cap_values) != 1:
+            raise GatewayProxyError("gateway_cap_invalid", status=403)
+        matched_session = self._match_session_capability(cap_values[0].strip())
+        if matched_session is None:
             raise GatewayProxyError("gateway_cap_invalid", status=403)
 
         # Stage 3: Canonical path hygiene + blocked prefixes + provider prefix match.
-        raw_path, raw_query, unquoted_path = validate_request_target(target)
+        raw_path, _raw_query, unquoted_path = validate_request_target(target)
         joined_path = f"{self._upstream_base_path}{raw_path}"
         unquoted_joined_path = f"{self._upstream_base_path}{unquoted_path}"
 
@@ -1359,18 +2189,27 @@ class ReverseProxyServer:
 
         # Match provider_prefixes strictly against agent-facing raw_path on full
         # segment boundaries (never widened by upstream_base_url's base_path).
-        allowed = any(
-            _matches_segment_prefix(raw_path, prefix)
-            for prefix in self._config.provider_prefixes
-        )
-        if not allowed:
+        matched_prefix = self._match_provider_prefix(raw_path)
+        if matched_prefix is None:
             raise GatewayProxyError("gateway_path_not_allowed", status=404)
+
+        # Stage 3b: Prefix-bound brokered placeholder verification (constant-time, fail-closed 403).
+        if self._config.swap_mode == "brokered_placeholder":
+            expected_ph = matched_session.placeholders.get(matched_prefix)
+            expected_wire = matched_session.expected_wire_headers.get(matched_prefix)
+            if not expected_ph or not expected_wire:
+                raise GatewayProxyError("gateway_placeholder_invalid", status=403)
+            self._verify_brokered_placeholder(
+                filtered,
+                expected_wire_header=expected_wire,
+                expected_placeholder=expected_ph,
+            )
 
         # Stage 4: Uncompressed body gate (0 bytes forwarded on refusal).
         _validate_content_encoding(ce_values, error_code="guardrail_unreadable", status=403)
         _validate_request_transfer_encoding(te_values)
 
-        return filtered
+        return filtered, matched_session, matched_prefix
 
     def _build_upstream_headers(
         self,
@@ -1381,17 +2220,35 @@ class ReverseProxyServer:
     ) -> list[tuple[bytes, bytes]]:
         """Stage 5 header hygiene: strip hop-by-hop/forwarding/corp headers and inject auth.
 
-        Client provider credentials (``Authorization``, ``X-Api-Key``,
-        ``Chatgpt-Account-Id``) pass through unchanged; only a client copy of the
-        configured corporate inject header or of a corporate extra header is
-        stripped (and replaced by the sidecar's own value).
+        In ``passthrough`` mode, client provider credentials (``Authorization``,
+        ``X-Api-Key``, ``Chatgpt-Account-Id``) pass through unchanged while any client
+        copy of the corporate inject header or extra headers is stripped and replaced.
+        In ``brokered_placeholder`` mode, ALL native vendor auth headers
+        (``Authorization``, ``X-Api-Key``, ``Chatgpt-Account-Id``, ``x-goog-api-key``)
+        and ``X-Csk-Cap`` are unconditionally stripped before injecting ONLY the real
+        credential bound to the matched provider prefix.
         """
+        matched_prefix, expected_wire_header = _REQUEST_ROUTE_CONTEXT.get()
         conn_nominated: set[bytes] = set()
         for raw_name, raw_val in validated_headers:
             if raw_name.lower() == b"connection":
                 for tok in _split_csv_tokens([raw_val]):
                     if tok:
                         conn_nominated.add(tok.encode("latin-1"))
+
+        inject_header = self._config.auth_inject_header
+        inject_prefix = self._config.auth_inject_prefix
+        if matched_prefix is not None and matched_prefix in self._configured_inject_headers:
+            inject_header, inject_prefix = self._configured_inject_headers[matched_prefix]
+        inject_header_lower = inject_header.lower().encode("ascii")
+        expected_wire_lower = (
+            expected_wire_header.lower().encode("ascii") if expected_wire_header else None
+        )
+        override = self._config.upstream_override
+        override_cap_lower = (
+            override.cap_header_name.lower().encode("ascii") if override is not None else None
+        )
+        strip_vendor_auth = self._config.swap_mode == "brokered_placeholder"
 
         out: list[tuple[bytes, bytes]] = []
         for raw_name, raw_val in validated_headers:
@@ -1404,7 +2261,14 @@ class ReverseProxyServer:
                 continue
             if lname == self._cap_header_lower:
                 continue
-            if lname == self._auth_header_lower:
+            if lname == self._auth_header_lower or lname == inject_header_lower:
+                continue
+            if override_cap_lower is not None and lname == override_cap_lower:
+                continue
+            if strip_vendor_auth and (
+                lname in BROKERED_STRIP_AUTH_HEADERS
+                or (expected_wire_lower is not None and lname == expected_wire_lower)
+            ):
                 continue
             if lname in self._extra_header_names_lower:
                 continue
@@ -1419,8 +2283,10 @@ class ReverseProxyServer:
             out.append((raw_name, raw_val))
 
         if self._config.auth_mode != "none" and request_token:
-            auth_val = f"{self._config.auth_inject_prefix}{request_token}".encode("utf-8")
-            out.append((self._config.auth_inject_header.encode("ascii"), auth_val))
+            auth_val = f"{inject_prefix}{request_token}".encode("utf-8")
+            out.append((inject_header.encode("ascii"), auth_val))
+        if override is not None and override.cap_secret:
+            out.append((override.cap_header_name.encode("ascii"), override.cap_secret.encode("ascii")))
         for k, v in self._config.extra_headers:
             out.append((k.encode("ascii"), v.encode("utf-8")))
         out.append((b"Accept-Encoding", b"identity"))
@@ -1431,7 +2297,6 @@ class ReverseProxyServer:
         conn: h11.Connection,
         reader: asyncio.StreamReader,
     ) -> AsyncIterator[bytes]:
-        import h11
         while True:
             event = conn.next_event()
             if isinstance(event, h11.Data):
@@ -1451,7 +2316,7 @@ class ReverseProxyServer:
     def _build_downstream_response_headers(
         self,
         upstream_resp: httpx.Response,
-        redactor: StreamingKMPRedactor | None,
+        redactor: _ByteRedactor | None,
         *,
         has_body: bool,
         http_version: bytes,
@@ -1487,6 +2352,8 @@ class ReverseProxyServer:
     async def _next_raw_chunk_with_guards(
         self,
         raw_iter: AsyncIterator[bytes],
+        *,
+        session_entry: SessionCapEntry | None = None,
     ) -> tuple[bool, bytes]:
         """Await the next upstream chunk with stream-idle watchdog and revocation race.
 
@@ -1494,7 +2361,7 @@ class ReverseProxyServer:
         Raises ``GatewayRevokedError`` if revoked while awaiting, or
         ``asyncio.TimeoutError`` if stream idle timeout elapses.
         """
-        if self.revoked:
+        if self.revoked or (session_entry is not None and session_entry.revoked_event.is_set()):
             raise GatewayRevokedError("gateway_session_revoked")
 
         async def _pull_next() -> bytes:
@@ -1502,9 +2369,17 @@ class ReverseProxyServer:
 
         next_task: asyncio.Task[bytes] = asyncio.create_task(_pull_next())
         rev_task: asyncio.Task[bool] = asyncio.create_task(self._revoked_event.wait())
+        sess_rev_task: asyncio.Task[bool] | None = (
+            asyncio.create_task(session_entry.revoked_event.wait())
+            if session_entry is not None
+            else None
+        )
+        wait_set: set[asyncio.Task[Any]] = {next_task, rev_task}
+        if sess_rev_task is not None:
+            wait_set.add(sess_rev_task)
         try:
             done, pending = await asyncio.wait(
-                {next_task, rev_task},
+                wait_set,
                 timeout=self._config.stream_idle_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -1516,7 +2391,12 @@ class ReverseProxyServer:
 
             if not done:
                 raise asyncio.TimeoutError("upstream stream idle timeout")
-            if rev_task in done or self.revoked:
+            if (
+                rev_task in done
+                or (sess_rev_task is not None and sess_rev_task in done)
+                or self.revoked
+                or (session_entry is not None and session_entry.revoked_event.is_set())
+            ):
                 raise GatewayRevokedError("gateway_session_revoked")
             try:
                 chunk = next_task.result()
@@ -1524,21 +2404,49 @@ class ReverseProxyServer:
                 return True, b""
             return False, chunk
         except BaseException:
-            for t in (next_task, rev_task):
+            for t in wait_set:
                 if not t.done():
                     t.cancel()
                     with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
                         await t
             raise
 
+    async def _acquire_token_for_prefix(self, matched_prefix: str) -> str:
+        prefix_getter = getattr(self._token_provider, "get_secret_for_prefix", None)
+        if callable(prefix_getter):
+            return str(await prefix_getter(matched_prefix))
+        return await self._token_provider.get_access_token()
+
+    def _collect_redaction_secrets(self, request_token: str) -> tuple[str, ...]:
+        secrets_list: list[str] = []
+        if request_token:
+            secrets_list.append(request_token)
+        all_getter = getattr(self._token_provider, "get_all_active_secrets", None)
+        if callable(all_getter):
+            with contextlib.suppress(Exception):
+                for item in all_getter():
+                    if isinstance(item, str) and item and item not in secrets_list:
+                        secrets_list.append(item)
+        if self._config.upstream_override is not None and self._config.upstream_override.cap_secret:
+            cap_sec = self._config.upstream_override.cap_secret
+            if cap_sec not in secrets_list:
+                secrets_list.append(cap_sec)
+        return tuple(secrets_list)
+
     async def _handle_connection(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        *,
+        via_uds: bool = False,
     ) -> None:
-        import h11
-        import httpx
+        matched_session: SessionCapEntry | None = None
+        current_task = asyncio.current_task()
+        expected_host = self._expected_uds_host_bytes if via_uds else self._expected_host_bytes
         try:
+            if via_uds and not _verify_uds_peer_uid(writer):
+                raise GatewayProxyError("gateway_peer_uid_mismatch", status=403)
+
             # Stage 1: bounded 64 KiB raw pre-scan BEFORE h11.
             header_block, full_buf = await self._read_bounded_request_head(reader)
             prescan_raw_request_headers(
@@ -1560,27 +2468,31 @@ class ReverseProxyServer:
                 # guardrail_unreadable (after Stage 2/3 checks) with 0 bytes forwarded.
                 raw_req = self._parse_prescanned_request_for_te_gate(header_block)
                 if raw_req is not None:
-                    self._validate_stage2_and_stage4(*raw_req)
+                    self._validate_stage2_and_stage4(*raw_req, expected_host=expected_host)
                 raise GatewayProxyError("gateway_malformed_request", status=400) from exc
             if not isinstance(event, h11.Request):
                 raise GatewayProxyError("gateway_malformed_request", status=400)
 
             # Stages 2, 3, and 4 (strictly before token acquisition or upstream dial).
-            validated_headers = self._validate_stage2_and_stage4(
+            validated_headers, matched_session, matched_prefix = self._validate_stage2_and_stage4(
                 event.method,
                 event.target,
                 list(event.headers.raw_items()),
+                expected_host=expected_host,
             )
+            if current_task is not None:
+                matched_session.active_tasks.add(current_task)
+
             raw_path, raw_query, _ = validate_request_target(event.target)
             upstream_url = f"{self._upstream_origin}{self._upstream_base_path}{raw_path}"
             if raw_query is not None:
                 upstream_url = f"{upstream_url}?{raw_query}"
 
             # Stage 5: verify revocation & acquire exact per-request access token.
-            if self.revoked:
+            if self.revoked or matched_session.revoked_event.is_set():
                 raise GatewayRevokedError("gateway_session_revoked")
             try:
-                request_token = await self._token_provider.get_access_token()
+                request_token = await self._acquire_token_for_prefix(matched_prefix)
             except GatewayProxyError:
                 raise
             except (gateway_auth.GatewayAuthError, gateway_keychain.GatewayKeychainError) as exc:
@@ -1594,7 +2506,7 @@ class ReverseProxyServer:
                 raise GatewayTokenUnavailableError("gateway_token_unavailable") from exc
             if self._config.auth_mode != "none" and not request_token:
                 raise GatewayTokenUnavailableError("gateway_token_unavailable")
-            if self.revoked:
+            if self.revoked or matched_session.revoked_event.is_set():
                 raise GatewayRevokedError("gateway_session_revoked")
 
             has_te = any(k.lower() == b"transfer-encoding" for k, _ in event.headers.raw_items())
@@ -1604,19 +2516,26 @@ class ReverseProxyServer:
             )
             has_req_body = has_te or (cl_header is not None and int(cl_header) > 0)
 
-            upstream_headers = self._build_upstream_headers(
-                validated_headers,
-                request_token,
-                is_chunked_request=has_te,
+            route_ctx_token = _REQUEST_ROUTE_CONTEXT.set(
+                (matched_prefix, matched_session.expected_wire_headers.get(matched_prefix))
             )
+            try:
+                upstream_headers = self._build_upstream_headers(
+                    validated_headers,
+                    request_token,
+                    is_chunked_request=has_te,
+                )
+            finally:
+                _REQUEST_ROUTE_CONTEXT.reset(route_ctx_token)
             req_content: AsyncIterator[bytes] | None = (
                 self._iter_request_body(conn, reader) if has_req_body else None
             )
 
-            # Stage 6: Upstream forwarding + redirect/encoded refusal + KMP redactor.
+            # Stage 6: Upstream forwarding + redirect/encoded refusal + Multi-Secret KMP redactor.
             assert self._client is not None
-            redactor: StreamingKMPRedactor | None = (
-                StreamingKMPRedactor(request_token.encode("utf-8")) if request_token else None
+            redactor: _ByteRedactor | None = MultiSecretStreamingRedactor.from_secrets(
+                self._collect_redaction_secrets(request_token),
+                expand_variants=True,
             )
             response_headers_sent = False
 
@@ -1688,10 +2607,13 @@ class ReverseProxyServer:
                     raw_iter = upstream_resp.aiter_raw()
                     try:
                         while True:
-                            eof, chunk = await self._next_raw_chunk_with_guards(raw_iter)
+                            eof, chunk = await self._next_raw_chunk_with_guards(
+                                raw_iter,
+                                session_entry=matched_session,
+                            )
                             if eof:
                                 break
-                            if self.revoked:
+                            if self.revoked or matched_session.revoked_event.is_set():
                                 if redactor is not None:
                                     redactor.reset()
                                 return
@@ -1705,7 +2627,7 @@ class ReverseProxyServer:
                             redactor.reset()
                         return
 
-                    if self.revoked:
+                    if self.revoked or matched_session.revoked_event.is_set():
                         if redactor is not None:
                             redactor.reset()
                         return
@@ -1735,6 +2657,8 @@ class ReverseProxyServer:
             with contextlib.suppress(Exception):
                 await self._send_error_and_close(writer, 400, "gateway_malformed_request")
         finally:
+            if matched_session is not None and current_task is not None:
+                matched_session.active_tasks.discard(current_task)
             with contextlib.suppress(Exception):
                 writer.close()
                 await writer.wait_closed()

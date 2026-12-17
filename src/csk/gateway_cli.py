@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+import getpass
 import hashlib
 import hmac
 import json
@@ -37,12 +38,15 @@ from .gateway_config import (
     GatewayProfile,
     capture_host_proxy_url,
     check_allowed_origins,
+    enforce_min_custody_tier,
     load_gateways_from_config,
     parse_gateway_profile,
     resolve_gateway_reference,
     validate_gateway_layer,
+    validate_path_prefix,
 )
 from .gateway_keychain import (
+    CUSTODY_TIER_TIER1_SAME_UID,
     GatewayCredentialStore,
     GatewayKeychainError,
     jcs_canonicalize,
@@ -81,9 +85,21 @@ def register_gateway(subparsers: Any) -> None:
     add.add_argument("--from-file", default=None, metavar="PATH", help="load gateway JSON definition from file")
     add.add_argument(
         "--auth-mode",
-        choices=("oauth_device", "none"),
+        choices=("oauth_device", "static_secret", "none"),
         default=None,
         help="gateway authentication mode",
+    )
+    add.add_argument(
+        "--swap-mode",
+        choices=("passthrough", "brokered_placeholder"),
+        default=None,
+        help="credential swap mode (passthrough or brokered_placeholder)",
+    )
+    add.add_argument(
+        "--driver",
+        choices=("managed-gateway", "static-secret-gateway", "policy-proxy"),
+        default=None,
+        help="gateway driver",
     )
     add.add_argument("--issuer", default=None, help="OAuth/OIDC HTTPS issuer URL")
     add.add_argument("--client-id", default=None, help="OAuth public client identifier")
@@ -237,6 +253,36 @@ def register_gateway(subparsers: Any) -> None:
     logout = ops.add_parser("logout", help="Revoke gateway custody (.epoch tombstone + Keychain delete).")
     logout.add_argument("name", nargs="?", default=None, help="gateway name or alias (defaults to network.gateway)")
     logout.add_argument("--json", action="store_true", help="print machine-readable JSON")
+
+    # csk gateway set-secret
+    set_sec = ops.add_parser(
+        "set-secret",
+        help="Store or rotate a static secret in the OS secret store (interactive TTY or --stdin only).",
+    )
+    set_sec.add_argument("name", help="gateway name or alias")
+    set_sec.add_argument(
+        "--stdin",
+        action="store_true",
+        help="read the secret from stdin instead of an interactive terminal prompt",
+    )
+    set_sec.add_argument(
+        "--prefix",
+        default=None,
+        metavar="/PREFIX",
+        help="optional provider path prefix or secret key to bind this secret to",
+    )
+    set_sec.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    for forbidden in (
+        "--token",
+        "--access-token",
+        "--refresh-token",
+        "--secret",
+        "--password",
+        "--api-key",
+        "--client-secret",
+        "--value",
+    ):
+        set_sec.add_argument(forbidden, action=_RefuseGatewaySecretFlag, nargs="?", help=argparse.SUPPRESS)
 
     # csk gateway status
     st = ops.add_parser("status", help="Show offline gateway custody status (or run live zone probe with --online).")
@@ -410,9 +456,11 @@ def _build_raw_gateway_from_add_args(args: argparse.Namespace) -> dict[str, Any]
         raw = dict(loaded)
         raw.pop("id", None)
 
+    if getattr(args, "driver", None) is not None:
+        raw["driver"] = args.driver
     if args.url is not None:
         raw["url"] = args.url
-    if "url" not in raw:
+    if "url" not in raw and raw.get("driver") != "policy-proxy":
         raise GatewayConfigError("gateway_config_invalid", "csk gateway add requires --url or --from-file")
 
     # Auth fields
@@ -423,7 +471,12 @@ def _build_raw_gateway_from_add_args(args: argparse.Namespace) -> dict[str, Any]
     if args.auth_mode is not None:
         auth_raw["mode"] = args.auth_mode
     elif "mode" not in auth_raw:
-        auth_raw["mode"] = "oauth_device" if (has_oauth_flags or "issuer" in auth_raw or "client_id" in auth_raw) else "none"
+        if raw.get("driver") == "static-secret-gateway":
+            auth_raw["mode"] = "static_secret"
+        else:
+            auth_raw["mode"] = "oauth_device" if (has_oauth_flags or "issuer" in auth_raw or "client_id" in auth_raw) else "none"
+    if getattr(args, "swap_mode", None) is not None:
+        auth_raw["swap_mode"] = args.swap_mode
     if args.issuer is not None:
         auth_raw["issuer"] = args.issuer
     if args.client_id is not None:
@@ -656,7 +709,8 @@ def _cmd_add(args: argparse.Namespace) -> int:
     else:
         suffix = " (default)" if args.set_default else ""
         rev_note = " (credentials revoked due to identity change)" if slot_changed else ""
-        print(f"Configured gateway {terminal_text(profile.id)} -> {terminal_text(profile.url)}{suffix}{rev_note}")
+        url_display = terminal_text(profile.url) if profile.url else "(chained)"
+        print(f"Configured gateway {terminal_text(profile.id)} -> {url_display}{suffix}{rev_note}")
     return EXIT_OK
 
 
@@ -691,6 +745,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
                 "default": is_default,
                 "system_locked": locked,
                 "auth_mode": prof.auth.mode,
+                "swap_mode": prof.auth.swap_mode,
+                "custody_tier": meta.custody_tier,
                 "authenticated": meta.authenticated,
                 "revoked": meta.revoked,
                 "epoch": meta.epoch,
@@ -723,8 +779,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
             if row["template_drifted"]:
                 flags.append("drift")
             alias_str = f" aliases=[{terminal_text(','.join(row['aliases']))}]" if row["aliases"] else ""
+            url_str = terminal_text(row["url"]) if row["url"] else "(chained)"
             print(
-                f"{terminal_text(row['id'])}  {terminal_text(row['url'])}{alias_str}  "
+                f"{terminal_text(row['id'])}  {url_str}{alias_str}  "
                 f"({', '.join(flags)})"
             )
     return EXIT_OK
@@ -755,6 +812,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         "aliases": extra_aliases,
         "system_locked": locked,
         "digest": _gateway_definition_digest(prof),
+        "custody_tier": meta.custody_tier,
         "custody": meta.to_dict(),
         "drift": drift.to_dict() if drift is not None else None,
     }
@@ -762,8 +820,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(f"Gateway: {terminal_text(prof.id)}")
-        print(f"URL: {terminal_text(prof.url)}")
+        print(f"URL: {terminal_text(prof.url) if prof.url else '(chained)'}")
         print(f"Auth mode: {terminal_text(prof.auth.mode)}")
+        print(f"Custody tier: {terminal_text(meta.custody_tier)}")
         if prof.auth.issuer:
             print(f"Issuer: {terminal_text(prof.auth.issuer)}")
         if prof.auth.client_id:
@@ -774,6 +833,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(
             f"Custody: slot={terminal_text(meta.slot_key_prefix)} "
             f"epoch={meta.epoch} gen={meta.login_generation} "
+            f"tier={terminal_text(meta.storage_tier)} "
+            f"custody_tier={terminal_text(meta.custody_tier)} "
             f"authenticated={'yes' if meta.authenticated else 'no'} "
             f"revoked={'yes' if meta.revoked else 'no'}"
         )
@@ -1331,6 +1392,127 @@ def _cmd_logout(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_set_secret(args: argparse.Namespace) -> int:
+    use_stdin = bool(getattr(args, "stdin", False))
+    if not use_stdin:
+        stdin_is_tty = (
+            sys.stdin is not None
+            and callable(getattr(sys.stdin, "isatty", None))
+            and bool(sys.stdin.isatty())
+        )
+        if is_non_interactive(args, require_stderr_tty=True) or not stdin_is_tty:
+            raise ValueError(
+                "non_interactive_required: csk gateway set-secret requires an interactive terminal or --stdin"
+            )
+
+    cfg_path = config.config_path()
+    csk_home = cfg_path.parent
+    cfg = config.load_config(cfg_path, quiet=True)
+    profiles, aliases = load_gateways_from_config(cfg)
+    prof = resolve_gateway_reference(args.name, profiles, aliases)
+    if prof.auth.mode != "static_secret":
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"gateway {prof.id!r} has auth.mode={prof.auth.mode!r}; set-secret requires auth.mode='static_secret'",
+        )
+    enforce_min_custody_tier(
+        cfg.security_min_custody_tier,
+        CUSTODY_TIER_TIER1_SAME_UID,
+        context=f"gateway {prof.id!r}",
+    )
+
+    prefix_arg: str | None = getattr(args, "prefix", None)
+    normalized_prefix: str | None = None
+    if prefix_arg is not None:
+        if prefix_arg == "/":
+            normalized_prefix = "/"
+        elif prefix_arg.startswith("/"):
+            normalized_prefix = validate_path_prefix(prefix_arg, context="--prefix")
+        elif identifiers.is_valid_identifier(prefix_arg):
+            normalized_prefix = prefix_arg
+        else:
+            raise GatewayConfigError(
+                "gateway_config_invalid",
+                f"--prefix must be a '/' path prefix or valid identifier",
+            )
+
+    if use_stdin:
+        raw_input = sys.stdin.read(65_537)
+        if raw_input.endswith("\r\n"):
+            raw_secret = raw_input[:-2]
+        elif raw_input.endswith("\n"):
+            raw_secret = raw_input[:-1]
+        else:
+            raw_secret = raw_input
+    else:
+        label = (
+            f"{terminal_text(prof.id)} ({terminal_text(normalized_prefix)})"
+            if normalized_prefix is not None
+            else terminal_text(prof.id)
+        )
+        raw_secret = getpass.getpass(f"Enter static secret for gateway {label}: ")
+
+    if (
+        not raw_secret
+        or not raw_secret.strip()
+        or len(raw_secret) > 65_536
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_secret)
+    ):
+        raise ValueError(
+            "invalid_argument: gateway secret must be a non-empty single-line printable value"
+        )
+
+    store = GatewayCredentialStore(csk_home, posture=cfg.security_posture)
+    with GatewayLock(csk_home, prof.id):
+        prev_epoch = store.read_epoch(prof.id)
+        rotated = bool(prev_epoch is not None and not prev_epoch.revoked)
+        existing_primary = ""
+        existing_prefixes: dict[str, str] = {}
+        if rotated:
+            try:
+                existing_rec = store.load_static_secret(prof)
+            except GatewayKeychainError:
+                existing_rec = None
+            if existing_rec is not None:
+                existing_primary = existing_rec.secret
+                existing_prefixes = dict(existing_rec.prefix_secrets)
+        if normalized_prefix is not None:
+            existing_prefixes[normalized_prefix] = raw_secret
+            published = store.store_static_secret(
+                prof,
+                existing_primary,
+                prefix_secrets=existing_prefixes,
+            )
+        else:
+            published = store.store_static_secret(
+                prof,
+                raw_secret,
+                prefix_secrets=existing_prefixes or None,
+            )
+
+    payload: dict[str, Any] = {
+        "gateway": prof.id,
+        "epoch": published.epoch,
+        "login_generation": published.login_generation,
+        "revoked": published.revoked,
+        "rotated": rotated,
+        "storage_tier": published.storage_tier,
+        "custody_tier": CUSTODY_TIER_TIER1_SAME_UID,
+        "prefix": normalized_prefix,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        verb = "Rotated" if rotated else "Stored"
+        pfx_note = f" prefix={terminal_text(normalized_prefix)}" if normalized_prefix else ""
+        print(
+            f"{verb} static secret for gateway {terminal_text(prof.id)}{pfx_note} "
+            f"(epoch={published.epoch}, gen={published.login_generation}, "
+            f"custody_tier={CUSTODY_TIER_TIER1_SAME_UID})"
+        )
+    return EXIT_OK
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     # Offline & read-only by default; --online executes live health/zone probe.
     cfg_path = config.config_path()
@@ -1362,7 +1544,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
         }
         if args.online:
             token: str | None = None
-            if prof.auth.mode != "none":
+            if prof.auth.mode == "static_secret":
+                with GatewayLock(csk_home, prof.id):
+                    static_sec = store.load_static_secret(prof)
+                    token = static_sec.secret_for_prefix(None)
+            elif prof.auth.mode != "none":
                 with GatewayLock(csk_home, prof.id):
                     secret = store.load_session(prof)
                     token = secret.access_token
@@ -1396,7 +1582,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(
                 f"{terminal_text(row['id'])}: {state} "
                 f"(epoch={row['epoch']}, gen={row['login_generation']}, "
-                f"tier={terminal_text(row['storage_tier'])}, slot={terminal_text(row['slot_key_prefix'])}){extra}"
+                f"tier={terminal_text(row['storage_tier'])}, "
+                f"custody_tier={terminal_text(row['custody_tier'])}, "
+                f"slot={terminal_text(row['slot_key_prefix'])}){extra}"
             )
     return EXIT_OK
 
@@ -1420,6 +1608,8 @@ def dispatch_gateway(args: argparse.Namespace) -> int:
         return _cmd_login(args)
     if action == "logout":
         return _cmd_logout(args)
+    if action == "set-secret":
+        return _cmd_set_secret(args)
     if action == "status":
         return _cmd_status(args)
     raise ValueError(f"usage: unknown gateway command: {action}")

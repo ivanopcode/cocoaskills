@@ -59,6 +59,8 @@ QUALIFIED_OPENCODE_GATEWAY_VERSION = "1.18.30"
 QUALIFIED_OPENCODE_GATEWAY_VERSIONS: frozenset[str] = frozenset({QUALIFIED_OPENCODE_GATEWAY_VERSION})
 
 CSK_GATEWAY_CAP_ENV = "CSK_GATEWAY_CAP"
+CSK_GATEWAY_PLACEHOLDER_KEY_ENV = "CSK_GATEWAY_PLACEHOLDER_KEY"
+CSK_GATEWAY_PLACEHOLDER_ENV_PREFIX = "CSK_GATEWAY_PLACEHOLDER_"
 CSK_LOCAL_MODEL_KEY_ENV = "CSK_LOCAL_MODEL_KEY"
 LOCAL_MODEL_DUMMY_AUTH_TOKEN = "csk-local-model-dummy"
 
@@ -716,6 +718,95 @@ class ModelBackendError(ValueError):
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
+def _normalize_placeholder_prefix(prefix: str) -> str:
+    stripped = prefix.strip()
+    if not stripped or stripped == "/":
+        return "/"
+    return "/" + stripped.strip("/")
+
+
+def _placeholder_env_var_name(provider_id: str) -> str:
+    sanitized = re.sub(r"[^A-Z0-9]+", "_", provider_id.upper()).strip("_")
+    if not sanitized:
+        sanitized = "DEFAULT"
+    return f"{CSK_GATEWAY_PLACEHOLDER_ENV_PREFIX}{sanitized[:48]}"
+
+
+def _match_mapped_endpoint_prefix(
+    gw: gateway_config.GatewayProfile,
+    endpoint: str,
+    proxy_base_url: str,
+) -> str:
+    """Extract the gateway provider prefix corresponding to a mapped local proxy endpoint."""
+    base = proxy_base_url.rstrip("/")
+    if endpoint.startswith(base):
+        rel = endpoint[len(base) :]
+        ep_path = urllib.parse.urlsplit(rel).path or "/"
+    else:
+        ep_path = urllib.parse.urlsplit(endpoint).path or "/"
+    matched = gw.match_provider_prefix(ep_path)
+    if matched is not None:
+        return _normalize_placeholder_prefix(matched[1])
+    return "/"
+
+
+def expected_placeholder_wire_headers(
+    harness: str | None,
+    gateway: gateway_config.GatewayProfile,
+) -> dict[str, str]:
+    """Return expected client wire auth headers per prefix for ``harness`` under ``brokered_placeholder``.
+
+    Aligns the loopback proxy's Stage 3b placeholder header expectation with the exact
+    HTTP header each harness emits when configured with a brokered placeholder:
+      - ``claude_code``: ``ANTHROPIC_AUTH_TOKEN`` -> ``Authorization: Bearer <placeholder>``
+      - ``codex_cli``: ``env_key`` + ``requires_openai_auth=false`` -> ``Authorization: Bearer <placeholder>``
+      - ``pi``: ``anthropic-messages`` -> ``x-api-key``; OpenAI/OpenRouter -> ``authorization``
+      - ``opencode``: ``@ai-sdk/anthropic`` -> ``x-api-key``; OpenAI/compatible -> ``authorization``
+    """
+    if gateway.auth.swap_mode != "brokered_placeholder":
+        return {}
+    canonical = _canonical_env_id_or_none(harness)
+    if canonical is None:
+        return {}
+    prefixes = gateway.provider_prefixes
+    out: dict[str, str] = {}
+    if canonical == "claude_code":
+        anth_pfx = prefixes.get("anthropic")
+        if anth_pfx:
+            out[_normalize_placeholder_prefix(anth_pfx)] = "authorization"
+        elif not prefixes:
+            out["/"] = "authorization"
+        return out
+    if canonical == "codex_cli":
+        if not prefixes:
+            out["/"] = "authorization"
+        else:
+            for pfx in prefixes.values():
+                out[_normalize_placeholder_prefix(pfx)] = "authorization"
+        return out
+    if canonical == "pi":
+        if not prefixes:
+            return {}
+        for prov_key, pfx in prefixes.items():
+            norm = _normalize_placeholder_prefix(pfx)
+            if prov_key == "anthropic":
+                out[norm] = "x-api-key"
+            elif prov_key in {"openai", "codex", "chatgpt_codex", "openrouter"}:
+                out[norm] = "authorization"
+        return out
+    if canonical == "opencode":
+        if not prefixes:
+            return {}
+        for prov_key, pfx in prefixes.items():
+            norm = _normalize_placeholder_prefix(pfx)
+            if prov_key == "anthropic":
+                out[norm] = "x-api-key"
+            else:
+                out[norm] = "authorization"
+        return out
+    return out
+
+
 @dataclass(frozen=True)
 class GatewaySessionBinding:
     """Active per-session managed gateway binding consumed by ``bind_model_backend``."""
@@ -734,8 +825,37 @@ class GatewaySessionBinding:
     session_dir: Path | None = None
     offline: bool = False
     internal_no_proxy_suffixes: tuple[str, ...] = ()
+    swap_mode: gateway_config.GatewaySwapMode | None = None
+    placeholders: Mapping[str, str] = field(default_factory=dict, repr=False)
+    placeholder_wire_headers: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.gateway.driver == "policy-proxy" or self.gateway.url is None:
+            raise ModelBackendError(
+                "gateway_chain_invalid",
+                f"standalone policy-proxy {self.gateway.id!r} requires a downstream egress hop",
+            )
+        eff_swap = self.swap_mode if self.swap_mode is not None else self.gateway.auth.swap_mode
+        if eff_swap not in ("passthrough", "brokered_placeholder"):
+            raise ModelBackendError("gateway_config_invalid", f"unsupported swap_mode {eff_swap!r}")
+        object.__setattr__(self, "swap_mode", eff_swap)
+
+        raw_ph: Any = self.placeholders
+        norm_placeholders: dict[str, str] = {}
+        if raw_ph:
+            ph_items = raw_ph.items() if isinstance(raw_ph, Mapping) else raw_ph
+            for raw_k, raw_v in ph_items:
+                norm_placeholders[_normalize_placeholder_prefix(str(raw_k))] = str(raw_v)
+        object.__setattr__(self, "placeholders", norm_placeholders)
+
+        raw_hdrs: Any = self.placeholder_wire_headers
+        norm_hdrs: dict[str, str] = {}
+        if raw_hdrs:
+            hdr_items = raw_hdrs.items() if isinstance(raw_hdrs, Mapping) else raw_hdrs
+            for raw_k, raw_v in hdr_items:
+                norm_hdrs[_normalize_placeholder_prefix(str(raw_k))] = str(raw_v).lower()
+        object.__setattr__(self, "placeholder_wire_headers", norm_hdrs)
+
         relay_suffixes = (
             self.gateway.connect_relay.internal_no_proxy_suffixes
             if self.gateway.connect_relay is not None
@@ -749,6 +869,33 @@ class GatewaySessionBinding:
                 seen.add(suffix.lower())
                 merged.append(suffix)
         object.__setattr__(self, "internal_no_proxy_suffixes", tuple(merged))
+
+    @property
+    def effective_swap_mode(self) -> gateway_config.GatewaySwapMode:
+        if self.swap_mode == "brokered_placeholder":
+            return "brokered_placeholder"
+        return "passthrough"
+
+    @property
+    def is_brokered_placeholder(self) -> bool:
+        return self.effective_swap_mode == "brokered_placeholder"
+
+    def placeholder_for_prefix(self, prefix: str | None) -> str | None:
+        """Resolve the prefix-bound brokered placeholder, falling back to ``'/'`` when present."""
+        if not self.is_brokered_placeholder:
+            return None
+        if self.offline:
+            norm = _normalize_placeholder_prefix(prefix) if prefix else "/"
+            return f"<placeholder:{norm}>"
+        if prefix:
+            norm = _normalize_placeholder_prefix(prefix)
+            direct = self.placeholders.get(norm)
+            if direct:
+                return direct
+        fallback = self.placeholders.get("/")
+        if fallback:
+            return fallback
+        return None
 
     @property
     def proxy_base_url(self) -> str:
@@ -781,6 +928,24 @@ class GatewaySessionBinding:
         internal_no_proxy_suffixes: Sequence[str] = (),
     ) -> GatewaySessionBinding:
         """Build a ``GatewaySessionBinding`` from a ``gateway_sidecar.GatewaySession`` or proxy handle."""
+        raw_swap = getattr(session, "swap_mode", None)
+        resolved_swap: gateway_config.GatewaySwapMode = (
+            "brokered_placeholder"
+            if raw_swap == "brokered_placeholder"
+            else ("passthrough" if raw_swap == "passthrough" else gateway.auth.swap_mode)
+        )
+        raw_placeholders = getattr(session, "placeholders", None)
+        placeholders: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_placeholders.items()}
+            if isinstance(raw_placeholders, Mapping)
+            else {}
+        )
+        raw_wire_hdrs = getattr(session, "placeholder_wire_headers", None)
+        placeholder_wire_headers: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_wire_hdrs.items()}
+            if isinstance(raw_wire_hdrs, Mapping)
+            else {}
+        )
         return cls(
             gateway=gateway,
             proxy_port=int(session.proxy_port),
@@ -794,6 +959,9 @@ class GatewaySessionBinding:
             session_dir=session_dir,
             offline=False,
             internal_no_proxy_suffixes=tuple(internal_no_proxy_suffixes),
+            swap_mode=resolved_swap,
+            placeholders=placeholders,
+            placeholder_wire_headers=placeholder_wire_headers,
         )
 
     @classmethod
@@ -820,6 +988,9 @@ class GatewaySessionBinding:
             session_dir=None,
             offline=True,
             internal_no_proxy_suffixes=tuple(internal_no_proxy_suffixes),
+            swap_mode=gateway.auth.swap_mode,
+            placeholders={},
+            placeholder_wire_headers={},
         )
 
 
@@ -998,12 +1169,29 @@ def _prepare_session_dir(
 
 
 def _validate_live_gateway_binding(binding: GatewaySessionBinding) -> None:
+    if binding.gateway.driver == "policy-proxy" or binding.gateway.url is None:
+        raise ModelBackendError(
+            "gateway_chain_invalid",
+            f"standalone policy-proxy {binding.gateway.id!r} requires a downstream egress hop",
+        )
     if binding.offline:
         return
     if not (1 <= binding.proxy_port <= 65535):
         raise ModelBackendError("gateway_session_required", "valid loopback proxy port (:p1) is required")
     if not binding.proxy_cap or _has_control_or_newline(binding.proxy_cap):
         raise ModelBackendError("gateway_session_required", "valid loopback capability token (<cap1>) is required")
+    if binding.is_brokered_placeholder:
+        if not binding.placeholders:
+            raise ModelBackendError(
+                "gateway_session_required",
+                "brokered_placeholder mode requires prefix-bound session placeholders",
+            )
+        for pfx, ph_val in binding.placeholders.items():
+            if not ph_val or _has_control_or_newline(ph_val):
+                raise ModelBackendError(
+                    "gateway_session_required",
+                    f"invalid brokered placeholder for prefix {pfx!r}",
+                )
     if binding.connect_port is not None:
         if not (1 <= binding.connect_port <= 65535):
             raise ModelBackendError("gateway_session_required", "valid CONNECT relay port (:p2) is required")
@@ -2143,10 +2331,17 @@ def _adapt_claude_code(
         )
         prefix = gw.provider_prefixes.get("anthropic")
         if not prefix:
-            raise ModelBackendError(
-                "gateway_dialect_unsupported",
-                f"gateway {gw.id!r} does not declare an 'anthropic' provider_prefixes entry for claude_code",
-            )
+            if (
+                gateway_binding.is_brokered_placeholder
+                and not gw.provider_prefixes
+                and (gateway_binding.offline or "/" in gateway_binding.placeholders)
+            ):
+                prefix = ""
+            else:
+                raise ModelBackendError(
+                    "gateway_dialect_unsupported",
+                    f"gateway {gw.id!r} does not declare an 'anthropic' provider_prefixes entry for claude_code",
+                )
         base_url = f"{gateway_binding.proxy_base_url}{prefix}"
         cap_header = gw.capability_header
         cap_val = gateway_binding.effective_proxy_cap
@@ -2159,6 +2354,17 @@ def _adapt_claude_code(
         out_env["ANTHROPIC_CUSTOM_HEADERS"] = f"{cap_header}: {cap_val}"
         out_env["CLAUDE_CODE_GZIP_REQUEST_BODIES"] = "0"
         out_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        if gateway_binding.is_brokered_placeholder:
+            ph = gateway_binding.placeholder_for_prefix(prefix or "/")
+            if not ph:
+                raise ModelBackendError(
+                    "gateway_session_required",
+                    f"brokered_placeholder session is missing placeholder for claude_code prefix {prefix or '/'!r}",
+                )
+            out_env.pop("ANTHROPIC_API_KEY", None)
+            out_env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+            unset_keys.extend(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"])
+            out_env["ANTHROPIC_AUTH_TOKEN"] = ph
 
         ca_env, ca_bundle_out, ca_cleanup = export_combined_ca_env(
             gw.ca_bundle_path,
@@ -2579,8 +2785,15 @@ def _select_codex_gateway_prefix(
     gw: gateway_config.GatewayProfile,
     *,
     auth_mode: CodexAuthMode,
+    swap_mode: gateway_config.GatewaySwapMode = "passthrough",
 ) -> str | None:
-    """Resolve the preferred Codex gateway prefix for subscription vs API-key mode."""
+    """Resolve the preferred Codex gateway prefix for subscription, API-key, or brokered placeholder mode."""
+    if swap_mode == "brokered_placeholder":
+        return (
+            gw.provider_prefixes.get("openai")
+            or gw.provider_prefixes.get("codex")
+            or gw.provider_prefixes.get("chatgpt_codex")
+        )
     if auth_mode == "subscription":
         return (
             gw.provider_prefixes.get("chatgpt_codex")
@@ -2625,8 +2838,21 @@ def _adapt_codex_cli(
         )
         mapped_codex = mapped_all.get("codex_cli", {})
 
-        prefix = _select_codex_gateway_prefix(gw, auth_mode=gateway_binding.auth_mode)
-        if not prefix and not mapped_codex:
+        prefix = _select_codex_gateway_prefix(
+            gw,
+            auth_mode=gateway_binding.auth_mode,
+            swap_mode=gateway_binding.effective_swap_mode,
+        )
+        root_fallback_codex = (
+            prefix is None
+            and gateway_binding.is_brokered_placeholder
+            and not gw.provider_prefixes
+            and not mapped_codex
+            and (gateway_binding.offline or "/" in gateway_binding.placeholders)
+        )
+        if root_fallback_codex:
+            prefix = ""
+        if prefix is None and not mapped_codex:
             raise ModelBackendError(
                 "gateway_dialect_unsupported",
                 f"gateway {gw.id!r} does not declare a compatible codex_cli provider_prefixes entry",
@@ -2645,12 +2871,48 @@ def _adapt_codex_cli(
 
         codex_flags.extend(["-c", "features.enable_request_compression=false"])
 
+        if gateway_binding.is_brokered_placeholder:
+            for key_var in (
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "OPENAI_BASE_URL",
+                "CHATGPT_BASE_URL",
+                "OPENAI_ORG_ID",
+                "OPENAI_PROJECT",
+                "AZURE_OPENAI_API_KEY",
+                "AZURE_OPENAI_BASE_URL",
+            ):
+                out_env.pop(key_var, None)
+                unset_keys.append(key_var)
+
         # Remap EVERY profile-seeded Codex provider so NO model_providers.<k>.base_url in
         # CODEX_HOME/config.toml can retain a direct external URL or omit X-Csk-Cap.
         for prov_id, entry in sorted(mapped_codex.items()):
             env_name = str(entry["env_name"])
             if not _ENV_NAME_RE.fullmatch(env_name):
                 raise ModelBackendError("gateway_config_invalid", f"invalid codex env_key {env_name!r}")
+            effective_env_key = env_name
+            if gateway_binding.is_brokered_placeholder:
+                matched_pfx = _match_mapped_endpoint_prefix(
+                    gw,
+                    str(entry["endpoint"]),
+                    gateway_binding.proxy_base_url,
+                )
+                entry_ph = gateway_binding.placeholder_for_prefix(matched_pfx)
+                if not entry_ph:
+                    raise ModelBackendError(
+                        "gateway_session_required",
+                        f"brokered_placeholder session is missing placeholder for codex provider {prov_id!r} prefix {matched_pfx!r}",
+                    )
+                out_env.pop(env_name, None)
+                if env_name not in unset_keys:
+                    unset_keys.append(env_name)
+                effective_env_key = (
+                    CSK_GATEWAY_PLACEHOLDER_KEY_ENV
+                    if selected_mapped == prov_id
+                    else _placeholder_env_var_name(prov_id)
+                )
+                out_env[effective_env_key] = entry_ph
             prov_name = "ManagedGateway" if prov_id.lower() == "openai" else f"ManagedGateway-{prov_id}"
             codex_flags.extend(
                 [
@@ -2658,7 +2920,7 @@ def _adapt_codex_cli(
                     "-c", f"model_providers.{prov_id}.base_url={json.dumps(entry['endpoint'])}",
                     "-c", f'model_providers.{prov_id}.wire_api="responses"',
                     "-c", f"model_providers.{prov_id}.requires_openai_auth=false",
-                    "-c", f"model_providers.{prov_id}.env_key={json.dumps(env_name)}",
+                    "-c", f"model_providers.{prov_id}.env_key={json.dumps(effective_env_key)}",
                     "-c", f"model_providers.{prov_id}.env_http_headers={env_http_headers_toml}",
                 ]
             )
@@ -2667,7 +2929,7 @@ def _adapt_codex_cli(
             codex_flags.extend(["-c", f"model_provider={json.dumps(selected_mapped)}"])
             chosen_provider_id = selected_mapped
         else:
-            if not prefix:
+            if prefix is None:
                 raise ModelBackendError(
                     "gateway_dialect_unsupported",
                     f"gateway {gw.id!r} does not declare a compatible codex_cli provider_prefixes entry",
@@ -2681,7 +2943,21 @@ def _adapt_codex_cli(
                     "-c", 'model_providers.csk_gateway.wire_api="responses"',
                 ]
             )
-            if gateway_binding.auth_mode == "subscription":
+            if gateway_binding.is_brokered_placeholder:
+                ph = gateway_binding.placeholder_for_prefix(prefix or "/")
+                if not ph:
+                    raise ModelBackendError(
+                        "gateway_session_required",
+                        f"brokered_placeholder session is missing placeholder for codex_cli prefix {prefix or '/'!r}",
+                    )
+                codex_flags.extend(
+                    [
+                        "-c", "model_providers.csk_gateway.requires_openai_auth=false",
+                        "-c", f"model_providers.csk_gateway.env_key={json.dumps(CSK_GATEWAY_PLACEHOLDER_KEY_ENV)}",
+                    ]
+                )
+                out_env[CSK_GATEWAY_PLACEHOLDER_KEY_ENV] = ph
+            elif gateway_binding.auth_mode == "subscription":
                 codex_flags.extend(["-c", "model_providers.csk_gateway.requires_openai_auth=true"])
             else:
                 env_key = gateway_binding.api_key_env or "OPENAI_API_KEY"
@@ -3148,6 +3424,19 @@ def _adapt_opencode(
         if selected_model:
             requested_models.append(selected_model)
 
+        is_brokered = gateway_binding.is_brokered_placeholder
+        if is_brokered:
+            for amb_key in (
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENROUTER_API_KEY",
+                "OPENCODE_API_KEY",
+            ):
+                out_env.pop(amb_key, None)
+                if amb_key not in unset_keys:
+                    unset_keys.append(amb_key)
+
         # (b) OAuth-bound built-in providers (`openai`, `anthropic`) on 1.18.30 when subscription mode.
         oauth_keys = ("openai", "anthropic")
         if gateway_binding.auth_mode == "subscription":
@@ -3167,25 +3456,40 @@ def _adapt_opencode(
                         bare_sel = req_m.split("/", 1)[1]
                         if bare_sel and bare_sel not in wl:
                             wl.append(bare_sel)
+                builtin_api_key: str | None = None
+                if is_brokered:
+                    builtin_api_key = gateway_binding.placeholder_for_prefix(prefix)
+                    if not builtin_api_key:
+                        raise ModelBackendError(
+                            "gateway_session_required",
+                            f"brokered_placeholder session is missing placeholder for opencode provider {builtin_id!r} prefix {prefix!r}",
+                        )
                 providers_section[builtin_id] = _opencode_build_provider_entry(
                     npm=pinned_npm,
                     api_url=pinned_api,
                     cap_header=cap_header,
                     cap_val=cap_val,
                     whitelist=wl,
+                    api_key=builtin_api_key,
                 )
 
-        # (a) Custom / API-key / non-OAuth providers grouped by distinct (env_name, npm) tuple
-        # so credentials and AI SDK wire dialects never bleed across providers.
-        custom_groups: dict[tuple[str | None, str], dict[str, Any]] = {}
+        # (a) Custom / API-key / non-OAuth providers grouped by distinct (env_name, npm, placeholder_prefix)
+        # tuple so credentials, placeholders, and AI SDK wire dialects never bleed across providers.
+        custom_groups: dict[tuple[str | None, str, str | None], dict[str, Any]] = {}
 
-        def _ensure_custom_group(env_name: str | None, npm: str) -> dict[str, Any]:
-            gkey = (env_name, npm)
+        def _ensure_custom_group(
+            env_name: str | None,
+            npm: str,
+            placeholder_prefix: str | None = None,
+        ) -> dict[str, Any]:
+            gkey = (env_name, npm, placeholder_prefix)
             grp = custom_groups.get(gkey)
             if grp is None:
                 grp = {
                     "env_name": env_name,
                     "npm": npm,
+                    "placeholder_prefix": placeholder_prefix,
+                    "placeholder_value": None,
                     "base_url": None,
                     "models": [],
                     "per_model_api": {},
@@ -3203,7 +3507,21 @@ def _adapt_opencode(
                 if not _ENV_NAME_RE.fullmatch(env_name):
                     raise ModelBackendError("gateway_config_invalid", f"invalid opencode env_name {env_name!r}")
                 entry_npm = _infer_opencode_mapped_npm(prov_key, entry, gw)
-                grp = _ensure_custom_group(env_name, entry_npm)
+                if is_brokered:
+                    matched_pfx = _match_mapped_endpoint_prefix(gw, ep, gateway_binding.proxy_base_url)
+                    entry_ph = gateway_binding.placeholder_for_prefix(matched_pfx)
+                    if not entry_ph:
+                        raise ModelBackendError(
+                            "gateway_session_required",
+                            f"brokered_placeholder session is missing placeholder for opencode provider {prov_key!r} prefix {matched_pfx!r}",
+                        )
+                    out_env.pop(env_name, None)
+                    if env_name not in unset_keys:
+                        unset_keys.append(env_name)
+                    grp = _ensure_custom_group(None, entry_npm, matched_pfx)
+                    grp["placeholder_value"] = entry_ph
+                else:
+                    grp = _ensure_custom_group(env_name, entry_npm)
                 grp["is_profile_mapped"] = True
                 if grp["base_url"] is None:
                     grp["base_url"] = ep
@@ -3220,31 +3538,66 @@ def _adapt_opencode(
                     grp["per_model_api"][mid] = ep
 
         if gateway_binding.auth_mode == "api_key":
-            primary_key = (
-                "openai"
-                if "openai" in gw.provider_prefixes
-                else ("anthropic" if "anthropic" in gw.provider_prefixes else next(iter(sorted(gw.provider_prefixes)), None))
-            )
-            if primary_key is not None and not mapped_oc:
-                ep = f"{gateway_binding.proxy_base_url}{gw.provider_prefixes[primary_key]}"
-                api_npm = "@ai-sdk/anthropic" if primary_key == "anthropic" else "@ai-sdk/openai-compatible"
-                env_name_opt = gateway_binding.api_key_env
-                if env_name_opt is not None and not _ENV_NAME_RE.fullmatch(env_name_opt):
-                    raise ModelBackendError("gateway_config_invalid", f"invalid opencode api_key_env {env_name_opt!r}")
-                grp = _ensure_custom_group(env_name_opt, api_npm)
-                grp["base_url"] = ep
-                grp["source_keys"].append(primary_key)
-                if opencode_models and primary_key in opencode_models:
-                    grp["models"].extend(opencode_models[primary_key])
-                elif primary_key in DEFAULT_OPENCODE_OAUTH_MODELS:
-                    grp["models"].extend(DEFAULT_OPENCODE_OAUTH_MODELS[primary_key])
+            if is_brokered and not mapped_oc and gw.provider_prefixes:
+                for pkey, pprefix in sorted(gw.provider_prefixes.items()):
+                    ep = f"{gateway_binding.proxy_base_url}{pprefix}"
+                    api_npm = (
+                        "@ai-sdk/anthropic"
+                        if pkey == "anthropic"
+                        else ("@ai-sdk/openai" if pkey == "openai" else "@ai-sdk/openai-compatible")
+                    )
+                    ph_val = gateway_binding.placeholder_for_prefix(pprefix)
+                    if not ph_val:
+                        raise ModelBackendError(
+                            "gateway_session_required",
+                            f"brokered_placeholder session is missing placeholder for opencode prefix {pprefix!r}",
+                        )
+                    grp = _ensure_custom_group(None, api_npm, _normalize_placeholder_prefix(pprefix))
+                    grp["placeholder_value"] = ph_val
+                    grp["base_url"] = ep
+                    grp["source_keys"].append(pkey)
+                    if opencode_models and pkey in opencode_models:
+                        grp["models"].extend(opencode_models[pkey])
+                    elif pkey in DEFAULT_OPENCODE_OAUTH_MODELS:
+                        grp["models"].extend(DEFAULT_OPENCODE_OAUTH_MODELS[pkey])
+                    else:
+                        grp["models"].append(f"{pkey}-default")
+            else:
+                primary_key = (
+                    "openai"
+                    if "openai" in gw.provider_prefixes
+                    else ("anthropic" if "anthropic" in gw.provider_prefixes else next(iter(sorted(gw.provider_prefixes)), None))
+                )
+                if primary_key is not None and not mapped_oc:
+                    ep = f"{gateway_binding.proxy_base_url}{gw.provider_prefixes[primary_key]}"
+                    api_npm = "@ai-sdk/anthropic" if primary_key == "anthropic" else "@ai-sdk/openai-compatible"
+                    env_name_opt = gateway_binding.api_key_env
+                    if env_name_opt is not None and not _ENV_NAME_RE.fullmatch(env_name_opt):
+                        raise ModelBackendError("gateway_config_invalid", f"invalid opencode api_key_env {env_name_opt!r}")
+                    grp = _ensure_custom_group(env_name_opt, api_npm)
+                    grp["base_url"] = ep
+                    grp["source_keys"].append(primary_key)
+                    if opencode_models and primary_key in opencode_models:
+                        grp["models"].extend(opencode_models[primary_key])
+                    elif primary_key in DEFAULT_OPENCODE_OAUTH_MODELS:
+                        grp["models"].extend(DEFAULT_OPENCODE_OAUTH_MODELS[primary_key])
         else:
-            # Non-OAuth prefixes (e.g., openrouter / custom) bind under their own (None, npm) group.
+            # Non-OAuth prefixes (e.g., openrouter / custom) bind under their own custom group.
             for pkey, pprefix in sorted(gw.provider_prefixes.items()):
                 if pkey in oauth_keys:
                     continue
                 ep = f"{gateway_binding.proxy_base_url}{pprefix}"
-                grp = _ensure_custom_group(None, "@ai-sdk/openai-compatible")
+                if is_brokered:
+                    ph_val = gateway_binding.placeholder_for_prefix(pprefix)
+                    if not ph_val:
+                        raise ModelBackendError(
+                            "gateway_session_required",
+                            f"brokered_placeholder session is missing placeholder for opencode prefix {pprefix!r}",
+                        )
+                    grp = _ensure_custom_group(None, "@ai-sdk/openai-compatible", _normalize_placeholder_prefix(pprefix))
+                    grp["placeholder_value"] = ph_val
+                else:
+                    grp = _ensure_custom_group(None, "@ai-sdk/openai-compatible")
                 if grp["base_url"] is None:
                     grp["base_url"] = ep
                 grp["source_keys"].append(pkey)
@@ -3253,10 +3606,41 @@ def _adapt_opencode(
                     grp["models"].append(mid)
                     grp["per_model_api"][mid] = ep
 
+        if (
+            is_brokered
+            and not providers_section
+            and not custom_groups
+            and not gw.provider_prefixes
+            and (gateway_binding.offline or "/" in gateway_binding.placeholders)
+        ):
+            root_ph = gateway_binding.placeholder_for_prefix("/")
+            if not root_ph:
+                raise ModelBackendError(
+                    "gateway_session_required",
+                    "brokered_placeholder session is missing root '/' placeholder for opencode",
+                )
+            root_npm = (
+                "@ai-sdk/anthropic"
+                if gateway_binding.placeholder_wire_headers.get("/") == "x-api-key"
+                else "@ai-sdk/openai-compatible"
+            )
+            grp = _ensure_custom_group(None, root_npm, "/")
+            grp["placeholder_value"] = root_ph
+            grp["base_url"] = gateway_binding.proxy_base_url
+            grp["source_keys"].append("default")
+            grp["models"].append("default")
+
         multi_group = len(custom_groups) > 1
-        ordered_groups = sorted(custom_groups.items(), key=lambda kv: (kv[0][0] or "", kv[0][1]))
-        for (env_name_opt, grp_npm), grp in ordered_groups:
-            slot_key = f"gw:{env_name_opt or ''}:{grp_npm}" if multi_group else None
+        ordered_groups = sorted(custom_groups.items(), key=lambda kv: (kv[0][0] or "", kv[0][1], kv[0][2] or ""))
+        for (env_name_opt, grp_npm, ph_pfx), grp in ordered_groups:
+            if multi_group:
+                slot_key = (
+                    f"gw:{env_name_opt or ''}:{grp_npm}:{ph_pfx}"
+                    if ph_pfx is not None
+                    else f"gw:{env_name_opt or ''}:{grp_npm}"
+                )
+            else:
+                slot_key = None
             gid = get_or_create_opencode_provider_id(home, kind="gw", offline=offline, slot_key=slot_key)
             allocated_opaque_ids.append(gid)
             for skey in grp["source_keys"]:
@@ -3273,7 +3657,10 @@ def _adapt_opencode(
                             grp_models.append(req_bare)
             if not grp_models:
                 grp_models.append("default")
-            grp_api_key = ("{env:" + env_name_opt + "}") if env_name_opt else None
+            if grp["placeholder_value"] is not None:
+                grp_api_key: str | None = str(grp["placeholder_value"])
+            else:
+                grp_api_key = ("{env:" + env_name_opt + "}") if env_name_opt else None
             providers_section[gid] = _opencode_build_provider_entry(
                 npm=grp_npm,
                 api_url=str(grp["base_url"]),
@@ -3585,7 +3972,7 @@ def _adapt_pi(
         builtin_map: tuple[tuple[str, tuple[str, ...], str], ...] = (
             ("anthropic", ("anthropic",), "anthropic-messages"),
             ("openai", ("openai",), "openai-responses"),
-            ("openai-codex", ("chatgpt_codex", "openai"), "openai-responses"),
+            ("openai-codex", ("chatgpt_codex", "codex", "openai"), "openai-responses"),
             ("openrouter", ("openrouter",), "openai-completions"),
         )
         enabled_count = 0
@@ -3611,12 +3998,21 @@ def _adapt_pi(
             for mid in model_list:
                 clean_mid = validate_pi_untrusted_string(mid, context=f"models.{pi_prov}")
                 models_entries.append({"id": clean_mid, "name": clean_mid})
-            providers_doc[pi_prov] = {
+            entry_doc: dict[str, Any] = {
                 "baseUrl": base_url,
                 "api": api_kind,
                 "headers": {cap_header: cap_ref},
                 "models": models_entries,
             }
+            if gateway_binding.is_brokered_placeholder:
+                ph_val = gateway_binding.placeholder_for_prefix(prefix)
+                if not ph_val:
+                    raise ModelBackendError(
+                        "gateway_session_required",
+                        f"brokered_placeholder session is missing placeholder for pi provider {pi_prov!r} prefix {prefix!r}",
+                    )
+                entry_doc["apiKey"] = validate_pi_untrusted_string(ph_val, context=f"placeholder.{pi_prov}")
+            providers_doc[pi_prov] = entry_doc
             enabled_pi_providers.add(pi_prov)
             enabled_count += 1
 
@@ -3627,19 +4023,64 @@ def _adapt_pi(
             env_name = str(entry["env_name"])
             if not _ENV_NAME_RE.fullmatch(env_name):
                 raise ModelBackendError("gateway_config_invalid", f"invalid pi provider env_name {env_name!r}")
-            allowed_pi_env_names.add(env_name)
             models_entries = []
             for mid in entry.get("models", ()):
                 clean_mid = validate_pi_untrusted_string(str(mid), context=f"profile.{clean_pid}.model")
                 models_entries.append({"id": clean_mid, "name": clean_mid})
+            if gateway_binding.is_brokered_placeholder:
+                matched_pfx = _match_mapped_endpoint_prefix(gw, ep, gateway_binding.proxy_base_url)
+                entry_ph = gateway_binding.placeholder_for_prefix(matched_pfx)
+                if not entry_ph:
+                    raise ModelBackendError(
+                        "gateway_session_required",
+                        f"brokered_placeholder session is missing placeholder for pi provider {clean_pid!r} prefix {matched_pfx!r}",
+                    )
+                pi_api_key = validate_pi_untrusted_string(entry_ph, context=f"placeholder.{clean_pid}")
+            else:
+                allowed_pi_env_names.add(env_name)
+                pi_api_key = f"${{{env_name}}}"
             providers_doc[clean_pid] = {
                 "baseUrl": ep,
-                "apiKey": f"${{{env_name}}}",
+                "apiKey": pi_api_key,
                 "api": "openai-completions",
                 "headers": {cap_header: cap_ref},
                 "models": models_entries,
             }
             enabled_pi_providers.add(clean_pid)
+            enabled_count += 1
+
+        if (
+            enabled_count == 0
+            and gateway_binding.is_brokered_placeholder
+            and not gw.provider_prefixes
+            and (gateway_binding.offline or "/" in gateway_binding.placeholders)
+        ):
+            root_ph = gateway_binding.placeholder_for_prefix("/")
+            if not root_ph:
+                raise ModelBackendError(
+                    "gateway_session_required",
+                    "brokered_placeholder session is missing root '/' placeholder for pi",
+                )
+            root_is_anth = gateway_binding.placeholder_wire_headers.get("/") == "x-api-key"
+            root_prov = "anthropic" if root_is_anth else "openai"
+            root_api = "anthropic-messages" if root_is_anth else "openai-responses"
+            model_list = (
+                list(pi_models[root_prov])
+                if pi_models and root_prov in pi_models
+                else list(DEFAULT_PI_MODELS_BY_PROVIDER.get(root_prov, ()))
+            )
+            models_entries = [
+                {"id": validate_pi_untrusted_string(mid, context=f"models.{root_prov}"), "name": mid}
+                for mid in model_list
+            ]
+            providers_doc[root_prov] = {
+                "baseUrl": gateway_binding.proxy_base_url,
+                "apiKey": validate_pi_untrusted_string(root_ph, context=f"placeholder.{root_prov}"),
+                "api": root_api,
+                "headers": {cap_header: cap_ref},
+                "models": models_entries,
+            }
+            enabled_pi_providers.add(root_prov)
             enabled_count += 1
 
         if enabled_count == 0:

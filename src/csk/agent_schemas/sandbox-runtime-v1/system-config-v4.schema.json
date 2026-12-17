@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://relux-works.github.io/curator-spec/schemas/sandbox-runtime-v1/system-config-v4.schema.json",
+  "title": "CocoaSkills enforced system configuration schema 4",
+  "description": "System policy schema 4 extending system-config-v3 with custody tier floors, sandbox bypass requirements, per-profile monotone permission locks, slot cloning locks, sandbox configuration locks, and gateway chain locks.",
+  "type": "object",
+  "required": [
+    "schema_version"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 4,
+      "type": "integer"
+    },
+    "locked": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "enum": [
+              "audit_registries",
+              "disable_builtin_registries",
+              "allowed_sources",
+              "audit",
+              "security_posture",
+              "catalogs",
+              "environments.overlays_allowed",
+              "environments.precedence",
+              "environments.mcp_package_allowlist",
+              "environments.passable_env_names",
+              "environments.require_current_profile",
+              "environments.transitive_system_modules",
+              "environments.isolation",
+              "environments.provider_directories",
+              "environments.source_signers",
+              "environments.require_source_signers",
+              "environments.permissions",
+              "environments.sandbox",
+              "environments.allow_slot_cloning",
+              "network.route",
+              "network.gateway",
+              "network.allowed_gateway_origins",
+              "network.sensitive_egress",
+              "network.allow_local_models",
+              "network.allowed_model_fetchers",
+              "network.allowed_model_hosts",
+              "network.local_file_allowed_roots",
+              "network.allow_gateway_templates",
+              "network.gateways",
+              "network.gateway_aliases",
+              "network.internal_no_proxy_suffixes",
+              "network.chains",
+              "permissions.allow_destructive_bypass",
+              "permissions.allow_destructive_bypass_in_sandbox",
+              "defaults.harness",
+              "security.min_custody_tier",
+              "sandbox.required_for_bypass"
+            ]
+          },
+          {
+            "type": "string",
+            "pattern": "^environments\\.permissions\\.[a-z0-9][a-z0-9._-]{0,63}$"
+          }
+        ]
+      },
+      "uniqueItems": true
+    },
+    "skills_root": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/skills_root"
+    },
+    "default_agents": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/default_agents"
+    },
+    "preferred_locale": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/preferred_locale"
+    },
+    "adapter_mode": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/adapter_mode"
+    },
+    "worktree_alias_pattern": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/worktree_alias_pattern"
+    },
+    "projects": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/projects"
+    },
+    "allowed_sources": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/allowed_sources"
+    },
+    "disable_builtin_registries": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/disable_builtin_registries"
+    },
+    "audit": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/audit"
+    },
+    "audit_registries": {
+      "$ref": "../v1/manager-config-v1.schema.json#/properties/audit_registries"
+    },
+    "security_posture": {
+      "enum": [
+        "hardened"
+      ]
+    },
+    "environments": {
+      "$ref": "#/$defs/environmentsV4"
+    },
+    "network": {
+      "$ref": "manager-config-v11.schema.json#/$defs/networkV11"
+    },
+    "catalogs": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/catalogs"
+    },
+    "defaults": {
+      "$ref": "../network-gateway-v1/manager-config-v10.schema.json#/$defs/defaults"
+    },
+    "permissions": {
+      "$ref": "manager-config-v11.schema.json#/$defs/permissionsV11"
+    },
+    "security": {
+      "$ref": "manager-config-v11.schema.json#/$defs/securityPolicy"
+    },
+    "sandbox": {
+      "$ref": "manager-config-v11.schema.json#/$defs/sandboxPolicy"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "environmentsV4": {
+      "type": "object",
+      "properties": {
+        "overlays_allowed": {
+          "$ref": "../v1/manager-config-v2.schema.json#/$defs/environments/properties/overlays_allowed"
+        },
+        "precedence": {
+          "$ref": "../v1/manager-config-v2.schema.json#/$defs/environments/properties/precedence"
+        },
+        "mcp_package_allowlist": {
+          "$ref": "../v1/manager-config-v2.schema.json#/$defs/environments/properties/mcp_package_allowlist"
+        },
+        "passable_env_names": {
+          "$ref": "../v1/manager-config-v2.schema.json#/$defs/environments/properties/passable_env_names"
+        },
+        "require_current_profile": {
+          "$ref": "../v1/manager-config-v2.schema.json#/$defs/environments/properties/require_current_profile"
+        },
+        "transitive_system_modules": {
+          "enum": [
+            "error"
+          ]
+        },
+        "provider_directories": {
+          "$ref": "../v1/manager-config-v2.schema.json#/$defs/environments/properties/provider_directories"
+        },
+        "source_signers": {
+          "$ref": "../v1/manager-config-v2.schema.json#/$defs/environments/properties/source_signers"
+        },
+        "require_source_signers": {
+          "enum": [
+            true
+          ]
+        },
+        "isolation": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "propertyNames": {
+              "$ref": "../v1/common.schema.json#/$defs/identifier"
+            },
+            "additionalProperties": {
+              "enum": [
+                "shared",
+                "isolated"
+              ]
+            }
+          }
+        },
+        "permissions": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/identifier"
+          },
+          "additionalProperties": {
+            "enum": [
+              "native",
+              "sandboxed_bypass",
+              "yolo"
+            ]
+          }
+        },
+        "sandbox": {
+          "$ref": "manager-config-v11.schema.json#/$defs/environmentsV11/properties/sandbox"
+        },
+        "allow_slot_cloning": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -274,7 +274,7 @@ def _v0250_cli_operation(cmd, tmp_path, monkeypatch, capsys, field, value):
             argv = ["gateway", "list"]
         elif op == "alias":
             argv = ["gateway", "alias", value, "corp"]
-        elif op in {"show", "sync", "remove", "login", "logout", "status"}:
+        elif op in {"show", "sync", "remove", "login", "logout", "set-secret", "status"}:
             argv = ["gateway", op, value]
         else:
             return False
@@ -389,6 +389,30 @@ def _v0250_cli_operation(cmd, tmp_path, monkeypatch, capsys, field, value):
         assert terminal_document(combined) == combined
         assert "\nremediation: FORGED" not in combined
         return code in (0, 2, 3)
+    if cmd[:3] == ("env", "config", "validate") and len(cmd) == 4:
+        schema = cmd[3]
+        version = {"manager-config-v11": 11, "system-config-v4": 4}.get(schema)
+        if version is None:
+            return False
+        bad_path = tmp_path / f"bad-{schema}.json"
+        bad_path.write_text(json.dumps({"schema_version": version, value: True}), encoding="utf-8")
+        bad_code = cli.main(["env", "config", "validate", schema, str(bad_path)])
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert terminal_document(combined) == combined
+        assert "\nremediation: FORGED" not in combined
+        assert bad_code == 3
+        good_doc = (
+            {"schema_version": 11, "skills_root": str(tmp_path / "skills"), "projects": {}}
+            if schema == "manager-config-v11"
+            else {"schema_version": 4}
+        )
+        good_path = tmp_path / f"good-{schema}.json"
+        good_path.write_text(json.dumps(good_doc), encoding="utf-8")
+        good_code = cli.main(["env", "config", "validate", schema, str(good_path)])
+        captured_good = capsys.readouterr()
+        assert good_code == 0 and not captured_good.out and not captured_good.err
+        return True
     return False
 
 
@@ -402,8 +426,9 @@ _V0250_COMMANDS = {
     **{("config", op): (_partial(_v0250_cli_operation, ("config", op)), ("key",)) for op in ("get", "set", "unset", "effective")},
     **{("project", op): (_partial(_v0250_cli_operation, ("project", op)), ("target",)) for op in ("init", "install", "update", "status", "remove", "set")},
     **{("project", "trust", op): (_partial(_v0250_cli_operation, ("project", "trust", op)), ("policy",)) for op in ("add", "list", "remove", "unbind")},
-    **{("gateway", op): (_partial(_v0250_cli_operation, ("gateway", op)), ("gateway",)) for op in ("add", "alias", "list", "login", "logout", "remove", "show", "status", "sync")},
+    **{("gateway", op): (_partial(_v0250_cli_operation, ("gateway", op)), ("gateway",)) for op in ("add", "alias", "list", "login", "logout", "remove", "set-secret", "show", "status", "sync")},
     **{("env", "login", alias): (_partial(custody_case, ("login", alias)), ("selector",)) for alias in ("agy", "claude", "claude-code", "codex", "codex-cli")},
+    **{("env", "config", "validate", schema): (_partial(_v0250_cli_operation, ("env", "config", "validate", schema)), ("schema",)) for schema in ("manager-config-v11", "system-config-v4")},
     **{("catalog", op): (_partial(_v0250_cli_operation, ("catalog", op)), ("catalog",)) for op in ("add", "list", "remove", "show", "update")},
     **{("local-model", op): (_partial(_v0250_cli_operation, ("local-model", op)), ("local-model",)) for op in ("add", "install", "list", "recommend", "remove", "search", "show", "start", "status", "stop")},
     ("skill", "add"): (_partial(_v0250_cli_operation, ("skill", "add")), ("skill",)),
