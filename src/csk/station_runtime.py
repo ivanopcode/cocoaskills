@@ -10,6 +10,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import (
+    agent_env,
     config,
     gateway_chain,
     gateway_config,
@@ -27,6 +29,7 @@ from . import (
     profile_slots,
     project_resolver,
     protocol_json,
+    sandbox_runtime,
 )
 from .agent_profiles import load_profile
 from .agent_profiles_store import ProfileError
@@ -543,7 +546,8 @@ class Headless:
         gateway_session: gateway_sidecar.GatewaySession | None = None,
         auto_acquire_gateway: bool = False,
     ):
-        from .agent_run import launch_plan
+        from . import agent_run
+
         self.record = record
         self.fragment = fragment
         self.path = path
@@ -560,18 +564,36 @@ class Headless:
         csk_home = path.parent.parent
         machine_cfg = _load_station_machine_config(csk_home)
         station_project_id = resolve_station_project_id(csk_home, record, machine_cfg=machine_cfg)
-        _, self.slot_tag = _resolve_station_profile_and_slot(
+        resolved_profile, self.slot_tag = _resolve_station_profile_and_slot(
             record,
             machine_cfg=machine_cfg,
             project_id=station_project_id,
             env_id=self.env_id,
         )
+        root_profile = resolved_profile or str(fragment["profile"]["name"])
+        self._tier2_sandbox = False
+        self._workspace_isolation: sandbox_runtime.WorkspaceIsolation = "ro_git_hooks"
+        self._sandbox_session_dir: Path | None = None
+        self._settings_path: Path | None = None
+        self._ca_bundle_path: Path | None = None
         try:
+            prepare_tier2 = agent_run._should_enable_tier2_sandbox(
+                machine_cfg,
+                root_profile=root_profile,
+                project_id=station_project_id,
+                cli_sandbox=False,
+            )
+            if prepare_tier2:
+                sb_sess = Path(tempfile.mkdtemp(prefix="csk-stsess-"))
+                with contextlib.suppress(OSError):
+                    os.chmod(sb_sess, 0o700)
+                self._sandbox_session_dir = sb_sess
+                self._cleanup_callbacks.append(agent_run._make_cleanup_sandbox_dir(sb_sess))
             if auto_acquire_gateway and self.gateway_session is None:
                 self._gateway_lease = StationGatewayLease.acquire(csk_home, record)
                 if self._gateway_lease is not None:
                     self.gateway_session = self._gateway_lease.session
-            self.base, self.env = launch_plan(
+            planned = agent_run._build_launch_plan(
                 csk_home,
                 fragment,
                 model=record["agent"]["model"],
@@ -583,10 +605,19 @@ class Headless:
                 expected_chain_digest=(
                     self._gateway_lease.chain_digest_sha256 if self._gateway_lease is not None else None
                 ),
-                cleanup_callbacks=self._cleanup_callbacks,
+                offline=False,
+                session_dir=self._sandbox_session_dir,
                 cwd=Path(record["project"]),
                 slot_tag=self.slot_tag,
             )
+            if planned.cleanup_callbacks:
+                self._cleanup_callbacks.extend(planned.cleanup_callbacks)
+            self.base = list(planned.argv)
+            self.env = dict(planned.env)
+            self._tier2_sandbox = planned.sandbox_tier == sandbox_runtime.SANDBOX_TIER_TIER2
+            self._workspace_isolation = planned.workspace_isolation
+            self._settings_path = planned.settings_path
+            self._ca_bundle_path = planned.ca_bundle_path
             apply_mail(record, path, self.base, self.env)
             self.env["CSK_STATION_ID"] = record["id"]
         except BaseException:
@@ -631,7 +662,17 @@ class Headless:
             args.append("-")
         elif self.env_id == "pi":
             session = session or str(uuid.uuid4())
-            args = ["-p", "--session-dir", str(self.path / "pi-sessions"), "--session-id", session, "--mode", "json"]
+            if self._tier2_sandbox:
+                pi_home = agent_env.managed_home(
+                    self.path.parent.parent,
+                    self.env_id,
+                    str(self.fragment["profile"]["name"]),
+                    slot_tag=self.slot_tag,
+                )
+                pi_sessions = pi_home / "pi-sessions"
+            else:
+                pi_sessions = self.path / "pi-sessions"
+            args = ["-p", "--session-dir", str(pi_sessions), "--session-id", session, "--mode", "json"]
         elif self.env_id == "antigravity":
             args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"]
             if session:
@@ -674,19 +715,65 @@ class Headless:
         payload = text.encode()
         if self.env_id == "antigravity":
             payload = protocol_json.canonical_bytes({"event": "user", "message": {"content": text}}) + b"\n"
+        turn_cleanups: list[Callable[[], None]] = []
         with self.lock:
             if self.stopping or self.child or self.group:
                 raise NoStart("station_not_idle")
+            from . import agent_run
             from .agent_run import _bind_process_for_slot
 
             root = self.path.parent.parent
+            spawn_cmd = cmd
+            spawn_env = self.env
+            spawn_pass_fds: tuple[int, ...] = (self.lease_fd,)
+            if self._tier2_sandbox:
+                home_path = agent_env.managed_home(
+                    root,
+                    self.env_id,
+                    str(self.fragment["profile"]["name"]),
+                    slot_tag=self.slot_tag,
+                )
+                try:
+                    spawn_cmd, spawn_env, _prepared = agent_run.prepare_tier2_sandbox_execution(
+                        root,
+                        env_id=self.env_id,
+                        home=home_path,
+                        workspace_dir=Path(self.record["project"]),
+                        child_argv=cmd,
+                        child_env=self.env,
+                        workspace_isolation=self._workspace_isolation,
+                        session_dir=self._sandbox_session_dir,
+                        gateway_session=self.gateway_session,
+                        fragment=self.fragment,
+                        settings_path=self._settings_path,
+                        ca_bundle_path=self._ca_bundle_path,
+                        cleanup_callbacks=turn_cleanups,
+                        cwd=Path(self.record["project"]),
+                    )
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        run_station_cleanup(turn_cleanups)
+                    raise
+                if sys.platform != "win32" and self.lease_fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.set_inheritable(self.lease_fd, False)
+                spawn_pass_fds = ()
             self._station_reservation(root, reserve=True)
             try:
-                child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL, cwd=self.record["project"], env=self.env,
-                                         start_new_session=True, pass_fds=(self.lease_fd,))
+                child = subprocess.Popen(
+                    spawn_cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    cwd=self.record["project"],
+                    env=spawn_env,
+                    start_new_session=True,
+                    pass_fds=spawn_pass_fds,
+                )
             except OSError as exc:
                 self._station_reservation(root, reserve=False)
+                with contextlib.suppress(Exception):
+                    run_station_cleanup(turn_cleanups)
                 raise NoStart("station_runtime_start_failed") from exc
             self.child = child
             self.group = child.pid
@@ -748,6 +835,9 @@ class Headless:
                 raise
             return completed(self.env_id, io.BytesIO(raw), session, self.record["project"])
         finally:
+            if turn_cleanups:
+                with contextlib.suppress(Exception):
+                    run_station_cleanup(turn_cleanups)
             with self.lock:
                 if child.poll() is not None:
                     self.child = None

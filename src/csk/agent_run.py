@@ -16,12 +16,15 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import tomllib
-from typing import Any, Literal
+from typing import Any, Literal, cast
 import unicodedata
+import urllib.parse
 import uuid
 
 from . import (
@@ -42,6 +45,7 @@ from . import (
     model_backend,
     profile_slots,
     protocol_json,
+    sandbox_runtime,
 )
 from .agent_config import validate_wire
 from .agent_env_adapters import (
@@ -466,10 +470,35 @@ _CORE_SYNTHESIZED_LAUNCH_ENV_EXACT: frozenset[str] = frozenset(
 _QUALIFIED_DESTRUCTIVE_BYPASS_VERSIONS: Mapping[str, frozenset[str]] = {
     "claude_code": frozenset({"2.1.261", "2.1.345"}),
 }
+_QUALIFIED_SANDBOX_DESTRUCTIVE_BYPASS_VERSIONS: Mapping[str, frozenset[str]] = {
+    "claude_code": frozenset({"2.1.261", "2.1.345"}),
+    "codex_cli": frozenset({"0.153.2"}),
+}
 DESTRUCTIVE_BYPASS_ENV = model_backend.CLAUDE_DESTRUCTIVE_BYPASS_ENV
 _CLAUDE_VERSION_PROBE_TIMEOUT = 5.0
 _CLAUDE_VERSION_PROBE_MAX_BYTES = 4096
 _CLAUDE_VERSION_RE = re.compile(r"(\d{1,4}\.\d{1,4}\.\d{1,6})(?:\s+\(Claude Code\))?")
+_CODEX_VERSION_RE = re.compile(r"(?:codex(?:-cli)?\s+)?(\d{1,4}\.\d{1,4}\.\d{1,6})(?:[\s+-].*)?")
+
+
+class SandboxPolicyError(ValueError):
+    """Typed refusal for Tier 2 OS sandbox unavailability or policy violations (exit 3)."""
+
+    def __init__(
+        self,
+        code: str,
+        detail: str = "",
+        *,
+        reason_code: str | None = None,
+    ) -> None:
+        self.code = code
+        self.detail = detail
+        self.reason_code = reason_code or code
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def _translate_sandbox_runtime_error(exc: sandbox_runtime.SandboxRuntimeError) -> SandboxPolicyError:
+    return SandboxPolicyError(exc.code, exc.detail, reason_code=exc.reason_code)
 _CLAUDE_VERSION_PROBE_ENV_NAMES: tuple[str, ...] = (
     "HOME",
     "USERPROFILE",
@@ -529,6 +558,43 @@ def parse_claude_version(raw: str | None) -> str | None:
     if not lines:
         return None
     match = _CLAUDE_VERSION_RE.fullmatch(lines[0].strip())
+    return match.group(1) if match else None
+
+
+def probe_codex_version(
+    executable: str,
+    *,
+    path_env: str | None = None,
+    timeout: float = _CLAUDE_VERSION_PROBE_TIMEOUT,
+) -> str | None:
+    """Run ``<codex> --version`` without a shell under a scrubbed env and bounded timeout."""
+    try:
+        proc = subprocess.run(
+            [executable, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_claude_version_probe_env(path_env),
+            timeout=timeout,
+            check=False,
+            shell=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    text = proc.stdout[:_CLAUDE_VERSION_PROBE_MAX_BYTES].decode("utf-8", errors="replace").strip()
+    return text or None
+
+
+def parse_codex_version(raw: str | None) -> str | None:
+    """Strictly parse ``codex --version`` output (e.g. ``codex-cli 0.153.2`` or ``0.153.2``)."""
+    if not isinstance(raw, str):
+        return None
+    lines = raw.strip().splitlines()
+    if not lines:
+        return None
+    match = _CODEX_VERSION_RE.fullmatch(lines[0].strip())
     return match.group(1) if match else None
 
 
@@ -640,6 +706,14 @@ def _is_destructive_bypass_build_qualified(ident: str, harness_version: str | No
     evidence of the binary that will actually run.
     """
     qualified = _QUALIFIED_DESTRUCTIVE_BYPASS_VERSIONS.get(ident)
+    if not qualified or harness_version is None:
+        return False
+    return harness_version in qualified
+
+
+def _is_sandbox_destructive_bypass_build_qualified(ident: str, harness_version: str | None = None) -> bool:
+    """Return whether an observed harness version is qualified for in-sandbox destructive bypass."""
+    qualified = _QUALIFIED_SANDBOX_DESTRUCTIVE_BYPASS_VERSIONS.get(ident)
     if not qualified or harness_version is None:
         return False
     return harness_version in qualified
@@ -1634,6 +1708,547 @@ class PlannedLaunch:
     symbolic_local_model: dict[str, Any] | None = None
     chain_digest_sha256: str | None = None
     slot_tag: str | None = None
+    sandbox_tier: sandbox_runtime.SandboxTier = "none"
+    sandbox_driver: sandbox_runtime.SandboxDriver = "none"
+    workspace_isolation: sandbox_runtime.WorkspaceIsolation = "ro_git_hooks"
+    sandboxed_bypass: bool = False
+    destructive_bypass_in_sandbox: bool = False
+
+
+_VALID_WORKSPACE_ISOLATION_MODES: frozenset[str] = frozenset({"ro_git_hooks", "clone_or_cow"})
+_SANDBOX_HARNESS_MANAGED_RO_FILES: Mapping[str, tuple[str, ...]] = {
+    "claude_code": ("settings.json", ".claude.json"),
+    "codex_cli": ("config.toml", "csk-mcp.config.toml"),
+    "opencode": ("opencode.json",),
+    "pi": ("models.json", "settings.json", "SYSTEM.md", "APPEND_SYSTEM.md"),
+    "antigravity": ("config/mcp_config.json",),
+}
+_SANDBOX_STATIC_RO_ROOTS: tuple[Path, ...] = (
+    Path("/usr"),
+    Path("/bin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/sbin"),
+    Path("/etc"),
+)
+
+
+def _validate_workspace_isolation_arg(raw: str | None) -> sandbox_runtime.WorkspaceIsolation | None:
+    if raw is None:
+        return None
+    if raw not in _VALID_WORKSPACE_ISOLATION_MODES:
+        raise ValueError(
+            f"invalid_argument: --workspace-isolation must be 'ro_git_hooks' or 'clone_or_cow' (got {raw!r})"
+        )
+    return cast(sandbox_runtime.WorkspaceIsolation, raw)
+
+
+def _resolve_sandbox_config_layer(
+    machine_cfg: config.GlobalConfig,
+    *,
+    root_profile: str | None,
+    project_id: str | None,
+    cli_sandbox: bool = False,
+    cli_workspace_isolation: str | None = None,
+) -> tuple[bool, sandbox_runtime.WorkspaceIsolation, bool, bool]:
+    """Resolve Tier 2 sandbox settings strictly from ``config.json`` + System Policy.
+
+    Never reads ``launch-defaults.json`` so headless non-TTY workers behave identically
+    to interactive launches. Returns ``(sandbox_enabled, workspace_isolation,
+    config_requests_adb_sandbox, profile_or_project_adb_opt_in)``.
+    """
+    validated_cli_wi = _validate_workspace_isolation_arg(cli_workspace_isolation)
+    sb_profile = machine_cfg.environments_sandbox.get(root_profile) if root_profile else None
+    sb_project = (
+        machine_cfg.projects[project_id].sandbox
+        if project_id and project_id in machine_cfg.projects
+        else None
+    )
+    sb_locked = "environments.sandbox" in agent_config.system_locks()
+
+    configured_enabled = bool(sb_profile.enabled) if sb_profile is not None else False
+    effective_wi: sandbox_runtime.WorkspaceIsolation = (
+        sb_profile.workspace_isolation if sb_profile is not None else "ro_git_hooks"
+    )
+    if sb_project is not None:
+        if sb_locked and sb_profile is not None:
+            if sb_profile.enabled and not sb_project.enabled:
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    "projects.<id>.sandbox.enabled=false weakens locked system environments.sandbox policy",
+                )
+            if sb_profile.workspace_isolation == "clone_or_cow" and sb_project.workspace_isolation != "clone_or_cow":
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    "projects.<id>.sandbox.workspace_isolation weakens locked system environments.sandbox policy",
+                )
+        configured_enabled = bool(sb_project.enabled) or (sb_locked and configured_enabled)
+        if sb_locked and effective_wi == "clone_or_cow":
+            effective_wi = "clone_or_cow"
+        else:
+            effective_wi = sb_project.workspace_isolation
+
+    if validated_cli_wi is not None:
+        if sb_locked and effective_wi == "clone_or_cow" and validated_cli_wi != "clone_or_cow":
+            raise launch_defaults.LaunchDefaultsError(
+                "policy_widening_forbidden",
+                "--workspace-isolation weakens locked system environments.sandbox policy",
+            )
+        effective_wi = validated_cli_wi
+
+    sandbox_enabled = bool(cli_sandbox) or configured_enabled
+    profile_or_project_adb_opt_in = bool(
+        (sb_profile is not None and sb_profile.allow_destructive_bypass_in_sandbox)
+        or (sb_project is not None and sb_project.allow_destructive_bypass_in_sandbox)
+    )
+    config_requests_adb_sandbox = bool(
+        machine_cfg.permissions.allow_destructive_bypass_in_sandbox or profile_or_project_adb_opt_in
+    )
+    return sandbox_enabled, effective_wi, config_requests_adb_sandbox, profile_or_project_adb_opt_in
+
+
+def _should_enable_tier2_sandbox(
+    machine_cfg: config.GlobalConfig,
+    *,
+    root_profile: str | None,
+    project_id: str | None,
+    cli_sandbox: bool = False,
+) -> bool:
+    """Return True when Tier 2 sandbox is activated by CLI flag or config.json/System Policy."""
+    enabled, _, _, _ = _resolve_sandbox_config_layer(
+        machine_cfg,
+        root_profile=root_profile,
+        project_id=project_id,
+        cli_sandbox=cli_sandbox,
+    )
+    return enabled
+
+
+def _collect_sandbox_managed_ro_paths(
+    home: Path,
+    env_id: str,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Mechanically collect non-symlink managed read-only directories and files inside ``home``."""
+    adapter = ADAPTERS[env_id]
+    ro_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    def _add_ro_dir(candidate: Path) -> None:
+        if os.path.islink(candidate):
+            return
+        if os.path.lexists(candidate) and not candidate.is_dir():
+            return
+        key = os.path.realpath(os.fspath(candidate))
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            ro_dirs.append(candidate)
+
+    if adapter.skills:
+        _add_ro_dir(home / adapter.skills)
+    _add_ro_dir(home / ".agent-context")
+
+    ro_files: list[Path] = []
+    seen_files: set[str] = set()
+
+    def _add_ro_file(candidate: Path) -> None:
+        if os.path.islink(candidate):
+            return
+        if os.path.lexists(candidate) and not candidate.is_file():
+            return
+        key = os.path.realpath(os.fspath(candidate))
+        if key not in seen_files:
+            seen_files.add(key)
+            ro_files.append(candidate)
+
+    for baseline in ("models.json", "CLAUDE.md", "AGENTS.md", ".agent-environment.json"):
+        _add_ro_file(home / baseline)
+    if adapter.root:
+        _add_ro_file(home / adapter.root)
+    for harness_rel in _SANDBOX_HARNESS_MANAGED_RO_FILES.get(env_id, ()):
+        _add_ro_file(home / harness_rel)
+
+    marker_path = home / ".agent-environment.json"
+    if os.path.lexists(marker_path) and not os.path.islink(marker_path) and marker_path.is_file():
+        with contextlib.suppress(OSError, ValueError, protocol_json.ProtocolJSONError):
+            marker_doc = protocol_json.loads(protocol_json.read_bytes(marker_path, follow_symlinks=False))
+            surfaces = marker_doc.get("surfaces") if isinstance(marker_doc, dict) else None
+            if isinstance(surfaces, dict):
+                for surface_entry in surfaces.values():
+                    paths_list = surface_entry.get("paths") if isinstance(surface_entry, dict) else None
+                    if not isinstance(paths_list, list):
+                        continue
+                    for rel in paths_list:
+                        if isinstance(rel, str) and rel and not rel.startswith("/") and ".." not in Path(rel).parts:
+                            _add_ro_file(home / rel)
+
+    return tuple(ro_dirs), tuple(ro_files)
+
+
+def _is_path_equal_or_under(candidate: Path, ancestor: Path) -> bool:
+    try:
+        candidate.relative_to(ancestor)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_safe_extra_ro_candidate(
+    candidate_real: Path,
+    *,
+    user_home_real: Path,
+    csk_home_real: Path,
+    already_mounted: Sequence[Path],
+) -> bool:
+    """Return True iff ``candidate_real`` is a safe read-only toolchain prefix."""
+    if not candidate_real.exists():
+        return False
+    if str(candidate_real) == "/" or candidate_real == user_home_real or candidate_real == csk_home_real:
+        return False
+    if _is_path_equal_or_under(user_home_real, candidate_real) or _is_path_equal_or_under(
+        csk_home_real, candidate_real
+    ):
+        return False
+    if any(_is_path_equal_or_under(candidate_real, root) for root in already_mounted):
+        return False
+    for _, rel_parts, _ in sandbox_runtime._USER_CREDENTIAL_DENY_SPECS:
+        cred_path = user_home_real.joinpath(*rel_parts)
+        if _is_path_equal_or_under(candidate_real, cred_path) or _is_path_equal_or_under(
+            cred_path, candidate_real
+        ):
+            return False
+    for _, rel_parts, _ in sandbox_runtime._CURATOR_SENSITIVE_SUBTREES:
+        sub_path = csk_home_real.joinpath(*rel_parts)
+        if _is_path_equal_or_under(candidate_real, sub_path) or _is_path_equal_or_under(
+            sub_path, candidate_real
+        ):
+            return False
+    return True
+
+
+def _extract_shebang_interpreter(executable: Path) -> Path | None:
+    """Return the absolute interpreter path from a script's ``#!`` header, or None."""
+    try:
+        st = executable.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with open(executable, "rb") as fh:
+            first_line = fh.readline(512)
+    except OSError:
+        return None
+    if not first_line.startswith(b"#!"):
+        return None
+    try:
+        header = first_line[2:].decode("utf-8", errors="ignore").strip()
+    except ValueError:
+        return None
+    if not header:
+        return None
+    tokens = header.split()
+    if not tokens:
+        return None
+    first = Path(tokens[0])
+    if first.is_absolute():
+        return first
+    return None
+
+
+def _collect_sandbox_extra_ro_paths(
+    child_argv: Sequence[str],
+    *,
+    csk_home: Path,
+    workspace_rw: Path,
+    home_slot_data_rw: Path,
+    store_ro: Path,
+    session_dir_ro: Path,
+    fragment: Mapping[str, Any] | None = None,
+    settings_path: Path | None = None,
+    ca_bundle_path: Path | None = None,
+    user_home: Path | None = None,
+) -> tuple[Path, ...]:
+    """Mechanically collect read-only toolchain prefixes needed by the harness binary."""
+    user_home_real = Path(os.path.realpath(os.fspath(user_home or Path.home())))
+    csk_home_real = Path(os.path.realpath(os.fspath(csk_home)))
+    already_mounted: tuple[Path, ...] = (
+        *_SANDBOX_STATIC_RO_ROOTS,
+        Path(os.path.realpath(os.fspath(workspace_rw))),
+        Path(os.path.realpath(os.fspath(home_slot_data_rw))),
+        Path(os.path.realpath(os.fspath(store_ro))),
+        Path(os.path.realpath(os.fspath(session_dir_ro))),
+    )
+
+    extra: list[Path] = []
+    seen: set[str] = set()
+
+    def _maybe_add(path: Path | None) -> None:
+        if path is None:
+            return
+        real = Path(os.path.realpath(os.fspath(path)))
+        if not _is_safe_extra_ro_candidate(
+            real,
+            user_home_real=user_home_real,
+            csk_home_real=csk_home_real,
+            already_mounted=already_mounted,
+        ):
+            return
+        real_str = str(real)
+        if real_str not in seen:
+            seen.add(real_str)
+            extra.append(real)
+
+    def _add_interpreter_prefix(interp: Path) -> None:
+        if (interp.parent.parent / "pyvenv.cfg").is_file():
+            _maybe_add(interp.parent.parent)
+        _maybe_add(interp.parent)
+        resolved = Path(os.path.realpath(os.fspath(interp)))
+        _maybe_add(resolved.parent)
+        if (resolved.parent.parent / "lib").is_dir():
+            _maybe_add(resolved.parent.parent)
+
+    if child_argv and child_argv[0]:
+        exe = Path(child_argv[0])
+        if exe.is_absolute():
+            _maybe_add(exe.parent)
+            resolved_exe = Path(os.path.realpath(os.fspath(exe)))
+            _maybe_add(resolved_exe.parent)
+            shebang = _extract_shebang_interpreter(resolved_exe)
+            if shebang is not None:
+                _add_interpreter_prefix(shebang)
+
+    if fragment is not None:
+        cmd_root = fragment.get("command_root")
+        if isinstance(cmd_root, str) and cmd_root:
+            _maybe_add(Path(cmd_root))
+        path_prepend = fragment.get("path_prepend")
+        if isinstance(path_prepend, (list, tuple)):
+            for item in path_prepend:
+                if isinstance(item, str) and item:
+                    _maybe_add(Path(item))
+
+    if settings_path is not None:
+        _maybe_add(settings_path.parent)
+    if ca_bundle_path is not None:
+        _maybe_add(ca_bundle_path.parent)
+
+    return tuple(extra)
+
+
+def _remove_sandbox_dir_best_effort(path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    with contextlib.suppress(OSError):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _make_cleanup_sandbox_dir(path: Path) -> Callable[[], None]:
+    def _cleanup() -> None:
+        _remove_sandbox_dir_best_effort(path)
+
+    return _cleanup
+
+
+def prepare_tier2_sandbox_execution(
+    csk_home: Path,
+    *,
+    env_id: str,
+    home: Path,
+    workspace_dir: Path,
+    child_argv: Sequence[str],
+    child_env: Mapping[str, str],
+    workspace_isolation: sandbox_runtime.WorkspaceIsolation = "ro_git_hooks",
+    session_dir: Path | None = None,
+    endpoints_dir: Path | None = None,
+    gateway_session: gateway_sidecar.GatewaySession | None = None,
+    local_binding: model_backend.LocalModelBinding | None = None,
+    fragment: Mapping[str, Any] | None = None,
+    settings_path: Path | None = None,
+    ca_bundle_path: Path | None = None,
+    cleanup_callbacks: list[Callable[[], None]] | None = None,
+    cwd: Path | None = None,
+    platform_override: str | None = None,
+    user_home: Path | None = None,
+) -> tuple[list[str], dict[str, str], sandbox_runtime.PreparedSandboxCommand]:
+    """Compile a Tier 2 OS sandbox launch command and set up any required host UDS bridges.
+
+    Caller MUST hold ``home_lease`` (``O_RDWR``) strictly outside the sandbox and launch the
+    returned command with ``pass_fds=()``.
+    """
+    local_cleanups: list[Callable[[], None]] = []
+
+    def _register_cleanup(cb: Callable[[], None]) -> None:
+        local_cleanups.append(cb)
+        if cleanup_callbacks is not None:
+            cleanup_callbacks.append(cb)
+
+    try:
+        home_slot_data_rw = home.parent if env_id == "opencode" else home
+        store_ro = csk_home / "environments" / "store"
+
+        if session_dir is not None:
+            session_dir_ro = session_dir
+            session_dir_ro.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(session_dir_ro, 0o700)
+        else:
+            session_dir_ro = Path(tempfile.mkdtemp(prefix="csk-sbsess-"))
+            with contextlib.suppress(OSError):
+                os.chmod(session_dir_ro, 0o700)
+            _register_cleanup(_make_cleanup_sandbox_dir(session_dir_ro))
+
+        tmp_rw = Path(tempfile.mkdtemp(prefix="csk-sbtmp-"))
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_rw, 0o700)
+        _register_cleanup(_make_cleanup_sandbox_dir(tmp_rw))
+
+        ro_dirs, ro_files = _collect_sandbox_managed_ro_paths(home, env_id)
+
+        platform_name = (platform_override or sys.platform).lower()
+        is_linux = platform_name.startswith("linux")
+        is_macos = platform_name == "darwin"
+
+        allocated_ep_dir: Path | None = endpoints_dir
+        allowed_endpoints: list[sandbox_runtime.SandboxAllowedEndpoint] = []
+
+        def _ensure_endpoints_dir() -> Path:
+            nonlocal allocated_ep_dir
+            if allocated_ep_dir is None:
+                allocated_ep_dir = sandbox_runtime.allocate_sandbox_endpoints_dir(
+                    csk_home,
+                    f"ep-{uuid.uuid4().hex[:12]}",
+                )
+                _register_cleanup(_make_cleanup_sandbox_dir(allocated_ep_dir))
+            return allocated_ep_dir
+
+        if gateway_session is not None:
+            if is_linux:
+                ep_dir = _ensure_endpoints_dir()
+                gw_bridge = sandbox_runtime.HostUdsToTcpBridge(
+                    uds_path=ep_dir / "gateway.sock",
+                    target_port=gateway_session.proxy_port,
+                )
+                gw_bridge.start()
+                _register_cleanup(gw_bridge.stop)
+                allowed_endpoints.append(
+                    sandbox_runtime.SandboxAllowedEndpoint(
+                        name="gateway",
+                        transport="loopback_tcp",
+                        port=gateway_session.proxy_port,
+                        host_uds_path=gw_bridge.uds_path,
+                    )
+                )
+                if gateway_session.connect_port is not None:
+                    conn_bridge = sandbox_runtime.HostUdsToTcpBridge(
+                        uds_path=ep_dir / "connect-relay.sock",
+                        target_port=gateway_session.connect_port,
+                    )
+                    conn_bridge.start()
+                    _register_cleanup(conn_bridge.stop)
+                    allowed_endpoints.append(
+                        sandbox_runtime.SandboxAllowedEndpoint(
+                            name="connect-relay",
+                            transport="loopback_tcp",
+                            port=gateway_session.connect_port,
+                            host_uds_path=conn_bridge.uds_path,
+                        )
+                    )
+            elif is_macos:
+                allowed_endpoints.append(
+                    sandbox_runtime.SandboxAllowedEndpoint(
+                        name="gateway",
+                        transport="loopback_tcp",
+                        port=gateway_session.proxy_port,
+                    )
+                )
+                if gateway_session.uds_path is not None:
+                    allowed_endpoints.append(
+                        sandbox_runtime.SandboxAllowedEndpoint(
+                            name="gateway-uds",
+                            transport="uds",
+                            uds_path=gateway_session.uds_path,
+                        )
+                    )
+                if gateway_session.connect_port is not None:
+                    allowed_endpoints.append(
+                        sandbox_runtime.SandboxAllowedEndpoint(
+                            name="connect-relay",
+                            transport="loopback_tcp",
+                            port=gateway_session.connect_port,
+                        )
+                    )
+
+        if local_binding is not None:
+            parsed_local = urllib.parse.urlsplit(local_binding.proxy_base_url)
+            if parsed_local.port is not None and 1 <= parsed_local.port <= 65535:
+                if is_linux:
+                    ep_dir = _ensure_endpoints_dir()
+                    local_bridge = sandbox_runtime.HostUdsToTcpBridge(
+                        uds_path=ep_dir / "local-model.sock",
+                        target_port=parsed_local.port,
+                    )
+                    local_bridge.start()
+                    _register_cleanup(local_bridge.stop)
+                    allowed_endpoints.append(
+                        sandbox_runtime.SandboxAllowedEndpoint(
+                            name="local-model",
+                            transport="loopback_tcp",
+                            port=parsed_local.port,
+                            host_uds_path=local_bridge.uds_path,
+                        )
+                    )
+                elif is_macos:
+                    allowed_endpoints.append(
+                        sandbox_runtime.SandboxAllowedEndpoint(
+                            name="local-model",
+                            transport="loopback_tcp",
+                            port=parsed_local.port,
+                        )
+                    )
+
+        extra_ro_paths = _collect_sandbox_extra_ro_paths(
+            child_argv,
+            csk_home=csk_home,
+            workspace_rw=workspace_dir,
+            home_slot_data_rw=home_slot_data_rw,
+            store_ro=store_ro,
+            session_dir_ro=session_dir_ro,
+            fragment=fragment,
+            settings_path=settings_path,
+            ca_bundle_path=ca_bundle_path,
+            user_home=user_home,
+        )
+
+        spec = sandbox_runtime.SandboxSpec(
+            workspace_rw=workspace_dir,
+            home_slot_data_rw=home_slot_data_rw,
+            store_ro=store_ro,
+            session_dir_ro=session_dir_ro,
+            tmp_rw=tmp_rw,
+            csk_home=csk_home,
+            harness=env_id,
+            workspace_isolation=workspace_isolation,
+            home_managed_ro_dirs=ro_dirs,
+            home_managed_ro_files=ro_files,
+            allowed_endpoints=tuple(allowed_endpoints),
+            extra_ro_paths=extra_ro_paths,
+            user_home=user_home,
+        )
+        try:
+            prepared = sandbox_runtime.build_sandbox_command(
+                spec,
+                child_argv,
+                child_env,
+                platform_override=platform_override,
+                cwd=cwd,
+            )
+        except sandbox_runtime.SandboxRuntimeError as exc:
+            raise _translate_sandbox_runtime_error(exc) from exc
+
+        _register_cleanup(prepared.cleanup)
+        merged_env = {**child_env, **prepared.env_overrides}
+        return list(prepared.argv), merged_env, prepared
+    except BaseException:
+        if cleanup_callbacks is None:
+            _run_cleanup_callbacks(local_cleanups)
+        raise
 
 
 @dataclass(frozen=True)
@@ -2089,7 +2704,11 @@ def _build_launch_plan(
     opencode_version_probe: Callable[[str], str | None] | None = None,
     codex_help_probe: Callable[[str], str] | None = None,
     claude_version_probe: Callable[[str], str | None] | None = None,
+    codex_version_probe: Callable[[str], str | None] | None = None,
     slot_tag: str | None = None,
+    sandbox: bool = False,
+    workspace_isolation: str | None = None,
+    sandbox_probe: Callable[[], sandbox_runtime.SandboxProbeResult] | None = None,
 ) -> PlannedLaunch:
     revision = fragment.get("fragment")
     if revision not in {f"launch-env-fragment-v{n}" for n in (1, 2, 3, 4, 5, 7, 9)}:
@@ -2172,16 +2791,17 @@ def _build_launch_plan(
             allow_destructive_bypass_locked_false=adb_locked_false or not adb_machine_allowed,
         )
 
-    sb_profile_cfg = machine_cfg.environments_sandbox.get(root_profile)
-    sb_project_cfg = (
-        machine_cfg.projects[project_id].sandbox
-        if project_id and project_id in machine_cfg.projects
-        else None
-    )
-    config_requests_adb_sandbox = bool(
-        machine_cfg.permissions.allow_destructive_bypass_in_sandbox
-        or (sb_profile_cfg is not None and sb_profile_cfg.allow_destructive_bypass_in_sandbox)
-        or (sb_project_cfg is not None and sb_project_cfg.allow_destructive_bypass_in_sandbox)
+    (
+        sandbox_enabled,
+        effective_workspace_isolation,
+        config_requests_adb_sandbox,
+        profile_or_project_adb_opt_in,
+    ) = _resolve_sandbox_config_layer(
+        machine_cfg,
+        root_profile=root_profile,
+        project_id=project_id,
+        cli_sandbox=sandbox,
+        cli_workspace_isolation=workspace_isolation,
     )
     if machine_cfg.security_posture == "hardened" and (
         allow_destructive_bypass_in_sandbox is True or config_requests_adb_sandbox
@@ -2205,10 +2825,6 @@ def _build_launch_plan(
                 "policy_widening_forbidden",
                 "allow_destructive_bypass_in_sandbox is not granted across all policy layers",
             )
-        raise launch_defaults.LaunchDefaultsError(
-            "sandbox_required_for_bypass",
-            "allow_destructive_bypass_in_sandbox requires a verified Tier 2 OS sandbox",
-        )
 
     requested_destructive_bypass = (
         allow_destructive_bypass
@@ -2467,10 +3083,43 @@ def _build_launch_plan(
                     harness=ident,
                     sandboxed_bypass=(mode == "sandboxed_bypass"),
                 )
-        if mode == "sandboxed_bypass":
-            raise ValueError("sandbox_required_for_bypass")
-        if mode == "yolo" and machine_cfg.sandbox_required_for_bypass:
-            raise ValueError("sandbox_required_for_bypass")
+        native_options, _ = model_backend.split_harness_options(ident, native)
+        assignments = _extract_codex_assignments(native_options)
+        native_requests_bypass = _native_requests_permission_bypass(ident, native_options, assignments)
+        bypass_requires_sandbox = (
+            mode == "sandboxed_bypass"
+            or (machine_cfg.sandbox_required_for_bypass and (mode == "yolo" or native_requests_bypass))
+            or allow_destructive_bypass_in_sandbox is True
+        )
+        if bypass_requires_sandbox and not sandbox_enabled:
+            raise launch_defaults.LaunchDefaultsError(
+                "sandbox_required_for_bypass",
+                "bypass mode requires an active Tier 2 OS sandbox "
+                "(--sandbox or environments.sandbox.<profile>.enabled=true)",
+            )
+        tier2_active = False
+        sandbox_tier: sandbox_runtime.SandboxTier = sandbox_runtime.SANDBOX_TIER_NONE
+        sandbox_driver: sandbox_runtime.SandboxDriver = sandbox_runtime.SANDBOX_DRIVER_NONE
+        if sandbox_enabled:
+            probe_result = (
+                sandbox_probe()
+                if sandbox_probe is not None
+                else sandbox_runtime.probe_sandbox_runtime()
+            )
+            if not probe_result.available:
+                if bypass_requires_sandbox:
+                    raise launch_defaults.LaunchDefaultsError(
+                        "sandbox_required_for_bypass",
+                        probe_result.detail or "Tier 2 OS sandbox is unavailable for bypass",
+                    )
+                raise SandboxPolicyError(
+                    "containment_unavailable",
+                    probe_result.detail or "Tier 2 OS sandbox is unavailable",
+                    reason_code=probe_result.reason_code or "containment_unavailable",
+                )
+            tier2_active = True
+            sandbox_tier = probe_result.tier
+            sandbox_driver = probe_result.driver
 
         from .agent_command_path import assemble
 
@@ -2507,6 +3156,79 @@ def _build_launch_plan(
             and adb_machine_allowed
             and _is_destructive_bypass_build_qualified(ident, observed_harness_version)
         )
+
+        # Resolve effective allow_destructive_bypass_in_sandbox (false_wins + hardened ban +
+        # verified Tier 2 sandbox + clone_or_cow workspace isolation + build qualification).
+        sandbox_destructive_bypass_granted = False
+        if allow_destructive_bypass_in_sandbox is True:
+            if effective_workspace_isolation != "clone_or_cow":
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    "allow_destructive_bypass_in_sandbox requires isolated workspace "
+                    "(workspace_isolation='clone_or_cow')",
+                )
+            if ident not in _QUALIFIED_SANDBOX_DESTRUCTIVE_BYPASS_VERSIONS:
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    f"allow_destructive_bypass_in_sandbox requires a qualified harness build (unsupported: {ident!r})",
+                )
+            if observed_harness_version is None and not offline:
+                if ident == "claude_code":
+                    raw_sb_ver = (
+                        claude_version_probe(argv[0])
+                        if claude_version_probe is not None
+                        else probe_claude_version(argv[0], path_env=base_path)
+                    )
+                    observed_harness_version = parse_claude_version(raw_sb_ver)
+                elif ident == "codex_cli":
+                    raw_sb_ver = (
+                        codex_version_probe(argv[0])
+                        if codex_version_probe is not None
+                        else probe_codex_version(argv[0], path_env=base_path)
+                    )
+                    observed_harness_version = parse_codex_version(raw_sb_ver)
+            if not _is_sandbox_destructive_bypass_build_qualified(ident, observed_harness_version):
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    "allow_destructive_bypass_in_sandbox requires a qualified harness build "
+                    f"(observed {ident} version: {observed_harness_version or 'unknown'})",
+                )
+            sandbox_destructive_bypass_granted = mode in {"sandboxed_bypass", "yolo"}
+        elif allow_destructive_bypass_in_sandbox is None and mode == "sandboxed_bypass":
+            adb_sandbox_policy_granted = (
+                machine_cfg.security_posture != "hardened"
+                and not agent_config.is_destructive_bypass_in_sandbox_locked_false(machine_cfg)
+                and config.effective_allow_destructive_bypass_in_sandbox(
+                    machine_cfg,
+                    profile=root_profile,
+                    project_id=project_id,
+                )
+                and profile_or_project_adb_opt_in
+            )
+            if (
+                tier2_active
+                and effective_workspace_isolation == "clone_or_cow"
+                and adb_sandbox_policy_granted
+                and ident in _QUALIFIED_SANDBOX_DESTRUCTIVE_BYPASS_VERSIONS
+            ):
+                if observed_harness_version is None and not offline:
+                    if ident == "claude_code":
+                        raw_sb_ver = (
+                            claude_version_probe(argv[0])
+                            if claude_version_probe is not None
+                            else probe_claude_version(argv[0], path_env=base_path)
+                        )
+                        observed_harness_version = parse_claude_version(raw_sb_ver)
+                    elif ident == "codex_cli":
+                        raw_sb_ver = (
+                            codex_version_probe(argv[0])
+                            if codex_version_probe is not None
+                            else probe_codex_version(argv[0], path_env=base_path)
+                        )
+                        observed_harness_version = parse_codex_version(raw_sb_ver)
+                sandbox_destructive_bypass_granted = _is_sandbox_destructive_bypass_build_qualified(
+                    ident, observed_harness_version
+                )
         knobs = machine_cfg.agent_policy()
         groups = settings.get("providers", {}).get(ident, {})
 
@@ -2569,14 +3291,13 @@ def _build_launch_plan(
         if ident == "muse" and revision in {"launch-env-fragment-v1", "launch-env-fragment-v2", "launch-env-fragment-v3"}:
             raise ValueError("environment_fragment_unsupported")
         store = codex_overrides(fragment)
-        native_options, _ = model_backend.split_harness_options(ident, native)
-        assignments = _extract_codex_assignments(native_options)
-        if locked_perms and _native_requests_permission_bypass(ident, native_options, assignments):
+        if locked_perms and native_requests_bypass:
             raise ValueError("environment_permissions_locked")
-        if machine_cfg.sandbox_required_for_bypass and _native_requests_permission_bypass(
-            ident, native_options, assignments
-        ):
-            raise ValueError("sandbox_required_for_bypass")
+        if machine_cfg.sandbox_required_for_bypass and not tier2_active and native_requests_bypass:
+            raise launch_defaults.LaunchDefaultsError(
+                "sandbox_required_for_bypass",
+                "bypass flags require an active Tier 2 OS sandbox",
+            )
         allowed_pi_providers: frozenset[str] | None = None
         if ident == "pi" and effective_active_gateway:
             if local_binding is not None:
@@ -2714,19 +3435,45 @@ def _build_launch_plan(
             native_effort = any(arg.partition("=")[0] in effort_names for arg in native_options)
         if effort and not native_effort:
             argv.extend([effort_flag, "model_reasoning_effort=" + json.dumps(effort) if ident == "codex_cli" else effort])
+        effective_claude_destructive_bypass = False
         if mode == "yolo":
             bypass = ADAPTERS[ident].yolo_flag
             if not bypass:
                 raise ValueError("permission_policy_unsupported")
             argv.append(bypass)
-            if destructive_bypass_granted:
+            if destructive_bypass_granted or (ident == "claude_code" and sandbox_destructive_bypass_granted):
+                effective_claude_destructive_bypass = True
                 env[DESTRUCTIVE_BYPASS_ENV] = "1"
+        elif mode == "sandboxed_bypass":
+            destructive_bypass_granted = False
+            if ident == "claude_code":
+                if sandbox_destructive_bypass_granted:
+                    argv.append("--dangerously-skip-permissions")
+                    effective_claude_destructive_bypass = True
+                    env[DESTRUCTIVE_BYPASS_ENV] = "1"
+                else:
+                    argv.extend(["--permission-mode", "bypassPermissions"])
+            elif ident == "codex_cli":
+                if sandbox_destructive_bypass_granted:
+                    argv.append("--dangerously-bypass-approvals-and-sandbox")
+                else:
+                    argv.extend(["--ask-for-approval", "never", "--sandbox", "workspace-write"])
+            elif ident == "opencode":
+                # Keep len(argv) == 1 (never add CLI flags for opencode); auto-approve
+                # permission config is injected via OPENCODE_CONFIG_CONTENT in model_backend.
+                pass
+            elif ident == "pi":
+                if "--no-approve" not in argv and "--no-approve" not in native_options:
+                    argv.append("--no-approve")
+            else:
+                raise ValueError("permission_policy_unsupported")
         else:
             destructive_bypass_granted = False
+            sandbox_destructive_bypass_granted = False
         from .agent_machine_claude import apply
 
         apply(csk_home, ident, env, precedence_keys=frozenset(precedence_env_keys))
-        if not destructive_bypass_granted:
+        if not effective_claude_destructive_bypass:
             env.pop(DESTRUCTIVE_BYPASS_ENV, None)
 
         final_argv = argv + native
@@ -2770,7 +3517,9 @@ def _build_launch_plan(
                 opencode_version_probe=opencode_version_probe,
                 codex_help_probe=codex_help_probe,
                 real_xdg_data_home=real_xdg_data_home,
-                claude_destructive_bypass=destructive_bypass_granted,
+                claude_destructive_bypass=effective_claude_destructive_bypass,
+                tier2_sandbox=tier2_active,
+                sandboxed_bypass=(mode == "sandboxed_bypass"),
             )
             final_argv = adapted.argv
             env = adapted.env
@@ -2830,7 +3579,9 @@ def _build_launch_plan(
                 opencode_version_probe=opencode_version_probe,
                 codex_help_probe=codex_help_probe,
                 real_xdg_data_home=real_xdg_data_home,
-                claude_destructive_bypass=destructive_bypass_granted,
+                claude_destructive_bypass=effective_claude_destructive_bypass,
+                tier2_sandbox=tier2_active,
+                sandboxed_bypass=(mode == "sandboxed_bypass"),
             )
             final_argv = adapted.argv
             env = adapted.env
@@ -2859,9 +3610,12 @@ def _build_launch_plan(
                 env,
                 home=home,
                 state_dir=state_dir,
-                claude_destructive_bypass=destructive_bypass_granted,
+                real_xdg_data_home=real_xdg_data_home,
+                claude_destructive_bypass=effective_claude_destructive_bypass,
                 session_dir=session_dir,
                 offline=offline,
+                tier2_sandbox=tier2_active,
+                sandboxed_bypass=(mode == "sandboxed_bypass"),
             )
             final_argv = adapted.argv
             env = adapted.env
@@ -2882,6 +3636,11 @@ def _build_launch_plan(
             symbolic_local_model=symbolic_local_model,
             chain_digest_sha256=computed_chain_digest,
             slot_tag=validated_slot_tag,
+            sandbox_tier=sandbox_tier,
+            sandbox_driver=sandbox_driver,
+            workspace_isolation=effective_workspace_isolation,
+            sandboxed_bypass=(mode == "sandboxed_bypass"),
+            destructive_bypass_in_sandbox=sandbox_destructive_bypass_granted,
         )
     except BaseException:
         if local_session_cleanup:
@@ -2927,7 +3686,11 @@ def plan(
     opencode_version_probe: Callable[[str], str | None] | None = None,
     codex_help_probe: Callable[[str], str] | None = None,
     claude_version_probe: Callable[[str], str | None] | None = None,
+    codex_version_probe: Callable[[str], str | None] | None = None,
     slot_tag: str | None = None,
+    sandbox: bool = False,
+    workspace_isolation: str | None = None,
+    sandbox_probe: Callable[[], sandbox_runtime.SandboxProbeResult] | None = None,
 ) -> PlannedLaunch:
     """Offline symbolic planning (default ``offline=True``: zero sockets, network, tokens, or spawns)."""
     return _build_launch_plan(
@@ -2966,7 +3729,11 @@ def plan(
         opencode_version_probe=opencode_version_probe,
         codex_help_probe=codex_help_probe,
         claude_version_probe=claude_version_probe,
+        codex_version_probe=codex_version_probe,
         slot_tag=slot_tag,
+        sandbox=sandbox,
+        workspace_isolation=workspace_isolation,
+        sandbox_probe=sandbox_probe,
     )
 
 
@@ -3008,7 +3775,11 @@ def launch_plan(
     opencode_version_probe: Callable[[str], str | None] | None = None,
     codex_help_probe: Callable[[str], str] | None = None,
     claude_version_probe: Callable[[str], str | None] | None = None,
+    codex_version_probe: Callable[[str], str | None] | None = None,
     slot_tag: str | None = None,
+    sandbox: bool = False,
+    workspace_isolation: str | None = None,
+    sandbox_probe: Callable[[], sandbox_runtime.SandboxProbeResult] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Realize live ``(argv, env)``; fails closed ``gateway_session_required`` if active gateway has no session."""
     planned = _build_launch_plan(
@@ -3048,7 +3819,11 @@ def launch_plan(
         opencode_version_probe=opencode_version_probe,
         codex_help_probe=codex_help_probe,
         claude_version_probe=claude_version_probe,
+        codex_version_probe=codex_version_probe,
         slot_tag=slot_tag,
+        sandbox=sandbox,
+        workspace_isolation=workspace_isolation,
+        sandbox_probe=sandbox_probe,
     )
     if cleanup_callbacks is not None and planned.cleanup_callbacks:
         cleanup_callbacks.extend(planned.cleanup_callbacks)
@@ -3326,6 +4101,7 @@ class _InProcessGatewaySupervisor:
         env_id: str | None = None,
         prefix_wire_headers: Mapping[str, str] | None = None,
         telemetry_metadata: Mapping[str, Any] | None = None,
+        listen_uds_path: Path | None = None,
     ) -> None:
         self._csk_home = csk_home
         self._gateway = gateway
@@ -3336,6 +4112,7 @@ class _InProcessGatewaySupervisor:
         self._env_id = env_id
         self._prefix_wire_headers = dict(prefix_wire_headers) if prefix_wire_headers is not None else None
         self._telemetry_metadata = dict(telemetry_metadata) if telemetry_metadata is not None else {}
+        self._listen_uds_path = listen_uds_path
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -3473,6 +4250,7 @@ class _InProcessGatewaySupervisor:
                 captured_proxy=self._captured_proxy,
                 epoch_file=epoch_file,
                 prefix_wire_headers=eff_wire_headers,
+                listen_uds_path=self._listen_uds_path,
                 csk_home=self._csk_home,
                 hop_index=0,
                 gateway_id=self._gateway.id,
@@ -3936,6 +4714,18 @@ def run(
         raise ValueError("environment_detached_lease_unverified")
 
     effective_cwd = Path(station[1]["project"]) if station else (launch_cwd or Path.cwd())
+    cli_sandbox = bool(getattr(args, "sandbox", False))
+    cli_workspace_isolation = _validate_workspace_isolation_arg(getattr(args, "workspace_isolation", None))
+    preliminary_root = effective_profile
+    if preliminary_root is None:
+        with contextlib.suppress(ProfileError):
+            preliminary_root = str(load_profile(root, None, env_id)["name"])
+    prepare_tier2 = _should_enable_tier2_sandbox(
+        machine_cfg,
+        root_profile=preliminary_root,
+        project_id=project_id,
+        cli_sandbox=cli_sandbox,
+    )
 
     if args.check:
         # Strictly offline read-only validation: ZERO sockets, ZERO network calls,
@@ -3956,6 +4746,7 @@ def run(
             record_lapse=False,
             cwd=launch_cwd,
             slot_tag=slot_tag,
+            tier2_sandbox=prepare_tier2,
         )
         profile = fragment["profile"]["name"]
         with agent_env._lease_fd(root, env_id, profile, create=False, exclusive=False, slot_tag=slot_tag):
@@ -3983,6 +4774,8 @@ def run(
             profile_gateway=profile_gateway,
             cwd=effective_cwd,
             slot_tag=slot_tag,
+            sandbox=cli_sandbox,
+            workspace_isolation=cli_workspace_isolation,
         )
         checked = agent_models.check_catalogue(
             env_id,
@@ -3999,6 +4792,10 @@ def run(
             "model_checked": checked,
             "cwd": str(effective_cwd),
             "route": "local" if planned.backend is not None else planned.route.route,
+            "sandbox_tier": planned.sandbox_tier,
+            "sandbox_driver": planned.sandbox_driver,
+            "workspace_isolation": planned.workspace_isolation,
+            "sandboxed_bypass": planned.sandboxed_bypass,
         }
         if slot_tag is not None:
             payload["slot_tag"] = slot_tag
@@ -4020,9 +4817,15 @@ def run(
         else:
             extra_part = f" backend={terminal_text(planned.backend)}" if planned.backend else ""
             slot_part = f" slot={terminal_text(slot_tag)}" if slot_tag else ""
+            sandbox_part = (
+                f" sandbox={terminal_text(planned.sandbox_driver)}"
+                if planned.sandbox_tier != sandbox_runtime.SANDBOX_TIER_NONE
+                else ""
+            )
             print(
                 f"ok: harness={payload['harness']} ({payload['environment']}) "
-                f"profile={terminal_text(profile)}{slot_part} cwd={terminal_text(payload['cwd'])}{extra_part}"
+                f"profile={terminal_text(profile)}{slot_part} cwd={terminal_text(payload['cwd'])}"
+                f"{extra_part}{sandbox_part}"
             )
         return 0
 
@@ -4073,13 +4876,41 @@ def run(
     with contextlib.ExitStack() as lease_stack:
         try:
             fragment = agent_env.resolve_environment(
-                root, env_id, effective_profile, repair=True, cwd=launch_cwd, slot_tag=slot_tag
+                root,
+                env_id,
+                effective_profile,
+                repair=True,
+                cwd=launch_cwd,
+                slot_tag=slot_tag,
+                tier2_sandbox=prepare_tier2,
             )
             profile = str(fragment["profile"]["name"])
             if profile != effective_profile:
                 _refresh_route_for_profile(profile)
+            prepare_tier2 = _should_enable_tier2_sandbox(
+                machine_cfg,
+                root_profile=profile,
+                project_id=project_id,
+                cli_sandbox=cli_sandbox,
+            )
+            if prepare_tier2 and env_id == "opencode":
+                fragment = agent_env.resolve_environment(
+                    root,
+                    env_id,
+                    profile,
+                    repair=True,
+                    cwd=launch_cwd,
+                    slot_tag=slot_tag,
+                    tier2_sandbox=True,
+                )
             lease = lease_stack.enter_context(
-                agent_env.home_lease(root, env_id, profile, slot_tag=slot_tag)
+                agent_env.home_lease(
+                    root,
+                    env_id,
+                    profile,
+                    slot_tag=slot_tag,
+                    tier2_sandbox=prepare_tier2,
+                )
             )
         except Exception as exc:
             if not _is_home_leased_error(exc):
@@ -4141,13 +4972,31 @@ def run(
                 ephemeral=chosen_ephemeral,
             )
             slot_tag = chosen_tag
+            prepare_tier2 = _should_enable_tier2_sandbox(
+                machine_cfg,
+                root_profile=busy_profile,
+                project_id=project_id,
+                cli_sandbox=cli_sandbox,
+            )
             try:
                 fragment = agent_env.resolve_environment(
-                    root, env_id, busy_profile, repair=True, cwd=launch_cwd, slot_tag=slot_tag
+                    root,
+                    env_id,
+                    busy_profile,
+                    repair=True,
+                    cwd=launch_cwd,
+                    slot_tag=slot_tag,
+                    tier2_sandbox=prepare_tier2,
                 )
                 profile = str(fragment["profile"]["name"])
                 lease = lease_stack.enter_context(
-                    agent_env.home_lease(root, env_id, profile, slot_tag=slot_tag)
+                    agent_env.home_lease(
+                        root,
+                        env_id,
+                        profile,
+                        slot_tag=slot_tag,
+                        tier2_sandbox=prepare_tier2,
+                    )
                 )
             except Exception as slot_exc:
                 if _is_home_leased_error(slot_exc):
@@ -4158,118 +5007,149 @@ def run(
                     ) from slot_exc
                 raise
 
-        if agent_env.resolve_environment(root, env_id, profile, cwd=launch_cwd, slot_tag=slot_tag) != fragment:
+        if (
+            agent_env.resolve_environment(
+                root,
+                env_id,
+                profile,
+                cwd=launch_cwd,
+                slot_tag=slot_tag,
+                tier2_sandbox=prepare_tier2,
+            )
+            != fragment
+        ):
             raise ValueError("environment_generation_changed")
 
-        planned_chain_digest: str | None = None
-        if (
-            effective_backend is None
-            and effective_route.route in {"gateway", "proxy"}
-            and effective_route.gateway is not None
-        ):
-            planned_hops = effective_route.chain_gateways or (effective_route.gateway,)
-            if effective_route.chain is not None:
-                gateway_chain.validate_resolved_hops(
-                    planned_hops,
-                    chain_id=effective_route.chain.id,
-                    min_custody_tier=machine_cfg.security_min_custody_tier,
-                )
-            planned_chain_digest = gateway_chain.compute_chain_digest_sha256(planned_hops)
-
-        gw_cm: contextlib.AbstractContextManager[gateway_sidecar.GatewaySession | None]
-        if (
-            effective_backend is None
-            and effective_route.route in {"gateway", "proxy"}
-            and effective_route.gateway is not None
-        ):
-            live_machine_cfg = config.load_config(quiet=True)
-            live_route = _resolve_effective_network_route(
-                live_machine_cfg,
-                project_id=project_id,
-                profile_gateway=profile_gateway,
-                cli_gateway=cli_gateway,
-                offline=False,
-            )
-            if live_route.route not in {"gateway", "proxy"} or live_route.gateway is None:
-                raise gateway_chain.GatewayChainError(
-                    "launch_digest_mismatch",
-                    "live gateway route drifted away from planned gateway/chain binding",
-                    reason_code="gateway_chain_binding_mismatch",
-                )
-            live_hops = live_route.chain_gateways or (live_route.gateway,)
-            if planned_chain_digest is not None:
-                gateway_chain.verify_chain_digest(planned_chain_digest, live_hops)
-            if live_route.gateway.driver == "policy-proxy" or live_route.gateway.url is None:
-                raise gateway_config.GatewayConfigError(
-                    "gateway_chain_invalid",
-                    f"standalone policy-proxy {live_route.gateway.id!r} requires a downstream egress hop",
-                )
-            for hop_profile in live_hops:
-                gateway_config.enforce_min_custody_tier(
-                    live_machine_cfg.security_min_custody_tier,
-                    actual_tier=hop_profile.custody_tier,
-                    context=f"gateway {hop_profile.id!r}",
-                )
-            launch_id = "run-" + uuid.uuid4().hex
-            session_meta: dict[str, Any] = {
-                "session_id": "sess-" + uuid.uuid4().hex,
-                "launch_id": launch_id,
-                "profile": profile,
-                "slot_tag": slot_tag,
-                "harness": env_id,
-            }
-            if gateway_pool.is_shared_pool_hops(live_hops):
-                wire_hdrs: dict[str, str] = {}
-                for hop_p in live_hops:
-                    if hop_p.auth.swap_mode == "brokered_placeholder":
-                        wire_hdrs.update(model_backend.expected_placeholder_wire_headers(env_id, hop_p))
-                gw_cm = gateway_pool.PooledGatewaySession(
-                    root,
-                    live_route.chain_id or live_route.gateway.id,
-                    cfg=live_machine_cfg,
-                    expected_chain_digest=planned_chain_digest,
-                    holder_pid=os.getpid(),
-                    session_metadata=session_meta,
-                    prefix_wire_headers=wire_hdrs or None,
-                )
-            elif len(live_hops) > 1:
-                gw_cm = gateway_chain.SyncGatewayChainSupervisor(
-                    chain_id=live_route.chain_id or live_route.gateway.id,
-                    csk_home=root,
-                    hops=live_hops,
-                    posture=live_route.posture,
-                    min_custody_tier=live_machine_cfg.security_min_custody_tier,
-                    captured_proxy=captured_proxy,
-                    expected_chain_digest=planned_chain_digest,
-                    holder_pid=os.getpid(),
-                    env_id=env_id,
-                    telemetry_metadata=session_meta,
-                )
-            else:
-                gw_cm = _InProcessGatewaySupervisor(
-                    root,
-                    live_route.gateway,
-                    posture=live_route.posture,
-                    captured_proxy=captured_proxy,
-                    min_custody_tier=live_machine_cfg.security_min_custody_tier,
-                    env_id=env_id,
-                    telemetry_metadata=session_meta,
-                )
-        else:
-            gw_cm = contextlib.nullcontext(None)
-
-        local_session: local_models.LocalModelSession | None = None
         cleanup_callbacks: list[Callable[[], None]] = []
-        with gw_cm as gw_session:
-            try:
+        sandbox_session_dir: Path | None = None
+        sandbox_endpoints_dir: Path | None = None
+        try:
+            if prepare_tier2:
+                sandbox_session_dir = Path(tempfile.mkdtemp(prefix="csk-sbsess-"))
+                with contextlib.suppress(OSError):
+                    os.chmod(sandbox_session_dir, 0o700)
+                cleanup_callbacks.append(_make_cleanup_sandbox_dir(sandbox_session_dir))
+                if sys.platform.startswith("linux"):
+                    sandbox_endpoints_dir = sandbox_runtime.allocate_sandbox_endpoints_dir(
+                        root,
+                        f"run-{uuid.uuid4().hex[:12]}",
+                    )
+                    cleanup_callbacks.append(_make_cleanup_sandbox_dir(sandbox_endpoints_dir))
+
+            planned_chain_digest: str | None = None
+            if (
+                effective_backend is None
+                and effective_route.route in {"gateway", "proxy"}
+                and effective_route.gateway is not None
+            ):
+                planned_hops = effective_route.chain_gateways or (effective_route.gateway,)
+                if effective_route.chain is not None:
+                    gateway_chain.validate_resolved_hops(
+                        planned_hops,
+                        chain_id=effective_route.chain.id,
+                        min_custody_tier=machine_cfg.security_min_custody_tier,
+                    )
+                planned_chain_digest = gateway_chain.compute_chain_digest_sha256(planned_hops)
+
+            gw_cm: contextlib.AbstractContextManager[gateway_sidecar.GatewaySession | None]
+            if (
+                effective_backend is None
+                and effective_route.route in {"gateway", "proxy"}
+                and effective_route.gateway is not None
+            ):
+                live_machine_cfg = config.load_config(quiet=True)
+                live_route = _resolve_effective_network_route(
+                    live_machine_cfg,
+                    project_id=project_id,
+                    profile_gateway=profile_gateway,
+                    cli_gateway=cli_gateway,
+                    offline=False,
+                )
+                if live_route.route not in {"gateway", "proxy"} or live_route.gateway is None:
+                    raise gateway_chain.GatewayChainError(
+                        "launch_digest_mismatch",
+                        "live gateway route drifted away from planned gateway/chain binding",
+                        reason_code="gateway_chain_binding_mismatch",
+                    )
+                live_hops = live_route.chain_gateways or (live_route.gateway,)
+                if planned_chain_digest is not None:
+                    gateway_chain.verify_chain_digest(planned_chain_digest, live_hops)
+                if live_route.gateway.driver == "policy-proxy" or live_route.gateway.url is None:
+                    raise gateway_config.GatewayConfigError(
+                        "gateway_chain_invalid",
+                        f"standalone policy-proxy {live_route.gateway.id!r} requires a downstream egress hop",
+                    )
+                for hop_profile in live_hops:
+                    gateway_config.enforce_min_custody_tier(
+                        live_machine_cfg.security_min_custody_tier,
+                        actual_tier=hop_profile.custody_tier,
+                        context=f"gateway {hop_profile.id!r}",
+                    )
+                launch_id = "run-" + uuid.uuid4().hex
+                session_meta: dict[str, Any] = {
+                    "session_id": "sess-" + uuid.uuid4().hex,
+                    "launch_id": launch_id,
+                    "profile": profile,
+                    "slot_tag": slot_tag,
+                    "harness": env_id,
+                }
+                if gateway_pool.is_shared_pool_hops(live_hops):
+                    wire_hdrs: dict[str, str] = {}
+                    for hop_p in live_hops:
+                        if hop_p.auth.swap_mode == "brokered_placeholder":
+                            wire_hdrs.update(model_backend.expected_placeholder_wire_headers(env_id, hop_p))
+                    gw_cm = gateway_pool.PooledGatewaySession(
+                        root,
+                        live_route.chain_id or live_route.gateway.id,
+                        cfg=live_machine_cfg,
+                        expected_chain_digest=planned_chain_digest,
+                        holder_pid=os.getpid(),
+                        session_metadata=session_meta,
+                        prefix_wire_headers=wire_hdrs or None,
+                    )
+                elif len(live_hops) > 1:
+                    gw_cm = gateway_chain.SyncGatewayChainSupervisor(
+                        chain_id=live_route.chain_id or live_route.gateway.id,
+                        csk_home=root,
+                        hops=live_hops,
+                        posture=live_route.posture,
+                        min_custody_tier=live_machine_cfg.security_min_custody_tier,
+                        captured_proxy=captured_proxy,
+                        expected_chain_digest=planned_chain_digest,
+                        holder_pid=os.getpid(),
+                        env_id=env_id,
+                        telemetry_metadata=session_meta,
+                    )
+                else:
+                    direct_uds = (
+                        sandbox_endpoints_dir / "gateway-direct.sock"
+                        if sandbox_endpoints_dir is not None
+                        else None
+                    )
+                    gw_cm = _InProcessGatewaySupervisor(
+                        root,
+                        live_route.gateway,
+                        posture=live_route.posture,
+                        captured_proxy=captured_proxy,
+                        min_custody_tier=live_machine_cfg.security_min_custody_tier,
+                        env_id=env_id,
+                        telemetry_metadata=session_meta,
+                        listen_uds_path=direct_uds,
+                    )
+            else:
+                gw_cm = contextlib.nullcontext(None)
+
+            local_session: local_models.LocalModelSession | None = None
+            with gw_cm as gw_session:
                 if effective_backend is not None:
                     local_session = local_models.open_local_model_session(
                         root,
                         effective_backend.removeprefix("local:"),
                         machine_cfg,
+                        session_dir=sandbox_session_dir,
                     )
                     cleanup_callbacks.append(local_session.close)
-                argv, environment = launch_plan(
+                planned_live = _build_launch_plan(
                     root,
                     fragment,
                     model=args.model,
@@ -4293,16 +5173,70 @@ def run(
                     cli_gateway=cli_gateway,
                     backend=cli_backend,
                     profile_gateway=profile_gateway,
-                    cleanup_callbacks=cleanup_callbacks,
+                    session_dir=sandbox_session_dir,
                     cwd=effective_cwd,
                     slot_tag=slot_tag,
+                    sandbox=cli_sandbox,
+                    workspace_isolation=cli_workspace_isolation,
                 )
+                if planned_live.cleanup_callbacks:
+                    cleanup_callbacks.extend(planned_live.cleanup_callbacks)
+                argv = list(planned_live.argv)
+                environment = dict(planned_live.env)
                 if os.name == "posix":
                     from . import agent_native
                     from .agent_env_trust import record_launch
 
+                    if planned_live.sandbox_tier == sandbox_runtime.SANDBOX_TIER_TIER2:
+                        home_path = agent_env.managed_home(root, env_id, profile, slot_tag=slot_tag)
+                        spawn_argv, spawn_env, _prepared = prepare_tier2_sandbox_execution(
+                            root,
+                            env_id=env_id,
+                            home=home_path,
+                            workspace_dir=effective_cwd,
+                            child_argv=argv,
+                            child_env=environment,
+                            workspace_isolation=planned_live.workspace_isolation,
+                            session_dir=sandbox_session_dir,
+                            endpoints_dir=sandbox_endpoints_dir,
+                            gateway_session=gw_session,
+                            local_binding=(local_session.binding if local_session is not None else None),
+                            fragment=fragment,
+                            settings_path=planned_live.settings_path,
+                            ca_bundle_path=planned_live.ca_bundle_path,
+                            cleanup_callbacks=cleanup_callbacks,
+                            cwd=effective_cwd,
+                        )
+                        # Tier 2 outside-sandbox supervisor invariant: hold O_RDWR home_lease
+                        # strictly in the supervisor process and NEVER inherit it into the child.
+                        os.set_inheritable(lease, False)
+                        binding: contextlib.AbstractContextManager[int | None] = (
+                            agent_native.bind(*station, fragment, argv, environment, suffix=args.native_args)
+                            if station
+                            else contextlib.nullcontext(None)
+                        )
+                        with binding as native_fd:
+                            if native_fd is not None:
+                                os.set_inheritable(native_fd, False)
+                            record_launch(root, env_id, effective_cwd)
+                            return _run_supervised_foreground(
+                                spawn_argv,
+                                spawn_env,
+                                cwd=effective_cwd,
+                                pass_fds=(),
+                                posture=machine_cfg.security_posture,
+                                on_spawn=lambda child_pid: _bind_process_for_slot(
+                                    root,
+                                    fragment,
+                                    child_pid,
+                                    "csk-run",
+                                    slot_tag=slot_tag,
+                                ),
+                                cleanup_callbacks=cleanup_callbacks,
+                            )
+
                     os.set_inheritable(lease, True)
-                    binding: contextlib.AbstractContextManager[int | None] = (
+                    binding = (
                         agent_native.bind(*station, fragment, argv, environment, suffix=args.native_args)
                         if station
                         else contextlib.nullcontext(None)
@@ -4332,8 +5266,8 @@ def run(
                     posture=machine_cfg.security_posture,
                     cleanup_callbacks=cleanup_callbacks,
                 )
-            finally:
-                _run_cleanup_callbacks(cleanup_callbacks)
+        finally:
+            _run_cleanup_callbacks(cleanup_callbacks)
 
 
 def register_run(subparsers: Any) -> None:
@@ -4384,6 +5318,19 @@ def register_run(subparsers: Any) -> None:
     )
     parser.add_argument("--station", help="Bind a native launch to a local station record")
     parser.add_argument("--permissions", choices=("native", "sandboxed_bypass", "yolo"))
+    parser.add_argument(
+        "--sandbox",
+        action="store_true",
+        default=False,
+        help="Run the harness inside a verified Tier 2 OS sandbox",
+    )
+    parser.add_argument(
+        "--workspace-isolation",
+        dest="workspace_isolation",
+        choices=("ro_git_hooks", "clone_or_cow"),
+        default=None,
+        help="Workspace isolation mode inside Tier 2 OS sandbox (ro_git_hooks or clone_or_cow)",
+    )
     parser.add_argument("--model")
     parser.add_argument("--effort")
     parser.add_argument("--check", action="store_true", help="Validate launch plan without executing (read-only)")

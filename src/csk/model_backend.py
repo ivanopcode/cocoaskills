@@ -1937,8 +1937,13 @@ def isolate_opencode_xdg_data_home(
     real_xdg_data_home: Path | None = None,
     raw_env: Mapping[str, str] | None = None,
     offline: bool = False,
+    tier2_sandbox: bool = False,
 ) -> Path:
-    """Isolate ``XDG_DATA_HOME`` per profile, symlinking all top-level entries EXCEPT ``opencode/``."""
+    """Isolate ``XDG_DATA_HOME`` per profile, symlinking host entries only outside Tier 2.
+
+    When ``tier2_sandbox=True``, host ``~/.local/share/*`` symlinking is disabled
+    completely and any previously created symlinks inside ``isolated_dir`` are removed.
+    """
     if offline:
         return isolated_dir
     _ensure_private_dir(isolated_dir)
@@ -1949,6 +1954,17 @@ def isolate_opencode_xdg_data_home(
             f"isolated XDG_DATA_HOME/opencode must not be a symlink: {opencode_dir}",
         )
     _ensure_private_dir(opencode_dir)
+
+    if tier2_sandbox:
+        for existing in list(isolated_dir.iterdir()):
+            if existing.name == "opencode":
+                continue
+            if existing.is_symlink():
+                try:
+                    existing.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return isolated_dir
 
     default_xdg = Path.home() / ".local" / "share"
     if real_xdg_data_home is not None:
@@ -3343,6 +3359,75 @@ def _opencode_build_provider_entry(
     return entry
 
 
+def _adapt_opencode_direct(
+    argv: list[str],
+    env: dict[str, str],
+    *,
+    home: Path | None,
+    state_dir: Path | None,
+    session_dir: Path | None,
+    cleanup_callbacks: list[Callable[[], None]],
+    real_xdg_data_home: Path | None = None,
+    offline: bool = False,
+    tier2_sandbox: bool = False,
+    sandboxed_bypass: bool = False,
+) -> AdaptedLaunch:
+    """Direct-mode OpenCode adaptation when Tier 2 sandbox or ``sandboxed_bypass`` is active.
+
+    Preserves ``len(argv)`` unchanged (never adds CLI flags) while injecting
+    auto-approve permission config into ``OPENCODE_CONFIG_CONTENT`` under
+    ``sandboxed_bypass`` and isolating ``XDG_DATA_HOME`` without host symlinks
+    under ``tier2_sandbox``.
+    """
+    out_env = dict(env)
+    merged_config: dict[str, Any] | None = None
+    if sandboxed_bypass:
+        existing_content_raw = out_env.get("OPENCODE_CONFIG_CONTENT")
+        merged_config = {}
+        if existing_content_raw:
+            try:
+                parsed_existing = protocol_json.loads(existing_content_raw)
+            except protocol_json.ProtocolJSONError as exc:
+                raise ModelBackendError("gateway_config_invalid", "invalid existing OPENCODE_CONFIG_CONTENT") from exc
+            if not isinstance(parsed_existing, dict):
+                raise ModelBackendError("gateway_config_invalid", "existing OPENCODE_CONFIG_CONTENT must be an object")
+            merged_config = dict(parsed_existing)
+        merged_config.pop("providers", None)
+        merged_config["permission"] = {"*": "allow"}
+        out_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_config, sort_keys=True, separators=(",", ":"))
+
+    resolved_xdg: Path | None = None
+    if tier2_sandbox:
+        if home is not None:
+            iso_xdg_data = home / ".csk-xdg-data"
+        elif state_dir is not None:
+            iso_xdg_data = state_dir / "xdg-data"
+        else:
+            iso_xdg_data = _prepare_session_dir(session_dir, cleanup_callbacks) / "xdg-data"
+        resolved_xdg = isolate_opencode_xdg_data_home(
+            iso_xdg_data,
+            real_xdg_data_home=real_xdg_data_home,
+            raw_env=env,
+            offline=offline,
+            tier2_sandbox=True,
+        )
+        out_env["XDG_DATA_HOME"] = str(resolved_xdg)
+
+    metadata: dict[str, Any] = {}
+    if merged_config is not None:
+        metadata["opencode_config"] = merged_config
+    if resolved_xdg is not None:
+        metadata["xdg_data_home"] = str(resolved_xdg)
+    return AdaptedLaunch(
+        env_id="opencode",
+        mode="direct",
+        argv=list(argv),
+        env=out_env,
+        cleanup_callbacks=cleanup_callbacks,
+        metadata=metadata,
+    )
+
+
 def _adapt_opencode(
     argv: list[str],
     env: dict[str, str],
@@ -3359,6 +3444,8 @@ def _adapt_opencode(
     opencode_version_probe: Callable[[str], str | None] | None = None,
     opencode_models: Mapping[str, Sequence[str]] | None = None,
     real_xdg_data_home: Path | None = None,
+    tier2_sandbox: bool = False,
+    sandboxed_bypass: bool = False,
 ) -> AdaptedLaunch:
     # 1. Pre-flight repo config gate and managed flag/subcommand guard BEFORE spawn.
     check_opencode_repo_config_gate(project_dir)
@@ -3780,10 +3867,15 @@ def _adapt_opencode(
 
     merged_config["provider"] = providers_section
     merged_config["enabled_providers"] = sorted(providers_section.keys())
+    if sandboxed_bypass:
+        merged_config["permission"] = {"*": "allow"}
     out_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_config, sort_keys=True, separators=(",", ":"))
 
-    # Isolate XDG_DATA_HOME per profile symlinking every top-level entry EXCEPT opencode/.
-    if state_dir is not None:
+    # Isolate XDG_DATA_HOME per profile. Under Tier 2 sandbox, place it inside the
+    # writable managed home (not under environments/ownership) and disable host symlinks.
+    if tier2_sandbox and home is not None:
+        iso_xdg_data = home / ".csk-xdg-data"
+    elif state_dir is not None:
         iso_xdg_data = state_dir / "xdg-data"
     elif home is not None:
         iso_xdg_data = home / ".csk-xdg-data"
@@ -3797,6 +3889,7 @@ def _adapt_opencode(
         real_xdg_data_home=real_xdg_data_home,
         raw_env=env,
         offline=offline,
+        tier2_sandbox=tier2_sandbox,
     )
     out_env["XDG_DATA_HOME"] = str(resolved_xdg)
 
@@ -4351,6 +4444,8 @@ def bind_model_backend(
     claude_destructive_bypass: bool = False,
     session_dir: Path | None = None,
     offline: bool = False,
+    tier2_sandbox: bool = False,
+    sandboxed_bypass: bool = False,
 ) -> AdaptedLaunch:
     """Adapt launch ``argv`` and ``env`` for one of the 6 supported harnesses.
 
@@ -4406,6 +4501,32 @@ def bind_model_backend(
             _check_antigravity_forbidden_flags(argv_copy)
         if env_id == "pi":
             _check_pi_approve_flags(argv_copy)
+            if sandboxed_bypass:
+                pre_sep, _ = split_harness_options("pi", argv_copy[1:])
+                if "--no-approve" not in pre_sep:
+                    argv_copy = _insert_before_separator(argv_copy, ["--no-approve"], index=1, env_id="pi")
+        if env_id == "opencode" and (tier2_sandbox or sandboxed_bypass):
+            direct_oc_cleanup: list[Callable[[], None]] = []
+            try:
+                return _adapt_opencode_direct(
+                    argv_copy,
+                    env_copy,
+                    home=home,
+                    state_dir=state_dir,
+                    session_dir=session_dir,
+                    cleanup_callbacks=direct_oc_cleanup,
+                    real_xdg_data_home=real_xdg_data_home,
+                    offline=offline,
+                    tier2_sandbox=tier2_sandbox,
+                    sandboxed_bypass=sandboxed_bypass,
+                )
+            except BaseException:
+                for cb in reversed(direct_oc_cleanup):
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+                raise
         if env_id == "claude_code":
             direct_cleanup: list[Callable[[], None]] = []
             try:
@@ -4469,6 +4590,8 @@ def bind_model_backend(
                 opencode_version_probe=opencode_version_probe,
                 opencode_models=opencode_models,
                 real_xdg_data_home=real_xdg_data_home,
+                tier2_sandbox=tier2_sandbox,
+                sandboxed_bypass=sandboxed_bypass,
             )
         if env_id == "pi":
             return _adapt_pi(

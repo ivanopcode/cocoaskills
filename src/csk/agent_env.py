@@ -175,11 +175,24 @@ def home_lease(
     profile: str,
     *,
     slot_tag: str | None = None,
+    tier2_sandbox: bool = False,
 ) -> Iterator[int]:
-    """Pass this descriptor into the actual agent so a host crash preserves custody."""
+    """Acquire an exclusive ``O_RDWR`` managed-home lease descriptor.
+
+    Non-sandboxed runs pass this descriptor into the agent process so a host crash
+    preserves custody. Tier 2 sandboxed runs hold the lease strictly in the
+    outside-sandbox supervisor process and never pass it into the sandboxed child.
+    """
     with contextlib.ExitStack() as stack:
         with ManagerHomeLock(csk_home) as held:
-            resolve_environment(csk_home, env_id, profile, locked=held, slot_tag=slot_tag)
+            resolve_environment(
+                csk_home,
+                env_id,
+                profile,
+                locked=held,
+                slot_tag=slot_tag,
+                tier2_sandbox=tier2_sandbox,
+            )
             fd = stack.enter_context(
                 _lease_fd(csk_home, env_id, profile, create=True, slot_tag=slot_tag)
             )
@@ -592,6 +605,7 @@ def _plan(
     takeover: bool = False,
     data: dict[str, Any] | None = None,
     slot_tag: str | None = None,
+    tier2_sandbox: bool = False,
 ) -> tuple[dict[str, Any], dict[Path, Payload]]:
     if slot_tag is not None:
         slot_tag = profile_slots.validate_slot_tag(slot_tag)
@@ -678,7 +692,17 @@ def _plan(
     from .agent_env_seeds import plan_seeds
     changes.update(plan_seeds(root, home, state, env_id, previous, marker, data, source))
     if env_id == "opencode":
-        changes.update(_xdg_seeds(root, home, source.parent, previous, marker, _settings(root)))
+        changes.update(
+            _xdg_seeds(
+                root,
+                home,
+                source.parent,
+                previous,
+                marker,
+                _settings(root),
+                tier2_sandbox=tier2_sandbox,
+            )
+        )
 
     if backups:
         changes.update(_backup_plan(root, home, state, backups, _settings(root).get("backup_retention", 5)))
@@ -692,9 +716,17 @@ def _plan(
     return fragment, changes
 
 
-def _xdg_seeds(root: Path, home: Path, native: Path, previous: dict[str, Any], marker: dict[str, Any],
-               knobs: dict[str, Any]) -> dict[Path, Payload]:
-    allowed = set(knobs.get("xdg_seed_allowlist", {"git", "gh", "ssh"}))
+def _xdg_seeds(
+    root: Path,
+    home: Path,
+    native: Path,
+    previous: dict[str, Any],
+    marker: dict[str, Any],
+    knobs: dict[str, Any],
+    *,
+    tier2_sandbox: bool = False,
+) -> dict[Path, Payload]:
+    allowed = set() if tier2_sandbox else set(knobs.get("xdg_seed_allowlist", {"git", "gh", "ssh"}))
     existing = set(previous.get("seed_links", []))
     if any(not is_valid_identifier(name) or name == "opencode" for name in allowed | existing):
         raise ValueError("environment_seed_unreadable")
@@ -705,7 +737,7 @@ def _xdg_seeds(root: Path, home: Path, native: Path, previous: dict[str, Any], m
         src = native / name
         try:
             info = file_metadata(path)
-            source = src.stat() if file_metadata(src) else None
+            source = None if tier2_sandbox else (src.stat() if file_metadata(src) else None)
         except OSError as exc:
             raise ValueError("environment_seed_unreadable") from exc
         owned = name in existing
@@ -730,8 +762,16 @@ def preflight_environment(
     *,
     repair: bool = True,
     slot_tag: str | None = None,
+    tier2_sandbox: bool = False,
 ) -> None:
-    fragment, changes = _plan(csk_home, env_id, profile, repair=repair, slot_tag=slot_tag)
+    fragment, changes = _plan(
+        csk_home,
+        env_id,
+        profile,
+        repair=repair,
+        slot_tag=slot_tag,
+        tier2_sandbox=tier2_sandbox,
+    )
     if changes:
         with _lease_fd(csk_home, env_id, fragment["profile"]["name"], create=False, slot_tag=slot_tag):
             pass
@@ -749,6 +789,7 @@ def resolve_environment(
     record_lapse: bool = True,
     cwd: Path | None = None,
     slot_tag: str | None = None,
+    tier2_sandbox: bool = False,
 ) -> dict[str, Any]:
     _platform(env_id)
     if slot_tag is not None:
@@ -778,7 +819,13 @@ def resolve_environment(
     from .agent_profiles_store import ProfileError
     try:
         fragment, changes = _plan(
-            csk_home, env_id, profile, repair=repair, takeover=takeover, slot_tag=slot_tag
+            csk_home,
+            env_id,
+            profile,
+            repair=repair,
+            takeover=takeover,
+            slot_tag=slot_tag,
+            tier2_sandbox=tier2_sandbox,
         )
     except ProfileError as exc:
         if exc.code != "environment_store_untrusted":
@@ -791,7 +838,13 @@ def resolve_environment(
         with (contextlib.nullcontext(locked) if isinstance(locked, ManagerHomeLock) else ManagerHomeLock(csk_home)) as held:
             recover_store(csk_home, env_id, profile, held)
             fragment, changes = _plan(
-                csk_home, env_id, profile, repair=repair, takeover=takeover, slot_tag=slot_tag
+                csk_home,
+                env_id,
+                profile,
+                repair=repair,
+                takeover=takeover,
+                slot_tag=slot_tag,
+                tier2_sandbox=tier2_sandbox,
             )
             if changes:
                 with _lease_fd(csk_home, env_id, fragment["profile"]["name"], create=False, slot_tag=slot_tag):
@@ -808,7 +861,13 @@ def resolve_environment(
             if _registration(regs, fragment["profile"]["name"])["lock"] != before:
                 raise ValueError("environment_repair_failed")
         fragment, changes = _plan(
-            csk_home, env_id, profile, repair=True, takeover=takeover, slot_tag=slot_tag
+            csk_home,
+            env_id,
+            profile,
+            repair=True,
+            takeover=takeover,
+            slot_tag=slot_tag,
+            tier2_sandbox=tier2_sandbox,
         )
         if preserve_lock and fragment["profile"]["lock_sha256"] != before:
             raise ValueError("environment_repair_failed")
@@ -827,6 +886,7 @@ def ensure_home(
     takeover: bool = False,
     locked: ManagerHomeLock | bool = False,
     cwd: Path | None = None,
+    tier2_sandbox: bool = False,
 ) -> dict[str, Any]:
     """Ensure a managed root or slot home is materialized and current."""
     return resolve_environment(
@@ -838,6 +898,7 @@ def ensure_home(
         locked=locked,
         cwd=cwd,
         slot_tag=slot_tag,
+        tier2_sandbox=tier2_sandbox,
     )
 
 
@@ -853,6 +914,7 @@ def prepare(
     locked: ManagerHomeLock | bool = False,
     record_lapse: bool = True,
     cwd: Path | None = None,
+    tier2_sandbox: bool = False,
 ) -> dict[str, Any]:
     """Prepare a managed root or slot home and return its launch environment fragment."""
     return resolve_environment(
@@ -866,6 +928,7 @@ def prepare(
         record_lapse=record_lapse,
         cwd=cwd,
         slot_tag=slot_tag,
+        tier2_sandbox=tier2_sandbox,
     )
 
 
