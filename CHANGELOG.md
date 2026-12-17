@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The release workflow bumps the Homebrew tap formula again. Since the formula
+  vendors its runtime dependencies as `resource` blocks, the bump refused with
+  "formula must contain exactly one sha256 row", and 0.26.1 reached the tap by
+  hand. The bump now rewrites only the formula's own top-level `url` and
+  `sha256` rows, leaves the resource digests as they are, and still refuses a
+  formula with zero or several top-level rows of either kind.
+
 ## [0.26.1] - 2026-12-16
 
 ### Added

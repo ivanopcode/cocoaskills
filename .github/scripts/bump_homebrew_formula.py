@@ -25,8 +25,11 @@ def _load_contract() -> ModuleType:
 
 contract = _load_contract()
 
-URL_RE = re.compile(r'^(?P<indent>\s*)url "(?P<url>[^"]+)"$', re.MULTILINE)
-SHA_RE = re.compile(r'^(?P<indent>\s*)sha256 "(?P<digest>[0-9a-f]{64})"$', re.MULTILINE)
+URL_RE = re.compile(r'^(?P<indent>[ \t]*)url "(?P<url>[^"\n]+)"$', re.MULTILINE)
+SHA_RE = re.compile(r'^(?P<indent>[ \t]*)sha256 "(?P<digest>[0-9a-f]{64})"$', re.MULTILINE)
+CLASS_RE = re.compile(
+    r"^(?P<indent>[ \t]*)class[ \t]+[A-Z]\w*[ \t]*<[ \t]*Formula[ \t]*$", re.MULTILINE
+)
 
 
 def release_url(repo: str, tag: str, version: str) -> str:
@@ -34,16 +37,47 @@ def release_url(repo: str, tag: str, version: str) -> str:
     return f"https://github.com/{repo}/releases/download/{tag}/{sdist}"
 
 
+def _class_body_indent(source: str) -> str:
+    """Return the indentation of the Formula class body, or fail closed."""
+    classes = list(CLASS_RE.finditer(source))
+    if len(classes) != 1:
+        raise contract.ContractError("formula must declare exactly one Formula class")
+    class_indent = classes[0].group("indent")
+    for line in source[classes[0].end() :].splitlines():
+        if not line.strip():
+            continue
+        indent = line[: len(line) - len(line.lstrip(" \t"))]
+        if len(indent) <= len(class_indent) or not indent.startswith(class_indent):
+            raise contract.ContractError("formula class body must be indented")
+        return indent
+    raise contract.ContractError("formula class body must be indented")
+
+
 def rewrite_formula(source: str, *, url: str, digest: str) -> str:
-    """Replace exactly one url and one sha256 row, or fail closed."""
-    if len(URL_RE.findall(source)) != 1:
-        raise contract.ContractError("formula must contain exactly one url row")
-    if len(SHA_RE.findall(source)) != 1:
-        raise contract.ContractError("formula must contain exactly one sha256 row")
-    source = URL_RE.sub(lambda m: f'{m.group("indent")}url "{url}"', source, count=1)
-    return SHA_RE.sub(
-        lambda m: f'{m.group("indent")}sha256 "{digest}"', source, count=1
+    """Replace the formula's own url and sha256 rows, or fail closed.
+
+    Only rows at the class-body indentation count. Vendored resource blocks
+    and platform blocks are nested deeper, so their url and sha256 rows are
+    left intact. Zero or several top-level rows of either kind refuse,
+    wherever they appear in the class body.
+    """
+    body = _class_body_indent(source)
+    urls = [m for m in URL_RE.finditer(source) if m.group("indent") == body]
+    if len(urls) != 1:
+        raise contract.ContractError("formula must contain exactly one top-level url row")
+    digests = [m for m in SHA_RE.finditer(source) if m.group("indent") == body]
+    if len(digests) != 1:
+        raise contract.ContractError("formula must contain exactly one top-level sha256 row")
+    edits = sorted(
+        [
+            (urls[0].span(), f'{body}url "{url}"'),
+            (digests[0].span(), f'{body}sha256 "{digest}"'),
+        ],
+        reverse=True,
     )
+    for (start, end), row in edits:
+        source = source[:start] + row + source[end:]
+    return source
 
 
 def bump(
