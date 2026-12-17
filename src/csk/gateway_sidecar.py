@@ -430,7 +430,15 @@ def _read_windows_secret_pipe(pipe_name: str, *, max_bytes: int = MAX_CONTROL_LI
         raise GatewaySidecarError("sidecar_secret_channel_error")
     try:
         with open(pipe_name, "rb") as handle:
-            raw = handle.read(max_bytes + 1)
+            pipe_chunks: list[bytes] = []
+            remaining = max_bytes + 1
+            while remaining > 0:
+                chunk = handle.read(min(8192, remaining))
+                if not chunk:
+                    break
+                pipe_chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(pipe_chunks)
     except OSError as exc:
         raise GatewaySidecarError("sidecar_secret_channel_error") from exc
     if len(raw) > max_bytes:

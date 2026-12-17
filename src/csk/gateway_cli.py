@@ -1474,7 +1474,15 @@ def _cmd_set_secret(args: argparse.Namespace) -> int:
             )
 
     if use_stdin:
-        raw_input = sys.stdin.read(65_537)
+        stdin_chunks: list[str] = []
+        remaining = 65_537
+        while remaining > 0:
+            chunk = sys.stdin.read(min(8192, remaining))
+            if not chunk:
+                break
+            stdin_chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_input = "".join(stdin_chunks)
         if raw_input.endswith("\r\n"):
             raw_secret = raw_input[:-2]
         elif raw_input.endswith("\n"):

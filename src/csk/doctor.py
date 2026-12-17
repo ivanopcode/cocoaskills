@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 from typing import Any
 
 from . import build_ssh, config, dispatch, manifest, status, transactions
@@ -23,7 +24,392 @@ def _same_dir(left: Path, right: Path) -> bool:
             return left == right
 
 
-def collect_doctor_report(*, include_all: bool = False) -> tuple[dict[str, Any], int]:
+def _is_real_dir(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return not stat.S_ISLNK(info.st_mode) and stat.S_ISDIR(info.st_mode)
+
+
+def _collect_custody_tier_check(cfg: config.GlobalConfig | None) -> tuple[dict[str, Any], bool]:
+    """Report actual credential custody tier and validate ``security.min_custody_tier``."""
+    from . import gateway_keychain
+
+    actual_tier = gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID
+    min_tier = cfg.security_min_custody_tier if cfg is not None else None
+    try:
+        gateway_keychain.check_custody_tier(actual_tier, min_tier)
+    except gateway_keychain.GatewayKeychainError as exc:
+        return (
+            {
+                "name": "custody_tier",
+                "status": "error",
+                "custody_tier": actual_tier,
+                "min_custody_tier": min_tier,
+                "satisfied": False,
+                "reason_code": exc.code,
+                "detail": str(exc),
+            },
+            True,
+        )
+    return (
+        {
+            "name": "custody_tier",
+            "status": "ok",
+            "custody_tier": actual_tier,
+            "min_custody_tier": min_tier,
+            "satisfied": True,
+        },
+        False,
+    )
+
+
+def _read_small_proc_sysctl(path: Path) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read(64).strip()
+    except OSError:
+        return None
+
+
+def _probe_sandbox_runtime_static(*, platform_override: str | None = None) -> Any:
+    """Strictly zero-spawn static check of Tier 2 OS sandbox availability."""
+    from . import sandbox_runtime
+
+    platform_name = (platform_override or sys.platform).lower()
+    if platform_name == "win32" or platform_name.startswith("win") or platform_name == "cygwin":
+        return sandbox_runtime.SandboxProbeResult(
+            available=False,
+            driver=sandbox_runtime.SANDBOX_DRIVER_NONE,
+            tier=sandbox_runtime.SANDBOX_TIER_NONE,
+            reason_code="sandbox_platform_unsupported",
+            detail="Tier 2 OS sandbox is not supported on Windows",
+        )
+    if platform_name == "darwin":
+        exec_bin = shutil.which("sandbox-exec")
+        if (
+            not exec_bin
+            and os.path.isfile(sandbox_runtime.DEFAULT_MACOS_SANDBOX_EXEC)
+            and os.access(sandbox_runtime.DEFAULT_MACOS_SANDBOX_EXEC, os.X_OK)
+        ):
+            exec_bin = sandbox_runtime.DEFAULT_MACOS_SANDBOX_EXEC
+        if not exec_bin:
+            return sandbox_runtime.SandboxProbeResult(
+                available=False,
+                driver=sandbox_runtime.SANDBOX_DRIVER_NONE,
+                tier=sandbox_runtime.SANDBOX_TIER_NONE,
+                reason_code="sandbox_exec_unavailable",
+                detail="macOS sandbox-exec binary not found",
+            )
+        return sandbox_runtime.SandboxProbeResult(
+            available=True,
+            driver=sandbox_runtime.SANDBOX_DRIVER_SEATBELT,
+            tier=sandbox_runtime.SANDBOX_TIER_TIER2,
+            reason_code=None,
+            detail=(
+                f"sandbox-exec binary present at {exec_bin} "
+                "(static check; run csk doctor --all for live kernel probe)"
+            ),
+        )
+    if platform_name.startswith("linux"):
+        bwrap_bin = shutil.which("bwrap")
+        if not bwrap_bin and os.path.isfile("/usr/bin/bwrap") and os.access("/usr/bin/bwrap", os.X_OK):
+            bwrap_bin = "/usr/bin/bwrap"
+        if not bwrap_bin:
+            return sandbox_runtime.SandboxProbeResult(
+                available=False,
+                driver=sandbox_runtime.SANDBOX_DRIVER_NONE,
+                tier=sandbox_runtime.SANDBOX_TIER_NONE,
+                reason_code="bwrap_unavailable",
+                detail="bubblewrap (bwrap) binary not found in PATH or /usr/bin/bwrap",
+            )
+        userns_clone = _read_small_proc_sysctl(Path("/proc/sys/kernel/unprivileged_userns_clone"))
+        if userns_clone == "0":
+            return sandbox_runtime.SandboxProbeResult(
+                available=False,
+                driver=sandbox_runtime.SANDBOX_DRIVER_NONE,
+                tier=sandbox_runtime.SANDBOX_TIER_NONE,
+                reason_code="bwrap_unavailable",
+                detail="unprivileged user namespaces disabled (/proc/sys/kernel/unprivileged_userns_clone=0)",
+            )
+        max_userns = _read_small_proc_sysctl(Path("/proc/sys/user/max_user_namespaces"))
+        if max_userns == "0":
+            return sandbox_runtime.SandboxProbeResult(
+                available=False,
+                driver=sandbox_runtime.SANDBOX_DRIVER_NONE,
+                tier=sandbox_runtime.SANDBOX_TIER_NONE,
+                reason_code="bwrap_unavailable",
+                detail="user namespaces disabled (/proc/sys/user/max_user_namespaces=0)",
+            )
+        return sandbox_runtime.SandboxProbeResult(
+            available=True,
+            driver=sandbox_runtime.SANDBOX_DRIVER_BWRAP,
+            tier=sandbox_runtime.SANDBOX_TIER_TIER2,
+            reason_code=None,
+            detail=(
+                f"bubblewrap binary present at {bwrap_bin} "
+                "(static check; run csk doctor --all for live kernel probe)"
+            ),
+        )
+    return sandbox_runtime.SandboxProbeResult(
+        available=False,
+        driver=sandbox_runtime.SANDBOX_DRIVER_NONE,
+        tier=sandbox_runtime.SANDBOX_TIER_NONE,
+        reason_code="sandbox_platform_unsupported",
+        detail=f"Tier 2 OS sandbox is not supported on platform {platform_name!r}",
+    )
+
+
+def _collect_sandbox_runtime_check(*, live: bool = False) -> dict[str, Any]:
+    """Run static zero-spawn or live kernel Tier 2 OS sandbox availability check."""
+    from . import sandbox_runtime
+
+    if live:
+        probe = sandbox_runtime.probe_sandbox_runtime()
+        probe_mode = "live"
+    else:
+        probe = _probe_sandbox_runtime_static()
+        probe_mode = "static"
+    return {
+        "name": "sandbox_runtime",
+        "status": "ok" if probe.available else "warn",
+        "probe_mode": probe_mode,
+        **probe.to_dict(),
+    }
+
+
+def _collect_gateway_pools_check(
+    cfg: config.GlobalConfig | None,
+    csk_home: Path,
+) -> tuple[dict[str, Any], bool]:
+    """Inspect configured and running ``shared_pool`` sidecars strictly read-only."""
+    from . import gateway_chain, gateway_config, gateway_keychain, gateway_pool, identifiers
+
+    configured_ids: set[str] = set()
+    configured_meta: dict[str, dict[str, Any]] = {}
+    valid_profiles: dict[str, gateway_config.GatewayProfile] = {}
+
+    if cfg is not None:
+        for gw_id, raw_gw in sorted(cfg.network.gateways.items()):
+            try:
+                prof = gateway_config.parse_gateway_profile(gw_id, raw_gw, posture=cfg.security_posture)
+            except gateway_config.GatewayConfigError:
+                continue
+            valid_profiles[prof.id] = prof
+            if prof.lifecycle == "shared_pool" and prof.driver != "policy-proxy":
+                configured_ids.add(prof.id)
+                configured_meta[prof.id] = {
+                    "kind": "gateway",
+                    "hops": [prof.id],
+                    "chain_digest_sha256": gateway_chain.compute_chain_digest_sha256([prof]),
+                    "custody_tier": prof.custody_tier,
+                }
+
+        if cfg.network.chains:
+            aliases: dict[str, str] = {
+                str(alias): str(target)
+                for alias, target in cfg.network.gateway_aliases.items()
+                if isinstance(alias, str) and isinstance(target, str) and target in valid_profiles
+            }
+            try:
+                chains = gateway_config.load_gateway_chains_from_config(
+                    cfg,
+                    profiles=valid_profiles,
+                    aliases=aliases,
+                    require_hop_targets=False,
+                )
+            except gateway_config.GatewayConfigError:
+                chains = {}
+            for chain_id, chain_cfg in sorted(chains.items()):
+                try:
+                    hops = gateway_chain.validate_gateway_chain(
+                        chain_cfg,
+                        valid_profiles,
+                        aliases,
+                        min_custody_tier=None,
+                    )
+                except gateway_config.GatewayConfigError:
+                    continue
+                if gateway_pool.is_shared_pool_hops(hops):
+                    configured_ids.add(chain_id)
+                    configured_meta[chain_id] = {
+                        "kind": "chain",
+                        "hops": [hop.id for hop in hops],
+                        "chain_digest_sha256": gateway_chain.compute_chain_digest_sha256(hops),
+                        "custody_tier": gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID,
+                    }
+
+    discovered_ids: set[str] = set()
+    if _is_real_dir(csk_home):
+        for rel_parts, suffix in (
+            (("state", "gateway-pools"), ".json"),
+            (("run", "gateway-pools"), ".sock"),
+        ):
+            parent = csk_home / rel_parts[0]
+            target_dir = parent / rel_parts[1]
+            if not (_is_real_dir(parent) and _is_real_dir(target_dir)):
+                continue
+            try:
+                entries = sorted(target_dir.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.endswith(suffix):
+                    candidate = entry.name[: -len(suffix)]
+                    if identifiers.is_valid_identifier(candidate):
+                        discovered_ids.add(candidate)
+
+    pool_rows: list[dict[str, Any]] = []
+    pool_errors: list[str] = []
+    pool_warnings: list[str] = []
+
+    for pool_id in sorted(configured_ids | discovered_ids):
+        meta = configured_meta.get(pool_id, {})
+        try:
+            raw_status = gateway_pool.pool_status(csk_home, pool_id, cfg=cfg)
+        except (gateway_pool.GatewayPoolError, gateway_config.GatewayConfigError, OSError, ValueError) as exc:
+            pool_errors.append(f"{pool_id}: {exc}")
+            pool_rows.append({
+                "pool_id": pool_id,
+                "configured": pool_id in configured_ids,
+                "running": False,
+                "stale": False,
+                "revoked": False,
+                "pid": None,
+                "active_holder_count": 0,
+                "chain_digest_sha256": meta.get("chain_digest_sha256"),
+                "custody_tier": meta.get("custody_tier") or gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID,
+                "hops": list(meta.get("hops") or []),
+                "error": str(exc),
+            })
+            continue
+
+        running = bool(raw_status.get("running", False))
+        pid_raw = raw_status.get("pid")
+        pid = pid_raw if (running and isinstance(pid_raw, int) and not isinstance(pid_raw, bool)) else None
+        holders_raw = raw_status.get("active_holder_count")
+        active_holder_count = (
+            int(holders_raw)
+            if (running and isinstance(holders_raw, int) and not isinstance(holders_raw, bool))
+            else 0
+        )
+        chain_digest = raw_status.get("chain_digest_sha256") or meta.get("chain_digest_sha256")
+        custody_tier = (
+            raw_status.get("custody_tier")
+            or meta.get("custody_tier")
+            or gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID
+        )
+        stale = bool(raw_status.get("stale", False)) and not running
+        revoked = bool(raw_status.get("revoked", False))
+        hops_raw = raw_status.get("hops") or meta.get("hops") or []
+        hop_ids = [str(item) for item in hops_raw] if isinstance(hops_raw, list) else []
+
+        if revoked:
+            pool_warnings.append(f"{pool_id}: revoked")
+        elif stale:
+            pool_warnings.append(f"{pool_id}: stale pool state")
+
+        pool_rows.append({
+            "pool_id": pool_id,
+            "configured": pool_id in configured_ids,
+            "running": running,
+            "stale": stale,
+            "revoked": revoked,
+            "pid": pid,
+            "active_holder_count": active_holder_count,
+            "chain_digest_sha256": chain_digest,
+            "custody_tier": str(custody_tier),
+            "hops": hop_ids,
+        })
+
+    running_pids = [row["pid"] for row in pool_rows if row["running"] and isinstance(row["pid"], int)]
+    running_count = sum(1 for row in pool_rows if row["running"])
+    total_holders = sum(int(row["active_holder_count"]) for row in pool_rows)
+
+    if pool_errors:
+        status_level = "error"
+        detail: str | None = "; ".join(pool_errors)
+        has_error = True
+    elif pool_warnings:
+        status_level = "warn"
+        detail = "; ".join(pool_warnings)
+        has_error = False
+    else:
+        status_level = "ok"
+        detail = None
+        has_error = False
+
+    row: dict[str, Any] = {
+        "name": "gateway_pools",
+        "status": status_level,
+        "count": len(pool_rows),
+        "running_count": running_count,
+        "running_pids": running_pids,
+        "active_holders": total_holders,
+        "pools": pool_rows,
+        **({"detail": detail} if detail else {}),
+    }
+    return row, has_error
+
+
+def _collect_profile_slots_check(csk_home: Path) -> tuple[dict[str, Any], bool]:
+    """Return a strictly read-only inventory of profile slots via ``profile_slots.list_slots()``."""
+    from . import profile_slots
+
+    env_dir = csk_home / "environments"
+    slots_dir = profile_slots.slots_root(csk_home)
+    try:
+        if not os.path.lexists(csk_home):
+            slots: list[profile_slots.SlotInfo] = []
+        elif stat.S_ISLNK(csk_home.lstat().st_mode):
+            slots = []
+        elif not os.path.lexists(env_dir):
+            slots = []
+        elif not stat.S_ISLNK(env_dir.lstat().st_mode) and not os.path.lexists(slots_dir):
+            slots = []
+        else:
+            slots = profile_slots.list_slots(csk_home)
+    except (profile_slots.ProfileSlotError, OSError, ValueError) as exc:
+        return (
+            {
+                "name": "profile_slots",
+                "status": "error",
+                "total_count": 0,
+                "leased_count": 0,
+                "idle_ephemeral_count": 0,
+                "auth_modes": {},
+                "slots": [],
+                "detail": str(exc),
+            },
+            True,
+        )
+
+    leased_count = sum(1 for item in slots if item.leased)
+    idle_ephemeral_count = sum(1 for item in slots if item.ephemeral and not item.leased)
+    auth_mode_counts: dict[str, int] = {}
+    for item in slots:
+        auth_mode_counts[item.slot_auth_mode] = auth_mode_counts.get(item.slot_auth_mode, 0) + 1
+
+    return (
+        {
+            "name": "profile_slots",
+            "status": "ok",
+            "total_count": len(slots),
+            "leased_count": leased_count,
+            "idle_ephemeral_count": idle_ephemeral_count,
+            "auth_modes": dict(sorted(auth_mode_counts.items())),
+            "slots": [item.to_dict() for item in slots],
+        },
+        False,
+    )
+
+
+def collect_doctor_report(
+    *,
+    include_all: bool = False,
+    probe_sandbox: bool = False,
+) -> tuple[dict[str, Any], int]:
     """Collect strictly read-only health checks across config, store, harnesses, shims, and recovery."""
     checks: list[dict[str, Any]] = []
     cfg_path = config.config_path()
@@ -349,6 +735,27 @@ def collect_doctor_report(*, include_all: bool = False) -> tuple[dict[str, Any],
                     has_policy_error = True
                 checks.append(lm_check)
 
+    # 11. Credential custody tier & minimum policy floor (strictly offline, read-only)
+    custody_check, custody_err = _collect_custody_tier_check(cfg)
+    if custody_err:
+        has_policy_error = True
+    checks.append(custody_check)
+
+    # 12. Tier 2 OS sandbox runtime availability check (static zero-spawn by default; live kernel probe with --all)
+    checks.append(_collect_sandbox_runtime_check(live=bool(include_all or probe_sandbox)))
+
+    # 13. Configured/running shared_pool gateway sidecars (read-only, never starts pools)
+    pools_check, pools_err = _collect_gateway_pools_check(cfg, csk_home)
+    if pools_err:
+        has_policy_error = True
+    checks.append(pools_check)
+
+    # 14. Profile slots inventory (read-only)
+    slots_check, slots_err = _collect_profile_slots_check(csk_home)
+    if slots_err:
+        has_policy_error = True
+    checks.append(slots_check)
+
     exit_code = EXIT_POLICY if has_policy_error else (EXIT_DRIFT if has_drift else EXIT_OK)
     report = {
         "ok": exit_code == EXIT_OK,
@@ -469,4 +876,85 @@ def render_doctor_text(report: dict[str, Any]) -> str:
                     f"lifecycle={terminal_text(item['lifecycle'])}, state={terminal_text(item['state'])}, "
                     f"holders={item.get('live_holders', 0)}{pinned_part}{issue_part}"
                 )
+        elif name == "custody_tier":
+            tier = str(check.get("custody_tier") or "unknown")
+            min_tier = check.get("min_custody_tier")
+            parts: list[str] = []
+            if min_tier:
+                parts.append(f"min_custody_tier={terminal_text(min_tier)}")
+            if detail:
+                parts.append(terminal_text(detail))
+            suffix = f" ({'; '.join(parts)})" if parts else ""
+            lines.append(f"[{level}] custody_tier: {terminal_text(tier)}{suffix}")
+        elif name == "sandbox_runtime":
+            avail_label = "available" if check.get("available") else "unavailable"
+            driver = str(check.get("driver") or "none")
+            tier = str(check.get("tier") or "none")
+            probe_mode = str(check.get("probe_mode") or "static")
+            reason = check.get("reason_code")
+            extra_parts = [
+                f"driver={terminal_text(driver)}",
+                f"tier={terminal_text(tier)}",
+                f"probe={terminal_text(probe_mode)}",
+            ]
+            if reason:
+                extra_parts.append(f"reason={terminal_text(reason)}")
+            if detail:
+                extra_parts.append(terminal_text(detail))
+            lines.append(f"[{level}] sandbox_runtime: {avail_label} ({', '.join(extra_parts)})")
+        elif name == "gateway_pools":
+            pool_items = check.get("pools", [])
+            running_count = int(check.get("running_count", 0))
+            active_holders = int(check.get("active_holders", 0))
+            suffix = f" ({terminal_text(detail)})" if detail else ""
+            lines.append(
+                f"[{level}] gateway_pools: {len(pool_items)} configured/running "
+                f"(running={running_count}, holders={active_holders}){suffix}"
+            )
+            for item in pool_items:
+                pool_id = terminal_text(item.get("pool_id", ""))
+                if item.get("error"):
+                    lines.append(f"  {pool_id}: error ({terminal_text(item['error'])})")
+                    continue
+                state = (
+                    "running"
+                    if item.get("running")
+                    else ("stale" if item.get("stale") else "stopped")
+                )
+                pid_part = f"pid={item['pid']}, " if item.get("pid") is not None else ""
+                digest = item.get("chain_digest_sha256")
+                digest_part = f", chain_digest={terminal_text(str(digest)[:16])}" if digest else ""
+                tier = terminal_text(item.get("custody_tier") or "unknown")
+                holders = int(item.get("active_holder_count", 0))
+                lines.append(
+                    f"  {pool_id}: {state} ({pid_part}holders={holders}, custody_tier={tier}{digest_part})"
+                )
+        elif name == "profile_slots":
+            if detail:
+                lines.append(f"[{level}] profile_slots: {terminal_text(detail)}")
+            else:
+                total_count = int(check.get("total_count", 0))
+                leased_count = int(check.get("leased_count", 0))
+                idle_eph = int(check.get("idle_ephemeral_count", 0))
+                modes = check.get("auth_modes")
+                modes_str = (
+                    ", ".join(f"{terminal_text(k)}={v}" for k, v in sorted(modes.items()))
+                    if isinstance(modes, dict) and modes
+                    else "none"
+                )
+                lines.append(
+                    f"[{level}] profile_slots: {total_count} total, {leased_count} leased, "
+                    f"{idle_eph} idle ephemeral (auth_modes={modes_str})"
+                )
+                for item in check.get("slots", []):
+                    ref = terminal_text(item.get("ref", ""))
+                    harnesses = item.get("leased_harnesses") or []
+                    state = (
+                        f"leased({','.join(terminal_text(h) for h in harnesses)})"
+                        if item.get("leased")
+                        else "idle"
+                    )
+                    mode = terminal_text(item.get("slot_auth_mode", "unknown"))
+                    eph = "yes" if item.get("ephemeral") else "no"
+                    lines.append(f"  {ref}: {state} (auth_mode={mode}, ephemeral={eph})")
     return "\n".join(lines)
