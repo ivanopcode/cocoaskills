@@ -119,7 +119,7 @@ _V0250_OUT_OF_SCOPE_CLI: dict[tuple[str, ...], str] = {
     ("project", "trust", "unbind"): "workspace trust in non-named agent_env.py",
     **{
         ("gateway", op): "managed network gateway path in non-named gateway_cli.py"
-        for op in ("add", "alias", "list", "login", "logout", "remove", "set-secret", "show", "status", "sync")
+        for op in ("add", "alias", "list", "login", "logout", "remove", "set-secret", "show", "start", "status", "stop", "sync", "usage")
     },
     **{
         ("catalog", op): "managed catalog path in non-named catalog.py"

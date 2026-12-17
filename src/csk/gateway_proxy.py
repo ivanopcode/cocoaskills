@@ -19,9 +19,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mappin
 import contextlib
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import errno
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,13 +33,15 @@ import ssl
 import stat
 import struct
 import sys
+import time
 from typing import Any, Literal, Protocol, runtime_checkable
 import urllib.parse
+from zoneinfo import ZoneInfo
 
 import h11
 import httpx
 
-from . import gateway_auth, gateway_config, gateway_keychain
+from . import gateway_auth, gateway_config, gateway_keychain, gateway_ledger
 
 
 DEFAULT_CAPABILITY_HEADER = "X-Csk-Cap"
@@ -105,6 +109,10 @@ _REQUEST_ROUTE_CONTEXT: ContextVar[tuple[str | None, str | None]] = ContextVar(
     "_csk_gateway_proxy_route_context",
     default=(None, None),
 )
+_REQUEST_UPSTREAM_CAP_CONTEXT: ContextVar[str | None] = ContextVar(
+    "_csk_gateway_proxy_upstream_cap_context",
+    default=None,
+)
 
 
 # Shared no-op cookie storage (upstream ``Set-Cookie`` is never stored or replayed).
@@ -150,10 +158,17 @@ def build_upstream_async_client(
 class GatewayProxyError(RuntimeError):
     """Typed gateway proxy refusal carrying stable machine-readable code."""
 
-    def __init__(self, code: str, *, status: int = 502) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        status: int = 502,
+        retry_after: int | None = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.status = status
+        self.retry_after = retry_after
 
 
 class GatewayRevokedError(GatewayProxyError):
@@ -1255,6 +1270,318 @@ def _verify_uds_peer_uid(writer: asyncio.StreamWriter) -> bool:
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class RpmAcquireResult:
+    """Outcome of a single RPM token-bucket acquisition attempt."""
+
+    allowed: bool
+    retry_after_seconds: int = 0
+    effective_rpm: int = 0
+    bucket_key: str = "__global__"
+    waited_ms: int = 0
+    reason: str | None = None
+
+
+@dataclass
+class _RpmWaiter:
+    turn_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass
+class _RpmBucket:
+    tokens: float
+    last_refill: float
+    waiters: deque[_RpmWaiter] = field(default_factory=deque)
+
+
+class GatewayRpmLimiter:
+    """Async FIFO token-bucket RPM limiter with IANA timezone windows & per-model limits.
+
+    Precedence:
+      1. ``per_model_rpm[model]`` (dedicated per-model bucket)
+      2. First active local wall-clock window in ``ZoneInfo(policy.tz)`` (global bucket)
+      3. ``default_rpm`` (global bucket)
+
+    Supports overnight wrap windows (``start > end``, e.g. ``23:00`` to ``07:00``),
+    deterministic clock injection for tests, immediate ``refuse_429`` with
+    ``Retry-After``, and strict FIFO ``queue`` up to ``max_queue_wait_ms``.
+    """
+
+    def __init__(
+        self,
+        policy: gateway_config.GatewayRpmPolicy,
+        *,
+        wall_clock: Callable[[], datetime] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        burst_capacity: int | None = None,
+    ) -> None:
+        if burst_capacity is not None and (isinstance(burst_capacity, bool) or burst_capacity < 1):
+            raise ValueError("burst_capacity must be a positive integer")
+        self._policy = policy
+        self._tz = ZoneInfo(policy.tz)
+        self._wall_clock: Callable[[], datetime] = (
+            wall_clock if wall_clock is not None else (lambda: datetime.now(timezone.utc))
+        )
+        self._monotonic_clock: Callable[[], float] = (
+            monotonic_clock if monotonic_clock is not None else time.monotonic
+        )
+        self._sleep = sleep
+        self._burst_capacity = burst_capacity
+        self._buckets: dict[str, _RpmBucket] = {}
+        self._closed = False
+        self._closed_event = asyncio.Event()
+
+    @property
+    def policy(self) -> gateway_config.GatewayRpmPolicy:
+        return self._policy
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        """Close the limiter immediately and release all queued waiters with refusal."""
+        if self._closed:
+            return
+        self._closed = True
+        self._closed_event.set()
+        for bucket in list(self._buckets.values()):
+            for waiter in list(bucket.waiters):
+                waiter.turn_event.set()
+
+    def resolve_limit(self, *, model: str | None = None) -> tuple[str, int]:
+        """Return ``(bucket_key, effective_rpm)`` for ``model`` at current wall clock."""
+        if model is not None and model in self._policy.per_model_rpm:
+            return f"model:{model}", self._policy.per_model_rpm[model]
+        now_wall = self._wall_clock()
+        if now_wall.tzinfo is None:
+            now_wall = now_wall.replace(tzinfo=timezone.utc)
+        local_dt = now_wall.astimezone(self._tz)
+        minute_of_day = local_dt.hour * 60 + local_dt.minute
+        for win in self._policy.windows:
+            if win.matches_minute(minute_of_day):
+                return "__global__", win.rpm
+        return "__global__", self._policy.default_rpm
+
+    def effective_rpm(self, *, model: str | None = None) -> int:
+        """Return the effective RPM limit for ``model`` at current wall clock."""
+        _, rpm = self.resolve_limit(model=model)
+        return rpm
+
+    def _capacity_for_rpm(self, rpm: int) -> float:
+        if self._burst_capacity is not None:
+            return float(min(self._burst_capacity, rpm))
+        return float(rpm)
+
+    def _refill_bucket(self, bucket: _RpmBucket, *, now_mono: float, rpm: int) -> float:
+        rate = rpm / 60.0
+        capacity = self._capacity_for_rpm(rpm)
+        elapsed = max(0.0, now_mono - bucket.last_refill)
+        bucket.tokens = min(capacity, bucket.tokens + (elapsed * rate))
+        bucket.last_refill = now_mono
+        return rate
+
+    async def _sleep_or_interrupt(
+        self,
+        duration: float,
+        *,
+        turn_event: asyncio.Event | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        """Wait for ``duration``, ``turn_event``, or close/cancel.
+
+        Returns one of ``"cancelled"``, ``"turn"``, or ``"elapsed"``.
+        """
+        if self._closed or self._closed_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            return "cancelled"
+        if turn_event is not None and turn_event.is_set():
+            return "turn"
+        if duration <= 0:
+            return "elapsed"
+
+        async def _run_sleep() -> None:
+            if self._sleep is not None:
+                await self._sleep(duration)
+            else:
+                await asyncio.sleep(duration)
+
+        sleep_task: asyncio.Task[None] = asyncio.create_task(_run_sleep())
+        closed_task: asyncio.Task[bool] = asyncio.create_task(self._closed_event.wait())
+        wait_set: set[asyncio.Task[Any]] = {sleep_task, closed_task}
+        turn_task: asyncio.Task[bool] | None = None
+        if turn_event is not None:
+            turn_task = asyncio.create_task(turn_event.wait())
+            wait_set.add(turn_task)
+        cancel_task: asyncio.Task[bool] | None = None
+        if cancel_event is not None:
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            wait_set.add(cancel_task)
+        try:
+            done, pending = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+            for p in pending:
+                p.cancel()
+            for p in pending:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await p
+            if (
+                closed_task in done
+                or (cancel_task is not None and cancel_task in done)
+                or self._closed
+                or self._closed_event.is_set()
+                or (cancel_event is not None and cancel_event.is_set())
+            ):
+                return "cancelled"
+            if turn_task is not None and turn_task in done:
+                return "turn"
+            if sleep_task in done:
+                sleep_task.result()
+            return "elapsed"
+        except BaseException:
+            for t in wait_set:
+                if not t.done():
+                    t.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await t
+            raise
+
+    async def acquire(
+        self,
+        *,
+        model: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> RpmAcquireResult:
+        """Acquire one request token according to ``policy`` (refuse or FIFO queue)."""
+        key, rpm = self.resolve_limit(model=model)
+        rate = rpm / 60.0
+        if self._closed or (cancel_event is not None and cancel_event.is_set()):
+            return RpmAcquireResult(
+                allowed=False,
+                retry_after_seconds=max(1, math.ceil(1.0 / rate)),
+                effective_rpm=rpm,
+                bucket_key=key,
+                waited_ms=0,
+                reason="rpm_closed",
+            )
+
+        start_mono = self._monotonic_clock()
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            bucket = _RpmBucket(tokens=self._capacity_for_rpm(rpm), last_refill=start_mono)
+            self._buckets[key] = bucket
+
+        rate = self._refill_bucket(bucket, now_mono=start_mono, rpm=rpm)
+        if not bucket.waiters and bucket.tokens + 1e-9 >= 1.0:
+            bucket.tokens = max(0.0, bucket.tokens - 1.0)
+            return RpmAcquireResult(
+                allowed=True,
+                retry_after_seconds=0,
+                effective_rpm=rpm,
+                bucket_key=key,
+                waited_ms=0,
+            )
+
+        if self._policy.on_limit == "refuse_429" or self._policy.max_queue_wait_ms == 0:
+            needed_tokens = max(0.0, 1.0 - bucket.tokens) + float(len(bucket.waiters))
+            retry_after = max(1, math.ceil(needed_tokens / rate))
+            return RpmAcquireResult(
+                allowed=False,
+                retry_after_seconds=retry_after,
+                effective_rpm=rpm,
+                bucket_key=key,
+                waited_ms=0,
+                reason="rpm_refused",
+            )
+
+        deadline = start_mono + (self._policy.max_queue_wait_ms / 1000.0)
+        waiter = _RpmWaiter()
+        bucket.waiters.append(waiter)
+        try:
+            while True:
+                if self._closed or (cancel_event is not None and cancel_event.is_set()):
+                    now_mono = self._monotonic_clock()
+                    _, cur_rpm = self.resolve_limit(model=model)
+                    cur_rate = self._refill_bucket(bucket, now_mono=now_mono, rpm=cur_rpm)
+                    retry_after = max(1, math.ceil(max(1.0 - bucket.tokens, 1.0) / cur_rate))
+                    return RpmAcquireResult(
+                        allowed=False,
+                        retry_after_seconds=retry_after,
+                        effective_rpm=cur_rpm,
+                        bucket_key=key,
+                        waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                        reason="rpm_closed",
+                    )
+
+                if bucket.waiters[0] is not waiter:
+                    now_mono = self._monotonic_clock()
+                    remaining = deadline - now_mono
+                    if remaining <= 1e-9:
+                        _, cur_rpm = self.resolve_limit(model=model)
+                        cur_rate = self._refill_bucket(bucket, now_mono=now_mono, rpm=cur_rpm)
+                        ahead = 0
+                        for w in bucket.waiters:
+                            if w is waiter:
+                                break
+                            ahead += 1
+                        needed_tokens = max(0.0, 1.0 - bucket.tokens) + float(ahead)
+                        return RpmAcquireResult(
+                            allowed=False,
+                            retry_after_seconds=max(1, math.ceil(needed_tokens / cur_rate)),
+                            effective_rpm=cur_rpm,
+                            bucket_key=key,
+                            waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                            reason="rpm_queue_timeout",
+                        )
+                    outcome = await self._sleep_or_interrupt(
+                        remaining,
+                        turn_event=waiter.turn_event,
+                        cancel_event=cancel_event,
+                    )
+                    if outcome == "cancelled":
+                        continue
+                    waiter.turn_event.clear()
+                    continue
+
+                # FIFO head: attempt to refill and claim one token.
+                now_mono = self._monotonic_clock()
+                _, cur_rpm = self.resolve_limit(model=model)
+                cur_rate = self._refill_bucket(bucket, now_mono=now_mono, rpm=cur_rpm)
+                if bucket.tokens + 1e-9 >= 1.0:
+                    bucket.tokens = max(0.0, bucket.tokens - 1.0)
+                    return RpmAcquireResult(
+                        allowed=True,
+                        retry_after_seconds=0,
+                        effective_rpm=cur_rpm,
+                        bucket_key=key,
+                        waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                    )
+
+                needed_wait = max(0.0, (1.0 - bucket.tokens) / cur_rate)
+                remaining = deadline - now_mono
+                if remaining <= 1e-9:
+                    return RpmAcquireResult(
+                        allowed=False,
+                        retry_after_seconds=max(1, math.ceil(needed_wait)),
+                        effective_rpm=cur_rpm,
+                        bucket_key=key,
+                        waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                        reason="rpm_queue_timeout",
+                    )
+
+                outcome = await self._sleep_or_interrupt(
+                    min(needed_wait, remaining),
+                    cancel_event=cancel_event,
+                )
+                if outcome == "cancelled":
+                    continue
+        finally:
+            was_head = bool(bucket.waiters) and bucket.waiters[0] is waiter
+            with contextlib.suppress(ValueError):
+                bucket.waiters.remove(waiter)
+            if was_head and bucket.waiters:
+                bucket.waiters[0].turn_event.set()
+
+
 @dataclass(frozen=True)
 class UpstreamOverride:
     """Explicit next-hop upstream transport override for chained gateways (UDS or loopback HTTP)."""
@@ -1333,8 +1660,21 @@ class ReverseProxyConfig:
     uds_expected_host: str = "localhost"
     capability_token: str | None = field(default=None, repr=False)
     httpx_transport: httpx.AsyncBaseTransport | None = field(default=None, compare=False, repr=False)
+    driver: gateway_config.GatewayDriver = "managed-gateway"
+    rpm_policy: gateway_config.GatewayRpmPolicy | None = None
+    ledger: gateway_ledger.GatewayUsageLedger | None = field(default=None, compare=False, repr=False)
+    hop_index: int = 0
+    gateway_id: str | None = None
+    launch_id: str | None = None
+    profile_name: str | None = None
+    slot_tag: str | None = None
+    harness_name: str | None = None
 
     def __post_init__(self) -> None:
+        if self.driver not in ("managed-gateway", "static-secret-gateway", "policy-proxy"):
+            raise ValueError(f"gateway_config_invalid: unsupported driver {self.driver!r}")
+        if isinstance(self.hop_index, bool) or not isinstance(self.hop_index, int) or self.hop_index < 0:
+            raise ValueError("gateway_config_invalid: hop_index must be a non-negative integer")
         if self.upstream_base_url is None and self.upstream_override is None:
             raise ValueError("gateway_config_invalid: upstream_base_url or upstream_override is required")
         if self.upstream_base_url is not None:
@@ -1392,6 +1732,15 @@ class ReverseProxyConfig:
         prefix_wire_headers: Mapping[str, str] | None = None,
         prefix_inject_headers: Mapping[str, tuple[str, str]] | None = None,
         capability_token: str | None = None,
+        rpm_policy: gateway_config.GatewayRpmPolicy | None = None,
+        ledger: gateway_ledger.GatewayUsageLedger | None = None,
+        csk_home: Path | None = None,
+        hop_index: int = 0,
+        gateway_id: str | None = None,
+        launch_id: str | None = None,
+        profile_name: str | None = None,
+        slot_tag: str | None = None,
+        harness_name: str | None = None,
     ) -> ReverseProxyConfig:
         """Build a ReverseProxyConfig directly from a validated GatewayProfile."""
         effective_proxy = captured_proxy if captured_proxy is not None else profile.upstream_proxy
@@ -1435,6 +1784,13 @@ class ReverseProxyConfig:
             for pfx, (hdr, pfx_val) in prefix_inject_headers.items():
                 inj_map[_normalize_prefix(pfx)] = (hdr, pfx_val)
         inj_tuples = tuple((pfx, hdr, pfx_val) for pfx, (hdr, pfx_val) in sorted(inj_map.items()))
+        effective_rpm = rpm_policy if rpm_policy is not None else profile.rpm_policy
+        effective_ledger = ledger
+        if effective_ledger is None and csk_home is not None:
+            effective_ledger = gateway_ledger.GatewayUsageLedger.from_config(
+                csk_home,
+                profile.telemetry_sink,
+            )
         return cls(
             upstream_base_url=profile.url,
             provider_prefixes=tuple(profile.provider_prefixes.values()),
@@ -1457,6 +1813,15 @@ class ReverseProxyConfig:
             listen_uds_path=listen_uds_path,
             capability_token=capability_token,
             httpx_transport=httpx_transport,
+            driver=profile.driver,
+            rpm_policy=effective_rpm,
+            ledger=effective_ledger,
+            hop_index=hop_index,
+            gateway_id=gateway_id if gateway_id is not None else profile.id,
+            launch_id=launch_id,
+            profile_name=profile_name,
+            slot_tag=slot_tag,
+            harness_name=harness_name,
         )
 
     @classmethod
@@ -1483,6 +1848,15 @@ class ReverseProxyConfig:
         listen_uds_path: Path | None = None,
         capability_token: str | None = None,
         httpx_transport: httpx.AsyncBaseTransport | None = None,
+        driver: gateway_config.GatewayDriver = "managed-gateway",
+        rpm_policy: gateway_config.GatewayRpmPolicy | None = None,
+        ledger: gateway_ledger.GatewayUsageLedger | None = None,
+        hop_index: int = 0,
+        gateway_id: str | None = None,
+        launch_id: str | None = None,
+        profile_name: str | None = None,
+        slot_tag: str | None = None,
+        harness_name: str | None = None,
     ) -> ReverseProxyConfig:
         wire_tuples = (
             tuple((_normalize_prefix(str(k)), str(v).lower()) for k, v in sorted(prefix_wire_headers.items()))
@@ -1518,19 +1892,46 @@ class ReverseProxyConfig:
             listen_uds_path=listen_uds_path,
             capability_token=capability_token,
             httpx_transport=httpx_transport,
+            driver=driver,
+            rpm_policy=rpm_policy,
+            ledger=ledger,
+            hop_index=hop_index,
+            gateway_id=gateway_id,
+            launch_id=launch_id,
+            profile_name=profile_name,
+            slot_tag=slot_tag,
+            harness_name=harness_name,
         )
 
 
 @dataclass
 class SessionCapEntry:
-    """Per-session capability and prefix-bound brokered placeholder registration."""
+    """Per-session capability, prefix-bound placeholders, and telemetry/RPM binding."""
 
     session_id: str
     cap: str = field(repr=False)
     placeholders: dict[str, str] = field(default_factory=dict, repr=False)
     expected_wire_headers: dict[str, str] = field(default_factory=dict)
+    upstream_cap_secret: str | None = field(default=None, repr=False)
+    rpm_policy: gateway_config.GatewayRpmPolicy | None = None
+    ledger: gateway_ledger.GatewayUsageLedger | None = field(default=None, compare=False, repr=False)
+    hop_index: int = 0
+    gateway_id: str | None = None
+    launch_id: str | None = None
+    profile_name: str | None = None
+    slot_tag: str | None = None
+    harness_name: str | None = None
     revoked_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     active_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.hop_index, bool) or not isinstance(self.hop_index, int) or self.hop_index < 0:
+            raise ValueError("gateway_config_invalid: hop_index must be a non-negative integer")
+        if self.upstream_cap_secret is not None:
+            if not isinstance(self.upstream_cap_secret, str) or not self.upstream_cap_secret or any(
+                ord(c) < 0x20 or ord(c) == 0x7F for c in self.upstream_cap_secret
+            ):
+                raise ValueError("gateway_config_invalid: invalid session upstream_cap_secret")
 
     @property
     def cap_bytes(self) -> bytes:
@@ -1549,6 +1950,7 @@ def _format_error_response(
         403: b"Forbidden",
         404: b"Not Found",
         405: b"Method Not Allowed",
+        429: b"Too Many Requests",
         502: b"Bad Gateway",
         503: b"Service Unavailable",
         504: b"Gateway Timeout",
@@ -1573,10 +1975,22 @@ class ReverseProxyServer:
     def __init__(
         self,
         config: ReverseProxyConfig,
-        token_provider: TokenProvider,
+        token_provider: TokenProvider | None = None,
+        *,
+        rpm_limiter: GatewayRpmLimiter | None = None,
     ) -> None:
         self._config = config
-        self._token_provider = token_provider
+        if token_provider is None:
+            if config.auth_mode != "none":
+                raise ValueError("token_provider is required when auth_mode != 'none'")
+            token_provider = StaticTokenProvider("", allow_empty=True)
+        self._token_provider: TokenProvider = token_provider
+        self._rpm_limiter: GatewayRpmLimiter | None = (
+            rpm_limiter
+            if rpm_limiter is not None
+            else (GatewayRpmLimiter(config.rpm_policy) if config.rpm_policy is not None else None)
+        )
+        self._session_rpm_limiters: dict[str, GatewayRpmLimiter] = {}
         self._cap_header_lower = config.capability_header.lower().encode("ascii")
         self._auth_header_lower = config.auth_inject_header.lower().encode("ascii")
         self._extra_header_names_lower: frozenset[bytes] = frozenset(
@@ -1625,6 +2039,7 @@ class ReverseProxyServer:
         self._expected_host_bytes: bytes = b""
         self._revoked_event = asyncio.Event()
         self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._rpm_queued_tasks: set[asyncio.Task[Any]] = set()
         self._epoch_watcher_task: asyncio.Task[None] | None = None
         self._epoch_pin: EpochPin | None = (
             EpochPin(config.epoch_file) if config.epoch_file is not None else None
@@ -1636,6 +2051,8 @@ class ReverseProxyServer:
         if self._normalized_prefixes:
             return self._normalized_prefixes
         if self._config.swap_mode == "brokered_placeholder":
+            return ("/",)
+        if self._config.driver == "policy-proxy" and self._config.upstream_override is not None:
             return ("/",)
         return ()
 
@@ -1672,32 +2089,70 @@ class ReverseProxyServer:
         *,
         cap: str | None = None,
         prefix_wire_headers: Mapping[str, str] | None = None,
+        upstream_cap_secret: str | None = None,
+        rpm_policy: gateway_config.GatewayRpmPolicy | None = None,
+        ledger: gateway_ledger.GatewayUsageLedger | None = None,
+        hop_index: int | None = None,
+        gateway_id: str | None = None,
+        launch_id: str | None = None,
+        profile_name: str | None = None,
+        profile: str | None = None,
+        slot_tag: str | None = None,
+        harness_name: str | None = None,
+        harness: str | None = None,
     ) -> SessionCapEntry:
-        """Register a session capability (and distinct prefix-bound placeholders if enabled)."""
+        """Register a session capability, optional prefix placeholders, and telemetry/RPM binding."""
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("session_id must be a non-empty string")
         cap_val = cap if cap is not None else secrets.token_hex(32)
         placeholders, wire_headers = self._mint_session_placeholders(
             prefix_wire_headers=prefix_wire_headers,
         )
+        eff_profile = (
+            profile_name
+            if profile_name is not None
+            else (profile if profile is not None else self._config.profile_name)
+        )
+        eff_harness = (
+            harness_name
+            if harness_name is not None
+            else (harness if harness is not None else self._config.harness_name)
+        )
         entry = SessionCapEntry(
             session_id=session_id,
             cap=cap_val,
             placeholders=placeholders,
             expected_wire_headers=wire_headers,
+            upstream_cap_secret=upstream_cap_secret,
+            rpm_policy=rpm_policy,
+            ledger=ledger if ledger is not None else self._config.ledger,
+            hop_index=hop_index if hop_index is not None else self._config.hop_index,
+            gateway_id=gateway_id if gateway_id is not None else self._config.gateway_id,
+            launch_id=launch_id if launch_id is not None else self._config.launch_id,
+            profile_name=eff_profile,
+            slot_tag=slot_tag if slot_tag is not None else self._config.slot_tag,
+            harness_name=eff_harness,
         )
+        old_limiter = self._session_rpm_limiters.pop(session_id, None)
+        if old_limiter is not None:
+            old_limiter.close()
+        if rpm_policy is not None:
+            self._session_rpm_limiters[session_id] = GatewayRpmLimiter(rpm_policy)
         self._sessions[session_id] = entry
         return entry
 
     def revoke_session(self, session_id: str) -> bool:
         """Revoke one session capability and cancel only its in-flight streams."""
         entry = self._sessions.pop(session_id, None)
+        sess_limiter = self._session_rpm_limiters.pop(session_id, None)
+        if sess_limiter is not None:
+            sess_limiter.close()
         if entry is None:
             return False
         if not entry.revoked_event.is_set():
             entry.revoked_event.set()
         for task in list(entry.active_tasks):
-            if not task.done():
+            if not task.done() and task not in self._rpm_queued_tasks:
                 task.cancel()
         return True
 
@@ -1705,6 +2160,9 @@ class ReverseProxyServer:
         """Revoke all registered session capabilities and abort all their streams."""
         entries = list(self._sessions.values())
         self._sessions.clear()
+        for sess_limiter in list(self._session_rpm_limiters.values()):
+            sess_limiter.close()
+        self._session_rpm_limiters.clear()
         for entry in entries:
             if not entry.revoked_event.is_set():
                 entry.revoked_event.set()
@@ -1712,6 +2170,14 @@ class ReverseProxyServer:
                 if not task.done():
                     task.cancel()
         return len(entries)
+
+    @property
+    def rpm_limiter(self) -> GatewayRpmLimiter | None:
+        return self._rpm_limiter
+
+    @property
+    def ledger(self) -> gateway_ledger.GatewayUsageLedger | None:
+        return self._config.ledger
 
     @property
     def port(self) -> int:
@@ -1757,14 +2223,18 @@ class ReverseProxyServer:
         """Immediately signal server-wide revocation, aborting all in-flight streams."""
         if not self._revoked_event.is_set():
             self._revoked_event.set()
+        if self._rpm_limiter is not None:
+            self._rpm_limiter.close()
+        for sess_limiter in list(self._session_rpm_limiters.values()):
+            sess_limiter.close()
         for entry in list(self._sessions.values()):
             if not entry.revoked_event.is_set():
                 entry.revoked_event.set()
             for task in list(entry.active_tasks):
-                if not task.done():
+                if not task.done() and task not in self._rpm_queued_tasks:
                     task.cancel()
         for task in list(self._active_tasks):
-            if not task.done():
+            if not task.done() and task not in self._rpm_queued_tasks:
                 task.cancel()
 
     async def start(self) -> None:
@@ -1897,6 +2367,8 @@ class ReverseProxyServer:
                 if os.path.lexists(self._uds_path) and stat.S_ISSOCK(self._uds_path.lstat().st_mode):
                     self._uds_path.unlink(missing_ok=True)
 
+        if self._rpm_limiter is not None:
+            self._rpm_limiter.close()
         self.revoke_all_sessions()
         for task in list(self._active_tasks):
             if not task.done():
@@ -2229,6 +2701,7 @@ class ReverseProxyServer:
         credential bound to the matched provider prefix.
         """
         matched_prefix, expected_wire_header = _REQUEST_ROUTE_CONTEXT.get()
+        upstream_cap_secret = _REQUEST_UPSTREAM_CAP_CONTEXT.get()
         conn_nominated: set[bytes] = set()
         for raw_name, raw_val in validated_headers:
             if raw_name.lower() == b"connection":
@@ -2249,6 +2722,9 @@ class ReverseProxyServer:
             override.cap_header_name.lower().encode("ascii") if override is not None else None
         )
         strip_vendor_auth = self._config.swap_mode == "brokered_placeholder"
+        skip_auth_strip = (
+            self._config.driver == "policy-proxy" and self._config.auth_mode == "none"
+        )
 
         out: list[tuple[bytes, bytes]] = []
         for raw_name, raw_val in validated_headers:
@@ -2261,7 +2737,7 @@ class ReverseProxyServer:
                 continue
             if lname == self._cap_header_lower:
                 continue
-            if lname == self._auth_header_lower or lname == inject_header_lower:
+            if not skip_auth_strip and (lname == self._auth_header_lower or lname == inject_header_lower):
                 continue
             if override_cap_lower is not None and lname == override_cap_lower:
                 continue
@@ -2285,8 +2761,13 @@ class ReverseProxyServer:
         if self._config.auth_mode != "none" and request_token:
             auth_val = f"{inject_prefix}{request_token}".encode("utf-8")
             out.append((inject_header.encode("ascii"), auth_val))
-        if override is not None and override.cap_secret:
-            out.append((override.cap_header_name.encode("ascii"), override.cap_secret.encode("ascii")))
+        effective_override_cap = (
+            upstream_cap_secret
+            if upstream_cap_secret is not None
+            else (override.cap_secret if override is not None else None)
+        )
+        if override is not None and effective_override_cap:
+            out.append((override.cap_header_name.encode("ascii"), effective_override_cap.encode("ascii")))
         for k, v in self._config.extra_headers:
             out.append((k.encode("ascii"), v.encode("utf-8")))
         out.append((b"Accept-Encoding", b"identity"))
@@ -2312,6 +2793,48 @@ class ReverseProxyServer:
                 conn.receive_data(chunk)
             else:
                 raise GatewayProxyError("gateway_malformed_request", status=400)
+
+    async def _peek_request_body_for_model(
+        self,
+        conn: h11.Connection,
+        reader: asyncio.StreamReader,
+    ) -> tuple[bytes, bool, str | None]:
+        """Read up to ``MAX_MODEL_EXTRACT_BYTES`` transiently to extract top-level ``model``."""
+        buf = bytearray()
+        max_bytes = gateway_ledger.MAX_MODEL_EXTRACT_BYTES
+        while True:
+            event = conn.next_event()
+            if isinstance(event, h11.Data):
+                if event.data:
+                    buf.extend(event.data)
+                    if len(buf) > max_bytes:
+                        return bytes(buf), False, None
+            elif isinstance(event, h11.EndOfMessage):
+                raw = bytes(buf)
+                buf.clear()
+                return raw, True, gateway_ledger.extract_request_model(raw)
+            elif event is h11.NEED_DATA:
+                chunk = await asyncio.wait_for(
+                    reader.read(65_536),
+                    timeout=self._config.request_body_idle_timeout,
+                )
+                conn.receive_data(chunk)
+            else:
+                raise GatewayProxyError("gateway_malformed_request", status=400)
+
+    async def _replay_request_body(
+        self,
+        prefetched: bytes,
+        *,
+        eof_reached: bool,
+        conn: h11.Connection,
+        reader: asyncio.StreamReader,
+    ) -> AsyncIterator[bytes]:
+        if prefetched:
+            yield prefetched
+        if not eof_reached:
+            async for chunk in self._iter_request_body(conn, reader):
+                yield chunk
 
     def _build_downstream_response_headers(
         self,
@@ -2417,7 +2940,12 @@ class ReverseProxyServer:
             return str(await prefix_getter(matched_prefix))
         return await self._token_provider.get_access_token()
 
-    def _collect_redaction_secrets(self, request_token: str) -> tuple[str, ...]:
+    def _collect_redaction_secrets(
+        self,
+        request_token: str,
+        *,
+        extra_secrets: Iterable[str] = (),
+    ) -> tuple[str, ...]:
         secrets_list: list[str] = []
         if request_token:
             secrets_list.append(request_token)
@@ -2431,7 +2959,32 @@ class ReverseProxyServer:
             cap_sec = self._config.upstream_override.cap_secret
             if cap_sec not in secrets_list:
                 secrets_list.append(cap_sec)
+        for sec in extra_secrets:
+            if isinstance(sec, str) and sec and sec not in secrets_list:
+                secrets_list.append(sec)
+        for entry in list(self._sessions.values()):
+            if entry.upstream_cap_secret and entry.upstream_cap_secret not in secrets_list:
+                secrets_list.append(entry.upstream_cap_secret)
         return tuple(secrets_list)
+
+    @staticmethod
+    def _should_peek_json_body(raw_headers: list[tuple[bytes, bytes]], cl_header: bytes | None) -> bool:
+        if cl_header is not None:
+            try:
+                cl_len = int(cl_header)
+            except ValueError:
+                return False
+            if cl_len <= 0 or cl_len > gateway_ledger.MAX_MODEL_EXTRACT_BYTES:
+                return False
+        ct_val = next(
+            (v.decode("latin-1").split(";", 1)[0].strip().lower() for k, v in raw_headers if k.lower() == b"content-type"),
+            "",
+        )
+        if not ct_val:
+            return True
+        if ct_val == "application/json" or ct_val.endswith("+json") or ct_val == "text/plain":
+            return True
+        return False
 
     async def _handle_connection(
         self,
@@ -2440,9 +2993,83 @@ class ReverseProxyServer:
         *,
         via_uds: bool = False,
     ) -> None:
+        req_start = time.monotonic()
         matched_session: SessionCapEntry | None = None
         current_task = asyncio.current_task()
         expected_host = self._expected_uds_host_bytes if via_uds else self._expected_host_bytes
+        request_model: str | None = None
+        ledger_emitted = False
+
+        async def _emit_usage_record(
+            *,
+            http_status: int,
+            usage: gateway_ledger.UsageSnapshot | None = None,
+            rate_limited: bool = False,
+            refusal_code: str | None = None,
+            sync: bool = False,
+        ) -> None:
+            nonlocal ledger_emitted
+            if ledger_emitted:
+                return
+            target_ledger = (
+                matched_session.ledger
+                if (matched_session is not None and matched_session.ledger is not None)
+                else self._config.ledger
+            )
+            if target_ledger is None:
+                return
+            ledger_emitted = True
+            snap = usage if usage is not None else gateway_ledger.UsageSnapshot()
+            record = gateway_ledger.GatewayUsageRecord(
+                ts_utc=gateway_ledger.utc_now_iso(),
+                schema_version=gateway_ledger.LEDGER_SCHEMA_VERSION,
+                session_id=matched_session.session_id if matched_session is not None else None,
+                launch_id=(
+                    matched_session.launch_id
+                    if matched_session is not None
+                    else self._config.launch_id
+                ),
+                profile=(
+                    matched_session.profile_name
+                    if matched_session is not None
+                    else self._config.profile_name
+                ),
+                slot_tag=(
+                    matched_session.slot_tag
+                    if matched_session is not None
+                    else self._config.slot_tag
+                ),
+                harness=(
+                    matched_session.harness_name
+                    if matched_session is not None
+                    else self._config.harness_name
+                ),
+                gateway_id=(
+                    matched_session.gateway_id
+                    if (matched_session is not None and matched_session.gateway_id is not None)
+                    else self._config.gateway_id
+                ),
+                hop_index=(
+                    matched_session.hop_index
+                    if matched_session is not None
+                    else self._config.hop_index
+                ),
+                model=request_model or snap.model,
+                http_status=http_status,
+                input_tokens=snap.input_tokens,
+                output_tokens=snap.output_tokens,
+                cache_read_tokens=snap.cache_read_tokens,
+                cache_write_tokens=snap.cache_write_tokens,
+                latency_ms=max(0, int(round((time.monotonic() - req_start) * 1000.0))),
+                rate_limited=bool(rate_limited or http_status == 429),
+                refusal_code=refusal_code,
+            )
+            with contextlib.suppress(gateway_ledger.GatewayLedgerError, OSError):
+                if sync:
+                    target_ledger.append(record)
+                else:
+                    await asyncio.to_thread(target_ledger.append, record)
+
         try:
             if via_uds and not _verify_uds_peer_uid(writer):
                 raise GatewayProxyError("gateway_peer_uid_mismatch", status=403)
@@ -2473,11 +3100,12 @@ class ReverseProxyServer:
             if not isinstance(event, h11.Request):
                 raise GatewayProxyError("gateway_malformed_request", status=400)
 
+            raw_req_headers = list(event.headers.raw_items())
             # Stages 2, 3, and 4 (strictly before token acquisition or upstream dial).
             validated_headers, matched_session, matched_prefix = self._validate_stage2_and_stage4(
                 event.method,
                 event.target,
-                list(event.headers.raw_items()),
+                raw_req_headers,
                 expected_host=expected_host,
             )
             if current_task is not None:
@@ -2488,11 +3116,70 @@ class ReverseProxyServer:
             if raw_query is not None:
                 upstream_url = f"{upstream_url}?{raw_query}"
 
-            # Stage 5: verify revocation & acquire exact per-request access token.
+            # Stage 5a: fail fast if already revoked before body peek or RPM queue.
+            if self.revoked or matched_session.revoked_event.is_set():
+                raise GatewayRevokedError("gateway_session_revoked")
+
+            has_te = any(k.lower() == b"transfer-encoding" for k, _ in raw_req_headers)
+            cl_header = next(
+                (v.strip() for k, v in raw_req_headers if k.lower() == b"content-length"),
+                None,
+            )
+            has_req_body = has_te or (cl_header is not None and int(cl_header) > 0)
+
+            active_ledger = (
+                matched_session.ledger
+                if matched_session.ledger is not None
+                else self._config.ledger
+            )
+            session_limiter = self._session_rpm_limiters.get(matched_session.session_id)
+            active_limiters: list[GatewayRpmLimiter] = []
+            if self._rpm_limiter is not None:
+                active_limiters.append(self._rpm_limiter)
+            if session_limiter is not None and session_limiter is not self._rpm_limiter:
+                active_limiters.append(session_limiter)
+
+            prefetched_body: bytes | None = None
+            prefetched_eof = False
+            if (
+                has_req_body
+                and (active_ledger is not None or active_limiters)
+                and self._should_peek_json_body(raw_req_headers, cl_header)
+            ):
+                prefetched_body, prefetched_eof, request_model = await self._peek_request_body_for_model(
+                    conn,
+                    reader,
+                )
+
+            # Stage 5b: Declarative RPM token bucket (before token acquisition or upstream dial).
+            if active_limiters:
+                if current_task is not None:
+                    self._rpm_queued_tasks.add(current_task)
+                try:
+                    for limiter in active_limiters:
+                        rpm_res = await limiter.acquire(
+                            model=request_model,
+                            cancel_event=matched_session.revoked_event,
+                        )
+                        if not rpm_res.allowed:
+                            raise GatewayProxyError(
+                                "gateway_rpm_limited",
+                                status=429,
+                                retry_after=max(1, rpm_res.retry_after_seconds),
+                            )
+                finally:
+                    if current_task is not None:
+                        self._rpm_queued_tasks.discard(current_task)
+
+            # Stage 5c: verify revocation & acquire exact per-request access token.
             if self.revoked or matched_session.revoked_event.is_set():
                 raise GatewayRevokedError("gateway_session_revoked")
             try:
-                request_token = await self._acquire_token_for_prefix(matched_prefix)
+                request_token = (
+                    ""
+                    if self._config.auth_mode == "none"
+                    else await self._acquire_token_for_prefix(matched_prefix)
+                )
             except GatewayProxyError:
                 raise
             except (gateway_auth.GatewayAuthError, gateway_keychain.GatewayKeychainError) as exc:
@@ -2509,15 +3196,11 @@ class ReverseProxyServer:
             if self.revoked or matched_session.revoked_event.is_set():
                 raise GatewayRevokedError("gateway_session_revoked")
 
-            has_te = any(k.lower() == b"transfer-encoding" for k, _ in event.headers.raw_items())
-            cl_header = next(
-                (v.strip() for k, v in event.headers.raw_items() if k.lower() == b"content-length"),
-                None,
-            )
-            has_req_body = has_te or (cl_header is not None and int(cl_header) > 0)
-
             route_ctx_token = _REQUEST_ROUTE_CONTEXT.set(
                 (matched_prefix, matched_session.expected_wire_headers.get(matched_prefix))
+            )
+            upstream_cap_token = _REQUEST_UPSTREAM_CAP_CONTEXT.set(
+                matched_session.upstream_cap_secret
             )
             try:
                 upstream_headers = self._build_upstream_headers(
@@ -2526,15 +3209,31 @@ class ReverseProxyServer:
                     is_chunked_request=has_te,
                 )
             finally:
+                _REQUEST_UPSTREAM_CAP_CONTEXT.reset(upstream_cap_token)
                 _REQUEST_ROUTE_CONTEXT.reset(route_ctx_token)
-            req_content: AsyncIterator[bytes] | None = (
-                self._iter_request_body(conn, reader) if has_req_body else None
-            )
+            req_content: AsyncIterator[bytes] | None
+            if not has_req_body:
+                req_content = None
+            elif prefetched_body is not None:
+                req_content = self._replay_request_body(
+                    prefetched_body,
+                    eof_reached=prefetched_eof,
+                    conn=conn,
+                    reader=reader,
+                )
+                prefetched_body = None
+            else:
+                req_content = self._iter_request_body(conn, reader)
 
             # Stage 6: Upstream forwarding + redirect/encoded refusal + Multi-Secret KMP redactor.
             assert self._client is not None
+            extra_redaction = (
+                (matched_session.upstream_cap_secret,)
+                if matched_session.upstream_cap_secret
+                else ()
+            )
             redactor: _ByteRedactor | None = MultiSecretStreamingRedactor.from_secrets(
-                self._collect_redaction_secrets(request_token),
+                self._collect_redaction_secrets(request_token, extra_secrets=extra_redaction),
                 expand_variants=True,
             )
             response_headers_sent = False
@@ -2557,6 +3256,10 @@ class ReverseProxyServer:
                     if status in _REDIRECT_STATUS_CODES or (
                         status == 300 and "location" in upstream_resp.headers
                     ):
+                        await _emit_usage_record(
+                            http_status=502,
+                            refusal_code="gateway_redirect_refused",
+                        )
                         await self._send_error_and_close(writer, 502, "gateway_redirect_refused")
                         return
 
@@ -2571,6 +3274,10 @@ class ReverseProxyServer:
                             status=502,
                         )
                     except GatewayProxyError as exc:
+                        await _emit_usage_record(
+                            http_status=exc.status,
+                            refusal_code=exc.code,
+                        )
                         await self._send_error_and_close(writer, exc.status, exc.code)
                         return
 
@@ -2584,6 +3291,13 @@ class ReverseProxyServer:
                         redactor,
                         has_body=has_resp_body,
                         http_version=event.http_version,
+                    )
+                    usage_inspector = (
+                        gateway_ledger.UsageStreamInspector(
+                            content_type=upstream_resp.headers.get("content-type"),
+                        )
+                        if active_ledger is not None
+                        else None
                     )
 
                     # Send response head through h11 (client-facing framing).
@@ -2600,6 +3314,10 @@ class ReverseProxyServer:
                     await writer.drain()
 
                     if not has_resp_body:
+                        await _emit_usage_record(
+                            http_status=status,
+                            rate_limited=(status == 429),
+                        )
                         writer.write(conn.send(h11.EndOfMessage()))
                         await writer.drain()
                         return
@@ -2616,47 +3334,122 @@ class ReverseProxyServer:
                             if self.revoked or matched_session.revoked_event.is_set():
                                 if redactor is not None:
                                     redactor.reset()
+                                snap = usage_inspector.finalize() if usage_inspector is not None else None
+                                await _emit_usage_record(
+                                    http_status=status,
+                                    usage=snap,
+                                    refusal_code="gateway_session_revoked",
+                                    sync=True,
+                                )
                                 return
                             emitted = redactor.feed(chunk) if redactor is not None else chunk
                             if emitted:
+                                if usage_inspector is not None:
+                                    usage_inspector.feed(emitted)
                                 writer.write(conn.send(h11.Data(data=emitted)))
                                 await writer.drain()
-                    except (GatewayRevokedError, asyncio.TimeoutError, asyncio.CancelledError):
+                    except GatewayRevokedError:
+                        if redactor is not None:
+                            redactor.reset()
+                        snap = usage_inspector.finalize() if usage_inspector is not None else None
+                        await _emit_usage_record(
+                            http_status=status,
+                            usage=snap,
+                            refusal_code="gateway_session_revoked",
+                            sync=True,
+                        )
+                        return
+                    except asyncio.TimeoutError:
+                        if redactor is not None:
+                            redactor.reset()
+                        snap = usage_inspector.finalize() if usage_inspector is not None else None
+                        await _emit_usage_record(
+                            http_status=status,
+                            usage=snap,
+                            refusal_code="gateway_stream_idle_timeout",
+                            sync=True,
+                        )
+                        return
+                    except asyncio.CancelledError:
                         # Abort without sending a clean EOF chunk so the client sees truncation.
                         if redactor is not None:
                             redactor.reset()
+                        snap = usage_inspector.finalize() if usage_inspector is not None else None
+                        await _emit_usage_record(
+                            http_status=status,
+                            usage=snap,
+                            refusal_code="gateway_stream_aborted",
+                            sync=True,
+                        )
                         return
 
                     if self.revoked or matched_session.revoked_event.is_set():
                         if redactor is not None:
                             redactor.reset()
+                        snap = usage_inspector.finalize() if usage_inspector is not None else None
+                        await _emit_usage_record(
+                            http_status=status,
+                            usage=snap,
+                            refusal_code="gateway_session_revoked",
+                            sync=True,
+                        )
                         return
 
                     tail = redactor.finalize() if redactor is not None else b""
                     if tail:
+                        if usage_inspector is not None:
+                            usage_inspector.feed(tail)
                         writer.write(conn.send(h11.Data(data=tail)))
+                    snap = usage_inspector.finalize() if usage_inspector is not None else None
+                    await _emit_usage_record(
+                        http_status=status,
+                        usage=snap,
+                        rate_limited=(status == 429),
+                    )
                     writer.write(conn.send(h11.EndOfMessage()))
                     await writer.drain()
             except httpx.HTTPError:
                 if redactor is not None:
                     redactor.reset()
                 if not response_headers_sent:
+                    await _emit_usage_record(
+                        http_status=502,
+                        refusal_code="gateway_upstream_error",
+                    )
                     await self._send_error_and_close(writer, 502, "gateway_upstream_error")
                 return
 
         except GatewayProxyError as exc:
-            extra = (
-                [(b"Allow", b"GET, HEAD, POST")]
-                if exc.code == "gateway_method_not_allowed"
-                else None
+            extra_headers: list[tuple[bytes, bytes]] = []
+            if exc.code == "gateway_method_not_allowed":
+                extra_headers.append((b"Allow", b"GET, HEAD, POST"))
+            if exc.retry_after is not None:
+                extra_headers.append((b"Retry-After", str(max(1, exc.retry_after)).encode("ascii")))
+            elif exc.status == 429:
+                extra_headers.append((b"Retry-After", b"1"))
+            await _emit_usage_record(
+                http_status=exc.status,
+                rate_limited=(exc.status == 429),
+                refusal_code=exc.code,
             )
-            await self._send_error_and_close(writer, exc.status, exc.code, extra_headers=extra)
+            await self._send_error_and_close(
+                writer,
+                exc.status,
+                exc.code,
+                extra_headers=extra_headers or None,
+            )
         except asyncio.CancelledError:
             raise
         except (OSError, ConnectionError, h11.LocalProtocolError, h11.RemoteProtocolError):
+            await _emit_usage_record(
+                http_status=400,
+                refusal_code="gateway_malformed_request",
+            )
             with contextlib.suppress(Exception):
                 await self._send_error_and_close(writer, 400, "gateway_malformed_request")
         finally:
+            if current_task is not None:
+                self._rpm_queued_tasks.discard(current_task)
             if matched_session is not None and current_task is not None:
                 matched_session.active_tasks.discard(current_task)
             with contextlib.suppress(Exception):

@@ -1,4 +1,4 @@
-"""CLI subcommands for ``csk gateway`` (add, list, show, alias, sync, remove, login, logout, status).
+"""CLI subcommands for ``csk gateway`` (add, list, show, alias, sync, remove, login, logout, set-secret, start, stop, status, usage).
 
 Design invariants:
 - ``list``, ``show``, and ``status`` (without ``--online``) are strictly offline and read-only
@@ -21,7 +21,7 @@ import re
 import sys
 from typing import Any
 
-from . import catalog, config, identifiers, protocol_json, usage_errors
+from . import catalog, config, gateway_chain, gateway_ledger, gateway_pool, identifiers, protocol_json, usage_errors
 from .exit_codes import EXIT_OK, is_non_interactive
 from .gateway_auth import (
     DeviceCodePrompt,
@@ -39,6 +39,7 @@ from .gateway_config import (
     capture_host_proxy_url,
     check_allowed_origins,
     enforce_min_custody_tier,
+    load_gateway_chains_from_config,
     load_gateways_from_config,
     parse_gateway_profile,
     resolve_gateway_reference,
@@ -284,11 +285,47 @@ def register_gateway(subparsers: Any) -> None:
     ):
         set_sec.add_argument(forbidden, action=_RefuseGatewaySecretFlag, nargs="?", help=argparse.SUPPRESS)
 
+    # csk gateway start
+    start = ops.add_parser("start", help="Start a fenced shared_pool sidecar for a gateway or chain.")
+    start.add_argument("name", help="gateway name, alias, or chain identifier")
+    start.add_argument("--json", action="store_true", help="print machine-readable JSON")
+
+    # csk gateway stop
+    stop = ops.add_parser("stop", help="Stop a running fenced shared_pool gateway or chain sidecar.")
+    stop.add_argument("name", help="gateway name, alias, or chain identifier")
+    stop.add_argument(
+        "--force",
+        action="store_true",
+        help="revoke all active holder sessions and stop immediately",
+    )
+    stop.add_argument("--json", action="store_true", help="print machine-readable JSON")
+
     # csk gateway status
-    st = ops.add_parser("status", help="Show offline gateway custody status (or run live zone probe with --online).")
-    st.add_argument("name", nargs="?", default=None, help="gateway name or alias (default: all configured gateways)")
+    st = ops.add_parser("status", help="Show offline gateway custody and pool status (or run live zone probe with --online).")
+    st.add_argument("name", nargs="?", default=None, help="gateway name, alias, or chain ID (default: all configured gateways)")
     st.add_argument("--online", action="store_true", help="perform live zone health probe against the gateway")
     st.add_argument("--json", action="store_true", help="print machine-readable JSON")
+
+    # csk gateway usage
+    usage = ops.add_parser("usage", help="Aggregate metadata-only gateway usage from the local JSONL ledger (read-only).")
+    usage.add_argument(
+        "--since",
+        default=None,
+        metavar="WINDOW",
+        help="include records since relative window (e.g. 24h, 7d) or date (YYYY-MM-DD)",
+    )
+    usage.add_argument(
+        "--by",
+        choices=gateway_ledger.VALID_USAGE_GROUP_BY,
+        default="model",
+        help="group aggregated usage by model, profile, slot, or gateway",
+    )
+    usage.add_argument(
+        "--gateway",
+        default=None,
+        help="optional gateway name or alias whose configured telemetry_sink ledger to query",
+    )
+    usage.add_argument("--json", action="store_true", help="print machine-readable JSON")
 
 
 def _read_system_network_and_locks() -> tuple[dict[str, Any], set[str]]:
@@ -1513,6 +1550,97 @@ def _cmd_set_secret(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_start(args: argparse.Namespace) -> int:
+    cfg_path = config.config_path()
+    csk_home = cfg_path.parent
+    cfg = config.load_config(cfg_path, quiet=True)
+    status = gateway_pool.start_pool(csk_home, args.name, cfg=cfg)
+    if args.json:
+        print(json.dumps(status, indent=2, sort_keys=True))
+    else:
+        pool_id = str(status.get("pool_id", args.name))
+        pid = status.get("pid")
+        endpoints_raw = status.get("endpoints")
+        endpoints: Mapping[str, Any] = endpoints_raw if isinstance(endpoints_raw, Mapping) else {}
+        proxy_url = endpoints.get("proxy_url")
+        holders = status.get("active_holder_count", 0)
+        tier = str(status.get("custody_tier") or CUSTODY_TIER_TIER1_SAME_UID)
+        verb = "Already running" if status.get("already_running") else "Started"
+        url_part = f", url={terminal_text(proxy_url)}" if proxy_url else ""
+        print(
+            f"{verb} gateway pool {terminal_text(pool_id)} "
+            f"(pid={pid}{url_part}, holders={holders}, custody_tier={terminal_text(tier)})"
+        )
+    return EXIT_OK
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    cfg_path = config.config_path()
+    csk_home = cfg_path.parent
+    cfg = config.load_config(cfg_path, quiet=True)
+    result = gateway_pool.stop_pool(
+        csk_home,
+        args.name,
+        force=bool(getattr(args, "force", False)),
+        cfg=cfg,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        pool_id = str(result.get("pool_id", args.name))
+        if result.get("already_stopped"):
+            print(f"Gateway pool {terminal_text(pool_id)} is not running.")
+        else:
+            revoked = int(result.get("revoked_sessions", 0))
+            rev_note = f" (revoked {revoked} active session(s))" if revoked else ""
+            print(f"Stopped gateway pool {terminal_text(pool_id)}{rev_note}")
+    return EXIT_OK
+
+
+def _cmd_usage(args: argparse.Namespace) -> int:
+    # Strictly offline, read-only (0 writes, 0 network).
+    cfg_path = config.config_path()
+    csk_home = cfg_path.parent
+    cfg = config.load_config(cfg_path, quiet=True)
+    gw_filter = getattr(args, "gateway", None)
+    if gw_filter is not None:
+        profiles, aliases = load_gateways_from_config(cfg)
+        prof = resolve_gateway_reference(gw_filter, profiles, aliases)
+        ledger_path = gateway_ledger.resolve_ledger_path(csk_home, prof.telemetry_sink)
+    else:
+        ledger_path = gateway_ledger.resolve_ledger_path(csk_home, None)
+
+    report = gateway_ledger.query_usage(
+        ledger_path,
+        since=getattr(args, "since", None),
+        group_by=str(getattr(args, "by", "model")),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        totals = report["totals"]
+        groups = report["groups"]
+        if totals["requests"] == 0 and not groups:
+            print("No gateway usage recorded.")
+        else:
+            since_note = f" since={terminal_text(report['since'])}" if report.get("since") else ""
+            print(f"Gateway usage (by {terminal_text(report['group_by'])}{since_note}):")
+            for grp in groups:
+                print(
+                    f"  {terminal_text(grp['key'])}: requests={grp['requests']} "
+                    f"in={grp['input_tokens']} out={grp['output_tokens']} "
+                    f"cache_read={grp['cache_read_tokens']} cache_write={grp['cache_write_tokens']} "
+                    f"rate_limited={grp['rate_limited']} refused={grp['refused']}"
+                )
+            print(
+                f"Total: requests={totals['requests']} "
+                f"in={totals['input_tokens']} out={totals['output_tokens']} "
+                f"cache_read={totals['cache_read_tokens']} cache_write={totals['cache_write_tokens']} "
+                f"rate_limited={totals['rate_limited']} refused={totals['refused']}"
+            )
+    return EXIT_OK
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     # Offline & read-only by default; --online executes live health/zone probe.
     cfg_path = config.config_path()
@@ -1520,7 +1648,56 @@ def _cmd_status(args: argparse.Namespace) -> int:
     cfg = config.load_config(cfg_path, quiet=True)
     sys_net, locks = _read_system_network_and_locks()
     profiles, aliases = load_gateways_from_config(cfg)
+    chains = load_gateway_chains_from_config(cfg, profiles=profiles, aliases=aliases, require_hop_targets=False)
     store = GatewayCredentialStore(csk_home, posture=cfg.security_posture)
+
+    if args.name is not None and args.name in chains:
+        chain_cfg = chains[args.name]
+        hops = gateway_chain.validate_gateway_chain(
+            chain_cfg,
+            profiles,
+            aliases,
+            min_custody_tier=cfg.security_min_custody_tier,
+        )
+        chain_digest = gateway_chain.compute_chain_digest_sha256(hops)
+        p_status = gateway_pool.pool_status(csk_home, chain_cfg.id, cfg=cfg)
+        chain_row: dict[str, Any] = {
+            "id": chain_cfg.id,
+            "kind": "chain",
+            "hops": [h.id for h in hops],
+            "lifecycle": "shared_pool" if gateway_pool.is_shared_pool_hops(hops) else "per_session",
+            "chain_digest_sha256": chain_digest,
+            "pool": p_status,
+            "online_checked": bool(args.online),
+        }
+        if args.online:
+            egress = hops[-1]
+            token: str | None = None
+            if egress.auth.mode == "static_secret":
+                with GatewayLock(csk_home, egress.id):
+                    static_sec = store.load_static_secret(egress)
+                    token = static_sec.secret_for_prefix(None)
+            elif egress.auth.mode != "none":
+                with GatewayLock(csk_home, egress.id):
+                    secret = store.load_session(egress)
+                    token = secret.access_token
+            proxy_url = egress.upstream_proxy or capture_host_proxy_url()
+            probe = verify_health_probe_sync(egress, token, proxy_url=proxy_url)
+            chain_row["health_probe"] = probe.to_dict()
+        if args.json:
+            print(json.dumps({"online": bool(args.online), "chain": chain_row, "pool": p_status}, indent=2, sort_keys=True))
+        else:
+            pool_state = (
+                f"running(pid={p_status.get('pid')}, holders={p_status.get('active_holder_count', 0)})"
+                if p_status.get("running")
+                else "stopped"
+            )
+            hop_list = " -> ".join(terminal_text(h.id) for h in hops)
+            print(
+                f"{terminal_text(chain_cfg.id)}: chain [{hop_list}] "
+                f"(lifecycle={terminal_text(chain_row['lifecycle'])}, pool={pool_state})"
+            )
+        return EXIT_OK
 
     if args.name is not None:
         targets = [resolve_gateway_reference(args.name, profiles, aliases)]
@@ -1532,9 +1709,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
         meta = store.inspect_metadata_offline(prof, check_backend=False)
         locked = _is_gateway_system_locked(prof.id, cfg, sys_net, locks, profiles, aliases)
         drift = catalog.detect_gateway_drift(cfg, csk_home, prof.id, sys_net=sys_net, sys_locks=locks)
+        p_status = gateway_pool.pool_status(csk_home, prof.id, cfg=cfg)
         row: dict[str, Any] = {
             "id": prof.id,
             "url": prof.url,
+            "lifecycle": prof.lifecycle,
             "system_locked": locked,
             "online_checked": bool(args.online),
             "template_ref": prof.template_ref,
@@ -1542,8 +1721,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
             "template_latest_digest": drift.latest_digest if drift else None,
             **meta.to_dict(),
         }
+        if prof.lifecycle == "shared_pool" or p_status.get("running"):
+            row["pool"] = p_status
         if args.online:
-            token: str | None = None
+            token = None
             if prof.auth.mode == "static_secret":
                 with GatewayLock(csk_home, prof.id):
                     static_sec = store.load_static_secret(prof)
@@ -1557,9 +1738,33 @@ def _cmd_status(args: argparse.Namespace) -> int:
             row["health_probe"] = probe.to_dict()
         rows.append(row)
 
+    chain_rows: list[dict[str, Any]] = []
+    if args.name is None and chains:
+        for cid in sorted(chains):
+            ccfg = chains[cid]
+            try:
+                chops = gateway_chain.validate_gateway_chain(
+                    ccfg, profiles, aliases, min_custody_tier=cfg.security_min_custody_tier
+                )
+            except GatewayConfigError:
+                continue
+            cpool = gateway_pool.pool_status(csk_home, ccfg.id, cfg=cfg)
+            chain_rows.append(
+                {
+                    "id": ccfg.id,
+                    "hops": [h.id for h in chops],
+                    "lifecycle": "shared_pool" if gateway_pool.is_shared_pool_hops(chops) else "per_session",
+                    "chain_digest_sha256": gateway_chain.compute_chain_digest_sha256(chops),
+                    "pool": cpool,
+                }
+            )
+
     if args.json:
-        print(json.dumps({"online": bool(args.online), "gateways": rows}, indent=2, sort_keys=True))
-    elif not rows:
+        out_doc: dict[str, Any] = {"online": bool(args.online), "gateways": rows}
+        if chain_rows:
+            out_doc["chains"] = chain_rows
+        print(json.dumps(out_doc, indent=2, sort_keys=True))
+    elif not rows and not chain_rows:
         print("No gateways configured.")
     else:
         for row in rows:
@@ -1569,12 +1774,18 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 )
             )
             extra = ""
+            if row.get("pool"):
+                ps = row["pool"]
+                if ps.get("running"):
+                    extra += f" pool=running(pid={ps.get('pid')},holders={ps.get('active_holder_count', 0)})"
+                else:
+                    extra += " pool=stopped"
             if row.get("health_probe"):
                 hp = row["health_probe"]
                 if hp.get("skipped"):
-                    extra = " probe=skipped"
+                    extra += " probe=skipped"
                 else:
-                    extra = f" probe=ok(zone={terminal_text(hp.get('observed_zone', ''))})"
+                    extra += f" probe=ok(zone={terminal_text(hp.get('observed_zone', ''))})"
             if row.get("template_drifted"):
                 extra += " drift=yes"
             if row.get("issue") and row["issue"] != "revoked":
@@ -1585,6 +1796,18 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 f"tier={terminal_text(row['storage_tier'])}, "
                 f"custody_tier={terminal_text(row['custody_tier'])}, "
                 f"slot={terminal_text(row['slot_key_prefix'])}){extra}"
+            )
+        for crow in chain_rows:
+            ps = crow["pool"]
+            pstr = (
+                f"running(pid={ps.get('pid')},holders={ps.get('active_holder_count', 0)})"
+                if ps.get("running")
+                else "stopped"
+            )
+            hop_list = " -> ".join(terminal_text(h) for h in crow["hops"])
+            print(
+                f"chain {terminal_text(crow['id'])}: [{hop_list}] "
+                f"(lifecycle={terminal_text(crow['lifecycle'])}, pool={pstr})"
             )
     return EXIT_OK
 
@@ -1610,6 +1833,12 @@ def dispatch_gateway(args: argparse.Namespace) -> int:
         return _cmd_logout(args)
     if action == "set-secret":
         return _cmd_set_secret(args)
+    if action == "start":
+        return _cmd_start(args)
+    if action == "stop":
+        return _cmd_stop(args)
     if action == "status":
         return _cmd_status(args)
+    if action == "usage":
+        return _cmd_usage(args)
     raise ValueError(f"usage: unknown gateway command: {action}")

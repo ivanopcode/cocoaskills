@@ -14,9 +14,19 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
-from . import config, gateway_config, gateway_sidecar, identifiers, model_backend, project_resolver, protocol_json
+from . import (
+    config,
+    gateway_chain,
+    gateway_config,
+    gateway_pool,
+    gateway_sidecar,
+    identifiers,
+    model_backend,
+    project_resolver,
+    protocol_json,
+)
 from .agent_profiles import load_profile
 from .agent_profiles_store import ProfileError
 from .station_store import Record, StationError, bounded, name, require
@@ -134,23 +144,68 @@ def run_station_cleanup(callbacks: list[Callable[[], None]]) -> None:
         raise first_exc
 
 
+class StationGatewayClient(Protocol):
+    """Minimal revoke/release/close contract satisfied by sidecar, pool, and chain leases."""
+
+    def revoke(self, session_id: str | None = None) -> int: ...
+
+    def release(self, session_id: str | None = None) -> bool: ...
+
+    def close(self, *, shutdown: bool = True) -> None: ...
+
+
+class _CallbackGatewayLeaseClient:
+    """Revoke-capable adapter exposing the sidecar client contract for pool and chain leases."""
+
+    def __init__(self, revoke_cb: Callable[[], None]) -> None:
+        self._revoke_cb = revoke_cb
+        self._lock = threading.Lock()
+        self._revoked = False
+
+    def revoke(self, session_id: str | None = None) -> int:
+        del session_id
+        with self._lock:
+            if self._revoked:
+                return 0
+            self._revoked = True
+        self._revoke_cb()
+        return 1
+
+    def release(self, session_id: str | None = None) -> bool:
+        del session_id
+        with self._lock:
+            if self._revoked:
+                return False
+            self._revoked = True
+        self._revoke_cb()
+        return True
+
+    def close(self, *, shutdown: bool = True) -> None:
+        del shutdown
+        self.release()
+
+
 class StationGatewayLease:
-    """Fenced ``gateway_sidecar`` session lifecycle handle for detached station hosts."""
+    """Fenced ``gateway_sidecar`` / chain / ``shared_pool`` lease handle for detached station hosts."""
 
     def __init__(
         self,
         *,
-        client: gateway_sidecar.GatewaySidecarClient,
+        client: StationGatewayClient,
         session: gateway_sidecar.GatewaySession,
         route: gateway_config.ResolvedNetworkRoute,
         owns_client: bool = True,
         gui_qualification: Any = None,
+        chain_digest_sha256: str | None = None,
+        release_callback: Callable[[], None] | None = None,
     ) -> None:
-        self.client = client
+        self.client: StationGatewayClient = client
         self.session = session
         self.route = route
         self._owns_client = owns_client
         self.gui_qualification = gui_qualification
+        self.chain_digest_sha256 = chain_digest_sha256
+        self._release_callback = release_callback
         self._released = False
 
     @classmethod
@@ -161,9 +216,10 @@ class StationGatewayLease:
         *,
         holder_pid: int | None = None,
         static_token: str | None = None,
+        expected_chain_digest: str | None = None,
         client_factory: Callable[[], gateway_sidecar.GatewaySidecarClient] | None = None,
     ) -> StationGatewayLease | None:
-        """Acquire a fenced ``GatewaySession`` via ``gateway_sidecar`` if gateway policy is active.
+        """Acquire a fenced ``GatewaySession`` via sidecar, chain, or ``shared_pool`` if gateway policy is active.
 
         Returns ``None`` in ``direct`` mode. For Desktop GUI stations, validates full
         desktop GUI gateway qualification (``gui_connect_allowed_hosts[]``, broker zone echo, and
@@ -179,14 +235,27 @@ class StationGatewayLease:
                 f"standalone policy-proxy {route.gateway.id!r} requires a downstream egress hop",
             )
         machine_cfg = _load_station_machine_config(csk_home)
-        for hop_profile in (route.chain_gateways or (route.gateway,)):
-            gateway_config.enforce_min_custody_tier(
-                machine_cfg.security_min_custody_tier,
-                actual_tier=hop_profile.custody_tier,
-                context=f"gateway {hop_profile.id!r}",
+        hops = route.chain_gateways or (route.gateway,)
+        if route.chain is not None:
+            gateway_chain.validate_resolved_hops(
+                hops,
+                chain_id=route.chain.id,
+                min_custody_tier=machine_cfg.security_min_custody_tier,
             )
+        else:
+            for hop_profile in hops:
+                gateway_config.enforce_min_custody_tier(
+                    machine_cfg.security_min_custody_tier,
+                    actual_tier=hop_profile.custody_tier,
+                    context=f"gateway {hop_profile.id!r}",
+                )
+        chain_digest = gateway_chain.compute_chain_digest_sha256(hops)
+        if expected_chain_digest is not None:
+            gateway_chain.verify_chain_digest(expected_chain_digest, hops)
+
         is_gui = record.get("kind") == "gui" or record.get("runtime") == "gui"
         captured_proxy = gateway_config.capture_host_proxy_url(os.environ)
+        effective_holder_pid = holder_pid if holder_pid is not None else os.getpid()
         if is_gui:
             from . import station_gui
 
@@ -207,7 +276,7 @@ class StationGatewayLease:
                 session = client.acquire(
                     gateway_id=route.gateway.id,
                     proxy_config=proxy_cfg,
-                    holder_pid=holder_pid if holder_pid is not None else os.getpid(),
+                    holder_pid=effective_holder_pid,
                     require_bind=False,
                     connect_config=connect_cfg,
                     csk_home=csk_home,
@@ -227,22 +296,115 @@ class StationGatewayLease:
                 route=route,
                 owns_client=True,
                 gui_qualification=qualification,
+                chain_digest_sha256=chain_digest,
             )
 
         agent_sec = record.get("agent")
         station_env_id = str(agent_sec.get("env_id", "")) if isinstance(agent_sec, dict) else ""
-        wire_hdrs = model_backend.expected_placeholder_wire_headers(station_env_id, route.gateway)
+        station_profile = (
+            str(record.get("profile"))
+            if isinstance(record.get("profile"), str) and record.get("profile")
+            else (
+                str(agent_sec.get("profile"))
+                if isinstance(agent_sec, dict) and isinstance(agent_sec.get("profile"), str)
+                else None
+            )
+        )
+        station_slot = (
+            str(record.get("slot_tag"))
+            if isinstance(record.get("slot_tag"), str) and record.get("slot_tag")
+            else None
+        )
+        telemetry_meta: dict[str, Any] = {
+            "session_id": f"station-sess-{uuid.uuid4().hex}",
+            "launch_id": f"station-{record.get('id', uuid.uuid4().hex)}",
+            "profile": station_profile,
+            "slot_tag": station_slot,
+            "harness": station_env_id or None,
+        }
+        wire_hdrs: dict[str, str] = {}
+        for hop_p in hops:
+            if hop_p.auth.swap_mode == "brokered_placeholder":
+                wire_hdrs.update(model_backend.expected_placeholder_wire_headers(station_env_id, hop_p))
+
+        if client_factory is None and gateway_pool.is_shared_pool_hops(hops):
+            pooled = gateway_pool.PooledGatewaySession(
+                csk_home,
+                route.chain_id or route.gateway.id,
+                cfg=machine_cfg,
+                expected_chain_digest=chain_digest,
+                holder_pid=effective_holder_pid,
+                session_metadata=telemetry_meta,
+                prefix_wire_headers=wire_hdrs or None,
+            )
+            try:
+                session = pooled.acquire()
+            except (gateway_pool.GatewayPoolError, gateway_chain.GatewayChainError) as exc:
+                pooled.release()
+                if exc.code == "launch_digest_mismatch":
+                    raise
+                raise StationError(exc.code) from exc
+            except BaseException:
+                pooled.release()
+                raise
+            return cls(
+                client=_CallbackGatewayLeaseClient(pooled.release),
+                session=session,
+                route=route,
+                owns_client=False,
+                chain_digest_sha256=chain_digest,
+            )
+
+        if client_factory is None and len(hops) > 1:
+            static_tokens = {route.gateway.id: static_token} if static_token else None
+            chain_sup = gateway_chain.SyncGatewayChainSupervisor(
+                chain_id=route.chain_id or route.gateway.id,
+                csk_home=csk_home,
+                hops=hops,
+                posture=route.posture,
+                min_custody_tier=machine_cfg.security_min_custody_tier,
+                captured_proxy=captured_proxy,
+                expected_chain_digest=chain_digest,
+                holder_pid=effective_holder_pid,
+                env_id=station_env_id or None,
+                prefix_wire_headers=wire_hdrs or None,
+                static_tokens=static_tokens,
+                telemetry_metadata=telemetry_meta,
+            )
+            try:
+                session = chain_sup.start()
+            except gateway_chain.GatewayChainError as exc:
+                chain_sup.stop()
+                if exc.code == "launch_digest_mismatch":
+                    raise
+                raise StationError(exc.code) from exc
+            except BaseException:
+                chain_sup.stop()
+                raise
+            return cls(
+                client=_CallbackGatewayLeaseClient(chain_sup.stop),
+                session=session,
+                route=route,
+                owns_client=False,
+                chain_digest_sha256=chain_digest,
+            )
+
         client = client_factory() if client_factory is not None else gateway_sidecar.GatewaySidecarClient()
         try:
             acquire_kwargs: dict[str, Any] = {
                 "csk_home": csk_home,
                 "posture": route.posture,
-                "holder_pid": holder_pid if holder_pid is not None else os.getpid(),
+                "holder_pid": effective_holder_pid,
                 "require_bind": False,
                 "include_connect_relay": True,
                 "connect_auth_mode": "capability",
                 "captured_proxy": captured_proxy,
                 "static_token": static_token,
+                "hop_index": 0,
+                "launch_id": telemetry_meta.get("launch_id"),
+                "profile_name": telemetry_meta.get("profile"),
+                "slot_tag": telemetry_meta.get("slot_tag"),
+                "harness_name": telemetry_meta.get("harness"),
             }
             if wire_hdrs:
                 acquire_kwargs["prefix_wire_headers"] = wire_hdrs
@@ -258,13 +420,22 @@ class StationGatewayLease:
             with contextlib.suppress(Exception):
                 client.close(shutdown=True)
             raise
-        return cls(client=client, session=session, route=route, owns_client=True)
+        return cls(
+            client=client,
+            session=session,
+            route=route,
+            owns_client=True,
+            chain_digest_sha256=chain_digest,
+        )
 
     def release(self) -> None:
-        """Idempotently release the fenced sidecar session and shut down the sidecar."""
+        """Idempotently release the fenced sidecar, chain, or pool session."""
         if self._released:
             return
         self._released = True
+        if self._release_callback is not None:
+            with contextlib.suppress(Exception):
+                self._release_callback()
         with contextlib.suppress(Exception):
             self.client.release(self.session.session_id)
         if self._owns_client:
@@ -367,6 +538,9 @@ class Headless:
                 station=True,
                 project_id=station_project_id,
                 gateway_session=self.gateway_session,
+                expected_chain_digest=(
+                    self._gateway_lease.chain_digest_sha256 if self._gateway_lease is not None else None
+                ),
                 cleanup_callbacks=self._cleanup_callbacks,
                 cwd=Path(record["project"]),
             )
@@ -704,7 +878,10 @@ def make_runtime(
             )
             if gateway_session is None:
                 raise StationError("gateway_session_required")
-            if gateway_session.gateway_id != route.gateway.id:
+            allowed_ids = {route.gateway.id}
+            if route.chain_id is not None:
+                allowed_ids.add(route.chain_id)
+            if gateway_session.gateway_id not in allowed_ids:
                 raise StationError("network_route_conflict")
             if (
                 gateway_session.connect_port is None
@@ -720,7 +897,10 @@ def make_runtime(
         if route.route in {"gateway", "proxy"}:
             if gateway_session is None:
                 raise StationError("gateway_session_required")
-            if route.gateway is None or gateway_session.gateway_id != route.gateway.id:
+            allowed_ext_ids = {route.gateway.id} if route.gateway is not None else set()
+            if route.chain_id is not None:
+                allowed_ext_ids.add(route.chain_id)
+            if route.gateway is None or gateway_session.gateway_id not in allowed_ext_ids:
                 raise StationError("network_route_conflict")
         elif gateway_session is not None:
             raise StationError("network_route_conflict")

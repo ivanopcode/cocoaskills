@@ -28,9 +28,11 @@ from . import (
     agent_models,
     config,
     gateway_auth,
+    gateway_chain,
     gateway_config,
     gateway_connect,
     gateway_keychain,
+    gateway_pool,
     gateway_proxy,
     gateway_sidecar,
     launch_defaults,
@@ -1625,6 +1627,7 @@ class PlannedLaunch:
     mapped_providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     backend: str | None = None
     symbolic_local_model: dict[str, Any] | None = None
+    chain_digest_sha256: str | None = None
 
 
 def _validate_cli_gateway_arg(cli_gateway: str | None) -> str | None:
@@ -1858,6 +1861,7 @@ def _build_launch_plan(
     allow_destructive_bypass_in_sandbox: bool | None = None,
     harness_version: str | None = None,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
+    expected_chain_digest: str | None = None,
     offline: bool = False,
     cli_gateway: str | None = None,
     cli_route: str | None = None,
@@ -2141,6 +2145,8 @@ def _build_launch_plan(
         # Live launch_plan() MUST fail closed with gateway_session_required whenever gateway
         # policy is active without an acquired GatewaySession, and refuse network_route_conflict
         # if a GatewaySession is passed while gateway policy is inactive.
+        computed_chain_digest: str | None = None
+        active_hops: tuple[gateway_config.GatewayProfile, ...] = ()
         if gateway_policy_active:
             assert resolved_route.gateway is not None
             if resolved_route.gateway.driver == "policy-proxy" or resolved_route.gateway.url is None:
@@ -2148,23 +2154,37 @@ def _build_launch_plan(
                     "gateway_chain_invalid",
                     f"standalone policy-proxy {resolved_route.gateway.id!r} requires a downstream egress hop",
                 )
-            for hop_profile in (resolved_route.chain_gateways or (resolved_route.gateway,)):
-                gateway_config.enforce_min_custody_tier(
-                    machine_cfg.security_min_custody_tier,
-                    actual_tier=hop_profile.custody_tier,
-                    context=f"gateway {hop_profile.id!r}",
+            active_hops = resolved_route.chain_gateways or (resolved_route.gateway,)
+            if resolved_route.chain is not None:
+                gateway_chain.validate_resolved_hops(
+                    active_hops,
+                    chain_id=resolved_route.chain.id,
+                    min_custody_tier=machine_cfg.security_min_custody_tier,
                 )
+            else:
+                for hop_profile in active_hops:
+                    gateway_config.enforce_min_custody_tier(
+                        machine_cfg.security_min_custody_tier,
+                        actual_tier=hop_profile.custody_tier,
+                        context=f"gateway {hop_profile.id!r}",
+                    )
+            computed_chain_digest = gateway_chain.compute_chain_digest_sha256(active_hops)
+            if expected_chain_digest is not None:
+                gateway_chain.verify_chain_digest(expected_chain_digest, active_hops)
             if not offline:
                 if gateway_session is None:
                     raise gateway_config.GatewayConfigError(
                         "gateway_session_required",
                         f"active gateway {resolved_route.gateway.id!r} requires an acquired GatewaySession",
                     )
-                if gateway_session.gateway_id != resolved_route.gateway.id:
+                allowed_session_ids = {resolved_route.gateway.id}
+                if resolved_route.chain_id is not None:
+                    allowed_session_ids.add(resolved_route.chain_id)
+                if gateway_session.gateway_id not in allowed_session_ids:
                     raise gateway_config.GatewayConfigError(
                         "network_route_conflict",
                         f"gateway session {gateway_session.gateway_id!r} does not match resolved gateway "
-                        f"{resolved_route.gateway.id!r}",
+                        f"{(resolved_route.chain_id or resolved_route.gateway.id)!r}",
                     )
                 gateway_config.enforce_min_custody_tier(
                     machine_cfg.security_min_custody_tier,
@@ -2182,7 +2202,7 @@ def _build_launch_plan(
             and resolved_route.gateway is not None
             and (
                 (not offline and gateway_session is not None and gateway_session.swap_mode == "brokered_placeholder")
-                or resolved_route.gateway.auth.swap_mode == "brokered_placeholder"
+                or any(h.auth.swap_mode == "brokered_placeholder" for h in active_hops)
             )
         )
 
@@ -2549,15 +2569,22 @@ def _build_launch_plan(
             if offline:
                 symbolic_gateway = {
                     "route": "gateway",
-                    "gateway_id": resolved_route.gateway.id,
+                    "gateway_id": resolved_route.gateway_id or resolved_route.gateway.id,
                     "url": resolved_route.gateway.url,
                     "proxy_url": gw_binding.proxy_base_url,
-                    "capability_header": resolved_route.gateway.capability_header,
-                    "connect_relay": resolved_route.gateway.connect_relay is not None,
+                    "capability_header": (
+                        active_hops[0].capability_header if active_hops else resolved_route.gateway.capability_header
+                    ),
+                    "connect_relay": any(h.connect_relay is not None for h in active_hops),
                     "mapped_providers": sorted(mapped_providers_out.keys()),
-                    "swap_mode": gw_binding.effective_swap_mode,
+                    "swap_mode": "brokered_placeholder" if brokered_placeholder_active else gw_binding.effective_swap_mode,
                     "custody_tier": resolved_route.gateway.custody_tier,
+                    "lifecycle": "shared_pool" if gateway_pool.is_shared_pool_hops(active_hops) else "per_session",
+                    "chain_digest_sha256": computed_chain_digest,
                 }
+                if resolved_route.chain_id is not None:
+                    symbolic_gateway["chain_id"] = resolved_route.chain_id
+                    symbolic_gateway["hops"] = [h.id for h in active_hops]
         elif local_binding is not None:
             adapted = model_backend.bind_model_backend(
                 ident,
@@ -2623,6 +2650,7 @@ def _build_launch_plan(
             mapped_providers=mapped_providers_out,
             backend=effective_backend,
             symbolic_local_model=symbolic_local_model,
+            chain_digest_sha256=computed_chain_digest,
         )
     except BaseException:
         if local_session_cleanup:
@@ -2656,6 +2684,7 @@ def plan(
     allow_destructive_bypass_in_sandbox: bool | None = None,
     harness_version: str | None = None,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
+    expected_chain_digest: str | None = None,
     offline: bool = True,
     cli_gateway: str | None = None,
     cli_route: str | None = None,
@@ -2693,6 +2722,7 @@ def plan(
         allow_destructive_bypass_in_sandbox=allow_destructive_bypass_in_sandbox,
         harness_version=harness_version,
         gateway_session=gateway_session,
+        expected_chain_digest=expected_chain_digest,
         offline=offline,
         cli_gateway=cli_gateway,
         cli_route=cli_route,
@@ -2732,6 +2762,7 @@ def launch_plan(
     allow_destructive_bypass_in_sandbox: bool | None = None,
     harness_version: str | None = None,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
+    expected_chain_digest: str | None = None,
     offline: bool = False,
     cli_gateway: str | None = None,
     cli_route: str | None = None,
@@ -2770,6 +2801,7 @@ def launch_plan(
         allow_destructive_bypass_in_sandbox=allow_destructive_bypass_in_sandbox,
         harness_version=harness_version,
         gateway_session=gateway_session,
+        expected_chain_digest=expected_chain_digest,
         offline=offline,
         cli_gateway=cli_gateway,
         cli_route=cli_route,
@@ -3058,6 +3090,7 @@ class _InProcessGatewaySupervisor:
         min_custody_tier: str | None = None,
         env_id: str | None = None,
         prefix_wire_headers: Mapping[str, str] | None = None,
+        telemetry_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         self._csk_home = csk_home
         self._gateway = gateway
@@ -3067,6 +3100,7 @@ class _InProcessGatewaySupervisor:
         self._min_custody_tier = min_custody_tier
         self._env_id = env_id
         self._prefix_wire_headers = dict(prefix_wire_headers) if prefix_wire_headers is not None else None
+        self._telemetry_metadata = dict(telemetry_metadata) if telemetry_metadata is not None else {}
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -3180,11 +3214,37 @@ class _InProcessGatewaySupervisor:
                 derived_hdrs = model_backend.expected_placeholder_wire_headers(self._env_id, self._gateway)
                 if derived_hdrs:
                     eff_wire_headers = derived_hdrs
+            meta = self._telemetry_metadata
+            meta_launch_id = (
+                str(meta["launch_id"])
+                if isinstance(meta.get("launch_id"), str) and meta.get("launch_id")
+                else None
+            )
+            raw_meta_profile = meta.get("profile") if meta.get("profile") is not None else meta.get("profile_name")
+            meta_profile = str(raw_meta_profile) if isinstance(raw_meta_profile, str) and raw_meta_profile else None
+            meta_slot = (
+                str(meta["slot_tag"])
+                if isinstance(meta.get("slot_tag"), str) and meta.get("slot_tag")
+                else None
+            )
+            raw_meta_harness = meta.get("harness") if meta.get("harness") is not None else meta.get("harness_name")
+            meta_harness = (
+                str(raw_meta_harness)
+                if isinstance(raw_meta_harness, str) and raw_meta_harness
+                else self._env_id
+            )
             proxy_cfg = gateway_proxy.ReverseProxyConfig.from_gateway_profile(
                 self._gateway,
                 captured_proxy=self._captured_proxy,
                 epoch_file=epoch_file,
                 prefix_wire_headers=eff_wire_headers,
+                csk_home=self._csk_home,
+                hop_index=0,
+                gateway_id=self._gateway.id,
+                launch_id=meta_launch_id,
+                profile_name=meta_profile,
+                slot_tag=meta_slot,
+                harness_name=meta_harness,
             )
             proxy_server = gateway_proxy.ReverseProxyServer(proxy_cfg, token_provider)
             await proxy_server.start()
@@ -3682,6 +3742,10 @@ def run(args: argparse.Namespace) -> int:
             payload["symbolic_local_model"] = planned.symbolic_local_model
         if planned.route.gateway_id is not None:
             payload["gateway"] = planned.route.gateway_id
+        if planned.route.chain_id is not None:
+            payload["chain"] = planned.route.chain_id
+        if planned.chain_digest_sha256 is not None:
+            payload["chain_digest_sha256"] = planned.chain_digest_sha256
         if planned.symbolic_gateway is not None:
             payload["symbolic_binding"] = planned.symbolic_gateway
         if want_json:
@@ -3722,31 +3786,100 @@ def run(args: argparse.Namespace) -> int:
         if agent_env.resolve_environment(root, env_id, profile, cwd=launch_cwd) != fragment:
             raise ValueError("environment_generation_changed")
 
+        planned_chain_digest: str | None = None
+        if (
+            effective_backend is None
+            and effective_route.route in {"gateway", "proxy"}
+            and effective_route.gateway is not None
+        ):
+            planned_hops = effective_route.chain_gateways or (effective_route.gateway,)
+            if effective_route.chain is not None:
+                gateway_chain.validate_resolved_hops(
+                    planned_hops,
+                    chain_id=effective_route.chain.id,
+                    min_custody_tier=machine_cfg.security_min_custody_tier,
+                )
+            planned_chain_digest = gateway_chain.compute_chain_digest_sha256(planned_hops)
+
         gw_cm: contextlib.AbstractContextManager[gateway_sidecar.GatewaySession | None]
         if (
             effective_backend is None
             and effective_route.route in {"gateway", "proxy"}
             and effective_route.gateway is not None
         ):
-            if effective_route.gateway.driver == "policy-proxy" or effective_route.gateway.url is None:
+            live_machine_cfg = config.load_config(quiet=True)
+            live_route = _resolve_effective_network_route(
+                live_machine_cfg,
+                project_id=project_id,
+                profile_gateway=profile_gateway,
+                cli_gateway=cli_gateway,
+                offline=False,
+            )
+            if live_route.route not in {"gateway", "proxy"} or live_route.gateway is None:
+                raise gateway_chain.GatewayChainError(
+                    "launch_digest_mismatch",
+                    "live gateway route drifted away from planned gateway/chain binding",
+                    reason_code="gateway_chain_binding_mismatch",
+                )
+            live_hops = live_route.chain_gateways or (live_route.gateway,)
+            if planned_chain_digest is not None:
+                gateway_chain.verify_chain_digest(planned_chain_digest, live_hops)
+            if live_route.gateway.driver == "policy-proxy" or live_route.gateway.url is None:
                 raise gateway_config.GatewayConfigError(
                     "gateway_chain_invalid",
-                    f"standalone policy-proxy {effective_route.gateway.id!r} requires a downstream egress hop",
+                    f"standalone policy-proxy {live_route.gateway.id!r} requires a downstream egress hop",
                 )
-            for hop_profile in (effective_route.chain_gateways or (effective_route.gateway,)):
+            for hop_profile in live_hops:
                 gateway_config.enforce_min_custody_tier(
-                    machine_cfg.security_min_custody_tier,
+                    live_machine_cfg.security_min_custody_tier,
                     actual_tier=hop_profile.custody_tier,
                     context=f"gateway {hop_profile.id!r}",
                 )
-            gw_cm = _InProcessGatewaySupervisor(
-                root,
-                effective_route.gateway,
-                posture=effective_route.posture,
-                captured_proxy=captured_proxy,
-                min_custody_tier=machine_cfg.security_min_custody_tier,
-                env_id=env_id,
-            )
+            launch_id = "run-" + uuid.uuid4().hex
+            session_meta: dict[str, Any] = {
+                "session_id": "sess-" + uuid.uuid4().hex,
+                "launch_id": launch_id,
+                "profile": profile,
+                "slot_tag": None,
+                "harness": env_id,
+            }
+            if gateway_pool.is_shared_pool_hops(live_hops):
+                wire_hdrs: dict[str, str] = {}
+                for hop_p in live_hops:
+                    if hop_p.auth.swap_mode == "brokered_placeholder":
+                        wire_hdrs.update(model_backend.expected_placeholder_wire_headers(env_id, hop_p))
+                gw_cm = gateway_pool.PooledGatewaySession(
+                    root,
+                    live_route.chain_id or live_route.gateway.id,
+                    cfg=live_machine_cfg,
+                    expected_chain_digest=planned_chain_digest,
+                    holder_pid=os.getpid(),
+                    session_metadata=session_meta,
+                    prefix_wire_headers=wire_hdrs or None,
+                )
+            elif len(live_hops) > 1:
+                gw_cm = gateway_chain.SyncGatewayChainSupervisor(
+                    chain_id=live_route.chain_id or live_route.gateway.id,
+                    csk_home=root,
+                    hops=live_hops,
+                    posture=live_route.posture,
+                    min_custody_tier=live_machine_cfg.security_min_custody_tier,
+                    captured_proxy=captured_proxy,
+                    expected_chain_digest=planned_chain_digest,
+                    holder_pid=os.getpid(),
+                    env_id=env_id,
+                    telemetry_metadata=session_meta,
+                )
+            else:
+                gw_cm = _InProcessGatewaySupervisor(
+                    root,
+                    live_route.gateway,
+                    posture=live_route.posture,
+                    captured_proxy=captured_proxy,
+                    min_custody_tier=live_machine_cfg.security_min_custody_tier,
+                    env_id=env_id,
+                    telemetry_metadata=session_meta,
+                )
         else:
             gw_cm = contextlib.nullcontext(None)
 
@@ -3779,6 +3912,7 @@ def run(args: argparse.Namespace) -> int:
                     station=bool(station_arg),
                     project_id=project_id,
                     gateway_session=gw_session,
+                    expected_chain_digest=planned_chain_digest,
                     local_binding=(local_session.binding if local_session is not None else None),
                     offline=False,
                     cli_gateway=cli_gateway,

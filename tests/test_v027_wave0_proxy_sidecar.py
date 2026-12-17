@@ -1533,4 +1533,3 @@ def test_cli_set_secret_interactive_tty_and_min_custody_tier_refusal(
     assert rc_tier == exit_codes.EXIT_POLICY
     assert "custody_tier_insufficient" in out_tier.err
     assert "sk-blocked-by-tier" not in out_tier.err
-

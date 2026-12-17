@@ -45,7 +45,7 @@ import threading
 from typing import Any, Literal
 import uuid
 
-from . import agent_process_lease, config, gateway_auth, gateway_config, gateway_keychain
+from . import agent_process_lease, config, gateway_auth, gateway_config, gateway_keychain, gateway_ledger
 from .gateway_connect import (
     ConnectBrokerConfig,
     ConnectRelayConfig,
@@ -691,6 +691,15 @@ def serialize_proxy_config(cfg: ReverseProxyConfig) -> dict[str, Any]:
         "upstream_override": override_doc,
         "listen_uds_path": str(cfg.listen_uds_path) if cfg.listen_uds_path is not None else None,
         "uds_expected_host": cfg.uds_expected_host,
+        "driver": cfg.driver,
+        "rpm_policy": cfg.rpm_policy.to_dict() if cfg.rpm_policy is not None else None,
+        "ledger_path": str(cfg.ledger.path) if cfg.ledger is not None else None,
+        "hop_index": cfg.hop_index,
+        "gateway_id": cfg.gateway_id,
+        "launch_id": cfg.launch_id,
+        "profile_name": cfg.profile_name,
+        "slot_tag": cfg.slot_tag,
+        "harness_name": cfg.harness_name,
     }
 
 
@@ -698,6 +707,7 @@ def deserialize_proxy_config(
     data: Mapping[str, Any],
     *,
     upstream_cap_secret: str | None = None,
+    csk_home: Path | None = None,
 ) -> ReverseProxyConfig:
     extra_raw = data.get("extra_headers", ())
     extra_pairs: list[tuple[str, str]] = []
@@ -760,6 +770,37 @@ def deserialize_proxy_config(
     upstream_base_url = str(raw_base_url) if raw_base_url is not None else None
     epoch_raw = data.get("epoch_file")
     listen_uds_raw = data.get("listen_uds_path")
+    driver_raw = str(data.get("driver", "managed-gateway"))
+    if driver_raw not in ("managed-gateway", "static-secret-gateway", "policy-proxy"):
+        raise GatewaySidecarError("sidecar_invalid_config")
+    driver_lit: gateway_config.GatewayDriver = (
+        "static-secret-gateway"
+        if driver_raw == "static-secret-gateway"
+        else ("policy-proxy" if driver_raw == "policy-proxy" else "managed-gateway")
+    )
+    rpm_raw = data.get("rpm_policy")
+    rpm_policy: gateway_config.GatewayRpmPolicy | None = None
+    if rpm_raw is not None:
+        try:
+            rpm_policy = gateway_config.parse_rpm_policy(rpm_raw, context="sidecar.proxy_config.rpm_policy")
+        except gateway_config.GatewayConfigError as exc:
+            raise GatewaySidecarError("sidecar_invalid_config") from exc
+    ledger_raw = data.get("ledger_path")
+    ledger_obj: gateway_ledger.GatewayUsageLedger | None = None
+    if isinstance(ledger_raw, str) and ledger_raw:
+        ledger_obj = gateway_ledger.GatewayUsageLedger(Path(ledger_raw), csk_home=csk_home)
+    hop_index_raw = data.get("hop_index", 0)
+    if isinstance(hop_index_raw, bool) or not isinstance(hop_index_raw, int) or hop_index_raw < 0:
+        raise GatewaySidecarError("sidecar_invalid_config")
+
+    def _opt_meta_str(key: str) -> str | None:
+        val = data.get(key)
+        if val is None:
+            return None
+        if not isinstance(val, str):
+            raise GatewaySidecarError("sidecar_invalid_config")
+        return val or None
+
     return ReverseProxyConfig(
         upstream_base_url=upstream_base_url,
         provider_prefixes=tuple(str(p) for p in data["provider_prefixes"]),
@@ -787,6 +828,15 @@ def deserialize_proxy_config(
         upstream_override=override_cfg,
         listen_uds_path=Path(str(listen_uds_raw)) if listen_uds_raw else None,
         uds_expected_host=str(data.get("uds_expected_host", "localhost")),
+        driver=driver_lit,
+        rpm_policy=rpm_policy,
+        ledger=ledger_obj,
+        hop_index=hop_index_raw,
+        gateway_id=_opt_meta_str("gateway_id"),
+        launch_id=_opt_meta_str("launch_id"),
+        profile_name=_opt_meta_str("profile_name"),
+        slot_tag=_opt_meta_str("slot_tag"),
+        harness_name=_opt_meta_str("harness_name"),
     )
 
 
@@ -1305,9 +1355,11 @@ class GatewaySidecarServer:
             upstream_cap_secret = (
                 str(raw_up_cap) if isinstance(raw_up_cap, str) and raw_up_cap else None
             )
+            csk_home_for_cfg = Path(str(req["csk_home"])) if req.get("csk_home") else None
             proxy_cfg = deserialize_proxy_config(
                 proxy_raw,
                 upstream_cap_secret=upstream_cap_secret,
+                csk_home=csk_home_for_cfg,
             )
 
             connect_raw = req.get("connect_config")
@@ -2162,6 +2214,11 @@ class GatewaySidecarClient:
         listen_uds_path: Path | None = None,
         swap_mode: SwapMode | None = None,
         prefix_wire_headers: Mapping[str, str] | None = None,
+        hop_index: int = 0,
+        launch_id: str | None = None,
+        profile_name: str | None = None,
+        slot_tag: str | None = None,
+        harness_name: str | None = None,
     ) -> GatewaySession:
         """Convenience wrapper building :p1 and optional :p2 configs from a GatewayProfile."""
         epoch_file = csk_home / "state" / "gateways" / f"{profile.id}.epoch"
@@ -2173,6 +2230,13 @@ class GatewaySidecarClient:
             listen_uds_path=listen_uds_path,
             swap_mode=swap_mode,
             prefix_wire_headers=prefix_wire_headers,
+            csk_home=csk_home,
+            hop_index=hop_index,
+            gateway_id=profile.id,
+            launch_id=launch_id,
+            profile_name=profile_name,
+            slot_tag=slot_tag,
+            harness_name=harness_name,
         )
         connect_cfg: ConnectRelayConfig | None = None
         if include_connect_relay and profile.connect_relay is not None:

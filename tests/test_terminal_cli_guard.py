@@ -274,8 +274,10 @@ def _v0250_cli_operation(cmd, tmp_path, monkeypatch, capsys, field, value):
             argv = ["gateway", "list"]
         elif op == "alias":
             argv = ["gateway", "alias", value, "corp"]
-        elif op in {"show", "sync", "remove", "login", "logout", "set-secret", "status"}:
+        elif op in {"show", "sync", "remove", "login", "logout", "set-secret", "start", "status", "stop"}:
             argv = ["gateway", op, value]
+        elif op == "usage":
+            argv = ["gateway", "usage", "--gateway", value]
         else:
             return False
         code = cli.main(argv)
@@ -426,7 +428,7 @@ _V0250_COMMANDS = {
     **{("config", op): (_partial(_v0250_cli_operation, ("config", op)), ("key",)) for op in ("get", "set", "unset", "effective")},
     **{("project", op): (_partial(_v0250_cli_operation, ("project", op)), ("target",)) for op in ("init", "install", "update", "status", "remove", "set")},
     **{("project", "trust", op): (_partial(_v0250_cli_operation, ("project", "trust", op)), ("policy",)) for op in ("add", "list", "remove", "unbind")},
-    **{("gateway", op): (_partial(_v0250_cli_operation, ("gateway", op)), ("gateway",)) for op in ("add", "alias", "list", "login", "logout", "remove", "set-secret", "show", "status", "sync")},
+    **{("gateway", op): (_partial(_v0250_cli_operation, ("gateway", op)), ("gateway",)) for op in ("add", "alias", "list", "login", "logout", "remove", "set-secret", "show", "start", "status", "stop", "sync", "usage")},
     **{("env", "login", alias): (_partial(custody_case, ("login", alias)), ("selector",)) for alias in ("agy", "claude", "claude-code", "codex", "codex-cli")},
     **{("env", "config", "validate", schema): (_partial(_v0250_cli_operation, ("env", "config", "validate", schema)), ("schema",)) for schema in ("manager-config-v11", "system-config-v4")},
     **{("catalog", op): (_partial(_v0250_cli_operation, ("catalog", op)), ("catalog",)) for op in ("add", "list", "remove", "show", "update")},
