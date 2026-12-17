@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import hashlib
 import os
 import re
@@ -16,7 +17,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import config, protocol_json
+from . import config, profile_slots, protocol_json
 from .agent_env_adapters import (
     ADAPTERS,
     HARNESS_ALIASES,
@@ -41,6 +42,12 @@ MARKER = ".agent-environment.json"
 BACKUP = ".agent-environment-backup"
 
 
+def _posix_euid() -> int:
+    if sys.platform == "win32":
+        raise ValueError("environment_platform_unsupported")
+    return os.geteuid()
+
+
 def _platform(env_id: str) -> None:
     if sys.platform not in {"linux", "darwin"}:
         raise ValueError("environment_platform_unsupported")
@@ -51,6 +58,7 @@ def _platform(env_id: str) -> None:
 def _directory(root: Path, path: Path, *, create: bool = False) -> None:
     if not root.is_absolute() or not path.is_relative_to(root) or ".." in path.parts:
         raise ValueError("environment_store_untrusted")
+    euid = _posix_euid()
     current = root
     for part in ("", *path.relative_to(root).parts):
         current /= part
@@ -62,7 +70,7 @@ def _directory(root: Path, path: Path, *, create: bool = False) -> None:
             entry = current.lstat()
         if stat.S_ISLNK(entry.st_mode):
             raise ValueError("environment_write_would_follow_link")
-        if entry.st_uid != os.geteuid():
+        if entry.st_uid != euid:
             raise ValueError(f"environment_store_untrusted: ownership: {current}")
         if entry.st_mode & 0o022:
             raise ValueError(f"environment_store_untrusted: permissions: {current}")
@@ -75,7 +83,7 @@ def _bytes(path: Path) -> bytes | None:
     if info is None:
         return None
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-            info.st_uid != os.geteuid() or info.st_mode & 0o022):
+            info.st_uid != _posix_euid() or info.st_mode & 0o022):
         raise ValueError("environment_store_untrusted")
     return protocol_json.read_bytes(path, follow_symlinks=False)
 
@@ -86,13 +94,29 @@ def _names(name: str, env_id: str) -> None:
         raise ValueError("profile_unknown")
 
 
-def managed_home(root: Path, env_id: str, profile: str) -> Path:
+def managed_home(
+    root: Path,
+    env_id: str,
+    profile: str,
+    *,
+    slot_tag: str | None = None,
+) -> Path:
     _names(profile, env_id)
+    if slot_tag is not None:
+        return profile_slots.slot_managed_home(root, profile, slot_tag, env_id)
     base = root / "environments" / "homes" / profile / env_id
     return base / "opencode" if env_id == "opencode" else base
 
 
-def _state(root: Path, name: str, env_id: str) -> Path:
+def _state(
+    root: Path,
+    name: str,
+    env_id: str,
+    *,
+    slot_tag: str | None = None,
+) -> Path:
+    if slot_tag is not None:
+        return profile_slots.slot_state_dir(root, name, slot_tag, env_id)
     return root / "environments" / "ownership" / name / env_id
 
 
@@ -105,12 +129,17 @@ def _lease_fd(
     create: bool,
     external_guard: bool = True,
     exclusive: bool = True,
+    slot_tag: str | None = None,
 ) -> Iterator[int]:
+    if sys.platform == "win32":
+        raise ValueError("environment_platform_unsupported")
     import fcntl
     _names(profile, env_id)
-    path = _state(root, profile, env_id) / "lease"
+    if slot_tag is not None:
+        slot_tag = profile_slots.validate_slot_tag(slot_tag)
+    path = _state(root, profile, env_id, slot_tag=slot_tag) / "lease"
     _directory(root, path.parent, create=create)
-    if external_guard:
+    if external_guard and slot_tag is None:
         from .agent_leases import blocks
         blocks(root, env_id, profile)
     from .agent_process_lease import check_free
@@ -140,20 +169,49 @@ def _lease_fd(
 
 
 @contextlib.contextmanager
-def home_lease(csk_home: Path, env_id: str, profile: str) -> Iterator[int]:
+def home_lease(
+    csk_home: Path,
+    env_id: str,
+    profile: str,
+    *,
+    slot_tag: str | None = None,
+) -> Iterator[int]:
     """Pass this descriptor into the actual agent so a host crash preserves custody."""
     with contextlib.ExitStack() as stack:
         with ManagerHomeLock(csk_home) as held:
-            resolve_environment(csk_home, env_id, profile, locked=held)
-            fd = stack.enter_context(_lease_fd(csk_home, env_id, profile, create=True))
+            resolve_environment(csk_home, env_id, profile, locked=held, slot_tag=slot_tag)
+            fd = stack.enter_context(
+                _lease_fd(csk_home, env_id, profile, create=True, slot_tag=slot_tag)
+            )
         yield fd
 
 
 def ensure_profile_idle(csk_home: Path, profile: str) -> None:
-    """Caller holds the manager mutation lock, blocking competing acquisitions."""
+    """Caller holds the manager mutation lock, blocking competing acquisitions.
+
+    Verifies idleness across BOTH the root profile AND all existing profile slots
+    under ``environments/slot-ownership/<profile>/*/*/lease``.
+    """
     for env_id in ADAPTERS:
         with _lease_fd(csk_home, env_id, profile, create=False):
             pass
+    for slot_tag, slot_env_id, state_dir in profile_slots.iter_profile_slot_state_dirs(csk_home, profile):
+        if slot_env_id in ADAPTERS:
+            with _lease_fd(
+                csk_home,
+                slot_env_id,
+                profile,
+                create=False,
+                external_guard=False,
+                slot_tag=slot_tag,
+            ):
+                pass
+        else:
+            busy, fd = profile_slots._try_acquire_slot_state_lock(csk_home, state_dir)
+            if fd is not None:
+                os.close(fd)
+            if busy:
+                raise ValueError("environment_home_leased")
 
 
 def _settings(root: Path) -> dict[str, Any]:
@@ -169,9 +227,160 @@ def _profile(root: Path, name: str | None, env_id: str) -> dict[str, Any]:
     return load_profile(root, name, env_id)
 
 
-def _projection(root: Path, data: dict[str, Any], env_id: str, source: Path | None = None, previous: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, bytes], dict[str, Any], Path | None]:
+def _slot_origin(
+    root: Path,
+    home: Path,
+    state: Path,
+    env_id: str,
+    data: dict[str, Any],
+    previous: dict[str, Any],
+) -> tuple[Path, dict[Path, bytes]]:
+    from .agent_env_adapters import check_native_path, native_path
+    from .agent_env_origin import SELECTORS, _authority_paths
+    from .agent_env_validation import _semantic, _validator
+
+    if env_id not in SELECTORS:
+        source = native_path(env_id)
+        check_native_path(env_id, source)
+        return source, {}
+    path = state / "origin.json"
+    binding = {"profile": data["name"], "lock_sha256": data["pin"], "managed_target": str(home)}
+    schema = "provisioning-origin-v1/provisioning-origin-v1.schema.json"
+    try:
+        _directory(root, state)
+        raw = _bytes(path)
+        if raw is None and previous:
+            raise ValueError("environment_provisioning_origin_required")
+        if raw is not None:
+            obj = protocol_json.loads(raw)
+            if not _validator(schema).is_valid(obj):
+                raise ValueError("environment_provisioning_origin_invalid")
+            _semantic(schema, obj)
+            bound = obj["binding"]
+            if (
+                not previous
+                or obj["adapter"] != env_id
+                or bound["profile"] != data["name"]
+                or bound["managed_target"] != str(home)
+                or bound["lock_sha256"] != "sha256:" + previous["profile"]["lock_sha256"]
+            ):
+                raise ValueError("environment_provisioning_origin_invalid")
+            source = Path(obj["native_root"])
+            obj["binding"] = binding
+        else:
+            key = SELECTORS[env_id]
+            value = os.environ.get(key)
+            selector: dict[str, Any] = {
+                "name": key,
+                "state": "absent" if value is None else ("present-value" if value else "present-empty"),
+            }
+            if value is not None:
+                selector["value"] = value
+            if value:
+                base = Path(value)
+                if not base.is_absolute() or str(base) != value or ".." in base.parts:
+                    raise ValueError("environment_provisioning_origin_invalid")
+                source = base / env_id if env_id in ("muse", "opencode") else base
+            else:
+                source = native_path(env_id)
+            obj = {
+                "record": "provisioning-origin/1",
+                "adapter": env_id,
+                "operator_home": str(Path.home()),
+                "selector": selector,
+                "native_root": str(source),
+                "binding": binding,
+                "capture": {
+                    "method": "provisioning",
+                    "authority": "native-selection",
+                    "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                },
+            }
+        _authority_paths(obj, root, home)
+        if source.resolve().is_relative_to(root.resolve()) or root.resolve().is_relative_to(source.resolve()):
+            raise ValueError("environment_provisioning_origin_invalid")
+        check_native_path(env_id, source)
+        serialized = wire(obj)
+        return source, {} if serialized == raw else {path: serialized}
+    except ValueError as exc:
+        if str(exc) == "environment_provisioning_origin_required":
+            raise
+        raise ValueError("environment_provisioning_origin_invalid") from exc
+    except (KeyError, TypeError, OSError, RuntimeError) as exc:
+        raise ValueError("environment_provisioning_origin_invalid") from exc
+
+
+def _slot_credential_policy(
+    root: Path,
+    env_id: str,
+    name: str,
+    slot_tag: str,
+    knobs: dict[str, Any],
+    source: Path,
+) -> tuple[dict[str, Any], Path | None, dict[str, Any] | None]:
+    meta = profile_slots.read_slot_metadata(root, name, slot_tag)
+    slot_auth_mode = meta.slot_auth_mode if meta is not None else "none"
+    profile_slots.validate_slot_auth_mode(slot_auth_mode, harness=env_id)
+
+    iso_map = dict(knobs.get("isolation", {}))
+    prof_iso = dict(iso_map.get(name, {}))
+    store_map = dict(knobs.get("credential_store", {}))
+    prof_store = dict(store_map.get(name, {}))
+
+    if slot_auth_mode == "symlink_subscription":
+        prof_iso[env_id] = "shared"
+        iso_map[name] = prof_iso
+        slot_knobs = {**knobs, "isolation": iso_map}
+        record, link, credential_store = credential_policy(env_id, name, slot_knobs, source)
+        if env_id in {"codex_cli", "pi"}:
+            resolved_src = profile_slots.resolve_subscription_auth_source(
+                root, name, env_id, native_source=source
+            )
+            if resolved_src is not None:
+                link = resolved_src
+                if record.get("backend") != "file":
+                    record = {
+                        **record,
+                        "isolation": "shared",
+                        "strategy": "file-link",
+                        "backend": "file",
+                        "source_role": "native",
+                        "path": "auth.json",
+                    }
+        return record, link, credential_store
+
+    # For "none", "brokered_placeholder", and "copy_api_token": never link native host credentials.
+    if env_id == "opencode":
+        prof_iso[env_id] = "shared"
+    else:
+        prof_iso[env_id] = "isolated"
+    iso_map[name] = prof_iso
+    slot_knobs = {**knobs, "isolation": iso_map}
+    try:
+        record, _link, credential_store = credential_policy(env_id, name, slot_knobs, source)
+    except ValueError as exc:
+        if env_id == "codex_cli" and str(exc) == "environment_isolated_unsupported":
+            prof_store[env_id] = "file"
+            store_map[name] = prof_store
+            slot_knobs = {**slot_knobs, "credential_store": store_map}
+            record, _link, credential_store = credential_policy(env_id, name, slot_knobs, source)
+        else:
+            raise
+    return record, None, credential_store
+
+
+def _projection(
+    root: Path,
+    data: dict[str, Any],
+    env_id: str,
+    source: Path | None = None,
+    previous: dict[str, Any] | None = None,
+    *,
+    slot_tag: str | None = None,
+) -> tuple[dict[str, Any], dict[str, bytes], dict[str, Any], Path | None]:
     name = data["name"]
-    home = managed_home(root, env_id, name)
+    home = managed_home(root, env_id, name, slot_tag=slot_tag)
+    state = _state(root, name, env_id, slot_tag=slot_tag)
     knobs = _settings(root)
     from .agent_models import admit_provider_names
     admit_provider_names(data, env_id, knobs)
@@ -187,10 +396,16 @@ def _projection(root: Path, data: dict[str, Any], env_id: str, source: Path | No
     if env_id == "antigravity":
         fragment.update(fragment="launch-env-fragment-v7", home={"path": str(home), "transport": "flag"})
     if source is None:
-        from .agent_env_origin import origin
-        previous, _ = _ownership(root, home, _state(root, name, env_id), False)
-        source, _ = origin(root, home, env_id, data, previous)
-    record, link, credential_store = credential_policy(env_id, name, knobs, source)
+        previous, _ = _ownership(root, home, state, False)
+        if slot_tag is not None:
+            source, _ = _slot_origin(root, home, state, env_id, data, previous)
+        else:
+            from .agent_env_origin import origin
+            source, _ = origin(root, home, env_id, data, previous)
+    if slot_tag is not None:
+        record, link, credential_store = _slot_credential_policy(root, env_id, name, slot_tag, knobs, source)
+    else:
+        record, link, credential_store = credential_policy(env_id, name, knobs, source)
     if credential_store:
         if env_id == "codex_cli" and credential_store.get("config_overrides"):
             fragment.update(fragment="launch-env-fragment-v5", credential_store={"selection":credential_store["selection"]},
@@ -368,15 +583,31 @@ def _publish(root: Path, lock: ManagerHomeLock, changes: Mapping[Path, Payload],
         engine.commit(lock, plan.transaction_id)
 
 
-def _plan(root: Path, env_id: str, profile: str | None, *, repair: bool, takeover: bool = False, data: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[Path, Payload]]:
+def _plan(
+    root: Path,
+    env_id: str,
+    profile: str | None,
+    *,
+    repair: bool,
+    takeover: bool = False,
+    data: dict[str, Any] | None = None,
+    slot_tag: str | None = None,
+) -> tuple[dict[str, Any], dict[Path, Payload]]:
+    if slot_tag is not None:
+        slot_tag = profile_slots.validate_slot_tag(slot_tag)
     if data is None:
         data = _profile(root, profile, env_id)
-    home = managed_home(root, env_id, data["name"])
-    state = _state(root, data["name"], env_id)
+    home = managed_home(root, env_id, data["name"], slot_tag=slot_tag)
+    state = _state(root, data["name"], env_id, slot_tag=slot_tag)
     previous, foreign = _ownership(root, home, state, takeover)
-    from .agent_env_origin import origin
-    source, origin_changes = origin(root, home, env_id, data, previous)
-    marker, desired, fragment, target = _projection(root, data, env_id, source, previous)
+    if slot_tag is not None:
+        source, origin_changes = _slot_origin(root, home, state, env_id, data, previous)
+    else:
+        from .agent_env_origin import origin
+        source, origin_changes = origin(root, home, env_id, data, previous)
+    marker, desired, fragment, target = _projection(
+        root, data, env_id, source, previous, slot_tag=slot_tag
+    )
     changes: dict[Path, Payload] = dict(origin_changes)
     if previous:
         _validate_paths(previous, env_id)
@@ -392,13 +623,14 @@ def _plan(root: Path, env_id: str, profile: str | None, *, repair: bool, takeove
             permitted = [{k:v for k,v in r.items() if k in ("strategy","path")} for r in permitted]
         if previous.get("passthrough") != permitted:
             raise ValueError("environment_credential_conflict")
+    euid = _posix_euid()
     if target is not None:
         link = home / record["path"]
         _directory(root, link.parent)
         correct = _link_matches(link, target)
         meta = file_metadata(target)
         if meta is not None:
-            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != euid or meta.st_mode & 0o077:
                 raise ValueError("environment_passthrough_unreadable")
             if not correct:
                 changes[link] = target
@@ -409,7 +641,7 @@ def _plan(root: Path, env_id: str, profile: str | None, *, repair: bool, takeove
         _directory(root, path.parent)
         info = file_metadata(path)
         if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-                                 info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                                 info.st_uid != euid or info.st_mode & 0o077):
             raise ValueError("environment_credential_conflict")
     shadows = {"pi": ("AGENTS.override.md",), "antigravity": ("config/GEMINI.md", "config/rules", "GEMINI.md", "AGENTS.md")}
     acknowledged = _settings(root).get("shadow_acknowledged", [])
@@ -491,22 +723,41 @@ def _xdg_seeds(root: Path, home: Path, native: Path, previous: dict[str, Any], m
     return changes
 
 
-def preflight_environment(csk_home: Path, env_id: str, profile: str | None, *, repair: bool = True) -> None:
-    fragment, changes = _plan(csk_home, env_id, profile, repair=repair)
+def preflight_environment(
+    csk_home: Path,
+    env_id: str,
+    profile: str | None,
+    *,
+    repair: bool = True,
+    slot_tag: str | None = None,
+) -> None:
+    fragment, changes = _plan(csk_home, env_id, profile, repair=repair, slot_tag=slot_tag)
     if changes:
-        with _lease_fd(csk_home, env_id, fragment["profile"]["name"], create=False):
+        with _lease_fd(csk_home, env_id, fragment["profile"]["name"], create=False, slot_tag=slot_tag):
             pass
 
 
-def resolve_environment(csk_home: Path, env_id: str, profile: str | None = None, *, repair: bool = False,
-                        preserve_lock: bool = False, locked: ManagerHomeLock | bool = False, takeover: bool = False,
-                        record_lapse: bool = True, cwd: Path | None = None) -> dict[str, Any]:
+def resolve_environment(
+    csk_home: Path,
+    env_id: str,
+    profile: str | None = None,
+    *,
+    repair: bool = False,
+    preserve_lock: bool = False,
+    locked: ManagerHomeLock | bool = False,
+    takeover: bool = False,
+    record_lapse: bool = True,
+    cwd: Path | None = None,
+    slot_tag: str | None = None,
+) -> dict[str, Any]:
     _platform(env_id)
+    if slot_tag is not None:
+        slot_tag = profile_slots.validate_slot_tag(slot_tag)
     if preserve_lock and not repair or takeover and not repair:
         raise ValueError("usage")
     TransactionEngine(csk_home).check_recovery_for_plan()
     from .agent_env_migration import selected, migrate
-    legacy = selected(csk_home, env_id, profile)
+    legacy = None if slot_tag is not None else selected(csk_home, env_id, profile)
     from .agent_env_trust import check_grants
     check_grants(
         csk_home,
@@ -526,7 +777,9 @@ def resolve_environment(csk_home: Path, env_id: str, profile: str | None = None,
             return migrate(csk_home, env_id, legacy, held)
     from .agent_profiles_store import ProfileError
     try:
-        fragment, changes = _plan(csk_home, env_id, profile, repair=repair, takeover=takeover)
+        fragment, changes = _plan(
+            csk_home, env_id, profile, repair=repair, takeover=takeover, slot_tag=slot_tag
+        )
     except ProfileError as exc:
         if exc.code != "environment_store_untrusted":
             raise
@@ -537,9 +790,11 @@ def resolve_environment(csk_home: Path, env_id: str, profile: str | None = None,
             raise
         with (contextlib.nullcontext(locked) if isinstance(locked, ManagerHomeLock) else ManagerHomeLock(csk_home)) as held:
             recover_store(csk_home, env_id, profile, held)
-            fragment, changes = _plan(csk_home, env_id, profile, repair=repair, takeover=takeover)
+            fragment, changes = _plan(
+                csk_home, env_id, profile, repair=repair, takeover=takeover, slot_tag=slot_tag
+            )
             if changes:
-                with _lease_fd(csk_home, env_id, fragment["profile"]["name"], create=False):
+                with _lease_fd(csk_home, env_id, fragment["profile"]["name"], create=False, slot_tag=slot_tag):
                     _publish(csk_home, held, changes)
             return fragment
     if not changes:
@@ -552,12 +807,66 @@ def resolve_environment(csk_home: Path, env_id: str, profile: str | None = None,
             regs, _, _ = _locations(csk_home)
             if _registration(regs, fragment["profile"]["name"])["lock"] != before:
                 raise ValueError("environment_repair_failed")
-        fragment, changes = _plan(csk_home, env_id, profile, repair=True, takeover=takeover)
+        fragment, changes = _plan(
+            csk_home, env_id, profile, repair=True, takeover=takeover, slot_tag=slot_tag
+        )
         if preserve_lock and fragment["profile"]["lock_sha256"] != before:
             raise ValueError("environment_repair_failed")
-        with _lease_fd(csk_home, env_id, fragment["profile"]["name"], create=False):
+        with _lease_fd(csk_home, env_id, fragment["profile"]["name"], create=False, slot_tag=slot_tag):
             _publish(csk_home, lock, changes)
     return fragment
+
+
+def ensure_home(
+    csk_home: Path,
+    env_id: str,
+    profile: str | None = None,
+    *,
+    slot_tag: str | None = None,
+    repair: bool = True,
+    takeover: bool = False,
+    locked: ManagerHomeLock | bool = False,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Ensure a managed root or slot home is materialized and current."""
+    return resolve_environment(
+        csk_home,
+        env_id,
+        profile,
+        repair=repair,
+        takeover=takeover,
+        locked=locked,
+        cwd=cwd,
+        slot_tag=slot_tag,
+    )
+
+
+def prepare(
+    csk_home: Path,
+    env_id: str,
+    profile: str | None = None,
+    *,
+    slot_tag: str | None = None,
+    repair: bool = True,
+    preserve_lock: bool = False,
+    takeover: bool = False,
+    locked: ManagerHomeLock | bool = False,
+    record_lapse: bool = True,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Prepare a managed root or slot home and return its launch environment fragment."""
+    return resolve_environment(
+        csk_home,
+        env_id,
+        profile,
+        repair=repair,
+        preserve_lock=preserve_lock,
+        takeover=takeover,
+        locked=locked,
+        record_lapse=record_lapse,
+        cwd=cwd,
+        slot_tag=slot_tag,
+    )
 
 
 def _backup_entries(root: Path, generation: Path, *, allowed: set[str]) -> dict[str, bytes | Path]:

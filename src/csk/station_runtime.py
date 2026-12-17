@@ -24,6 +24,7 @@ from . import (
     gateway_sidecar,
     identifiers,
     model_backend,
+    profile_slots,
     project_resolver,
     protocol_json,
 )
@@ -58,6 +59,57 @@ def resolve_station_project_id(
     return None
 
 
+def _resolve_station_profile_and_slot(
+    record: Record,
+    *,
+    machine_cfg: config.GlobalConfig,
+    project_id: str | None,
+    env_id: str,
+) -> tuple[str | None, str | None]:
+    """Parse ``profile[@slot]`` and explicit ``slot_tag`` for a station record strictly into ``(root_profile, slot_tag)``."""
+    agent_sec = record.get("agent")
+    rec_slot = record.get("slot_tag")
+    agent_slot = agent_sec.get("slot_tag") if isinstance(agent_sec, dict) else None
+    explicit_slot: str | None = None
+    for cand in (rec_slot, agent_slot):
+        if isinstance(cand, str) and cand:
+            validated = profile_slots.validate_slot_tag(cand)
+            if explicit_slot is not None and explicit_slot != validated:
+                raise profile_slots.ProfileSlotError(
+                    "slot_ref_conflict",
+                    f"conflicting station slot tags: {explicit_slot!r} vs {validated!r}",
+                )
+            explicit_slot = validated
+
+    raw_profile: str | None = None
+    for candidate in (
+        record.get("profile"),
+        agent_sec.get("profile") if isinstance(agent_sec, dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate:
+            raw_profile = candidate
+            break
+    if raw_profile is None and project_id:
+        proj_cfg = machine_cfg.projects.get(project_id)
+        proj_profile = getattr(proj_cfg, "default_profile", None) if proj_cfg is not None else None
+        if isinstance(proj_profile, str) and proj_profile and proj_profile != "inherit":
+            raw_profile = proj_profile
+    if raw_profile is None:
+        policy = machine_cfg.agent_policy()
+        raw_scoped = policy.get("scoped_current", {}).get(env_id)
+        raw_current = policy.get("current_profile")
+        if isinstance(raw_scoped, str) and raw_scoped:
+            raw_profile = raw_scoped
+        elif isinstance(raw_current, str) and raw_current:
+            raw_profile = raw_current
+
+    if raw_profile is None:
+        return None, explicit_slot
+    if "@" in raw_profile or explicit_slot is not None:
+        return profile_slots.parse_profile_ref(raw_profile, explicit_slot=explicit_slot)
+    return raw_profile, None
+
+
 def resolve_station_network_route(csk_home: Path, record: Record) -> gateway_config.ResolvedNetworkRoute:
     """Resolve effective monotonic network route for a station record."""
     machine_cfg = _load_station_machine_config(csk_home)
@@ -65,27 +117,12 @@ def resolve_station_network_route(csk_home: Path, record: Record) -> gateway_con
 
     agent_sec = record.get("agent")
     env_id = str(agent_sec.get("env_id") or "claude_code") if isinstance(agent_sec, dict) else "claude_code"
-    effective_profile: str | None = None
-    for candidate in (
-        record.get("profile"),
-        agent_sec.get("profile") if isinstance(agent_sec, dict) else None,
-    ):
-        if isinstance(candidate, str) and candidate:
-            effective_profile = candidate
-            break
-    if effective_profile is None and project_id:
-        proj_cfg = machine_cfg.projects.get(project_id)
-        proj_profile = getattr(proj_cfg, "default_profile", None) if proj_cfg is not None else None
-        if isinstance(proj_profile, str) and proj_profile and proj_profile != "inherit":
-            effective_profile = proj_profile
-    if effective_profile is None:
-        policy = machine_cfg.agent_policy()
-        raw_scoped = policy.get("scoped_current", {}).get(env_id)
-        raw_current = policy.get("current_profile")
-        if isinstance(raw_scoped, str) and raw_scoped:
-            effective_profile = raw_scoped
-        elif isinstance(raw_current, str) and raw_current:
-            effective_profile = raw_current
+    effective_profile, _slot_tag = _resolve_station_profile_and_slot(
+        record,
+        machine_cfg=machine_cfg,
+        project_id=project_id,
+        env_id=env_id,
+    )
 
     profile_settings: dict[str, Any] = {}
     if effective_profile and identifiers.is_valid_identifier(effective_profile):
@@ -226,6 +263,11 @@ class StationGatewayLease:
         OS-API loopback peer-UID inspection) and refuses unqualified gateways
         fail-closed with ``gateway_gui_unsupported``.
         """
+        is_gui = record.get("kind") == "gui" or record.get("runtime") == "gui"
+        if is_gui:
+            from . import station_gui
+
+            station_gui.ensure_unslotted_gui_profile(record=record)
         route = resolve_station_network_route(csk_home, record)
         if route.route not in {"gateway", "proxy"} or route.gateway is None:
             return None
@@ -253,7 +295,6 @@ class StationGatewayLease:
         if expected_chain_digest is not None:
             gateway_chain.verify_chain_digest(expected_chain_digest, hops)
 
-        is_gui = record.get("kind") == "gui" or record.get("runtime") == "gui"
         captured_proxy = gateway_config.capture_host_proxy_url(os.environ)
         effective_holder_pid = holder_pid if holder_pid is not None else os.getpid()
         if is_gui:
@@ -301,19 +342,12 @@ class StationGatewayLease:
 
         agent_sec = record.get("agent")
         station_env_id = str(agent_sec.get("env_id", "")) if isinstance(agent_sec, dict) else ""
-        station_profile = (
-            str(record.get("profile"))
-            if isinstance(record.get("profile"), str) and record.get("profile")
-            else (
-                str(agent_sec.get("profile"))
-                if isinstance(agent_sec, dict) and isinstance(agent_sec.get("profile"), str)
-                else None
-            )
-        )
-        station_slot = (
-            str(record.get("slot_tag"))
-            if isinstance(record.get("slot_tag"), str) and record.get("slot_tag")
-            else None
+        station_project_id = resolve_station_project_id(csk_home, record, machine_cfg=machine_cfg)
+        station_profile, station_slot = _resolve_station_profile_and_slot(
+            record,
+            machine_cfg=machine_cfg,
+            project_id=station_project_id,
+            env_id=station_env_id or "claude_code",
         )
         telemetry_meta: dict[str, Any] = {
             "session_id": f"station-sess-{uuid.uuid4().hex}",
@@ -523,14 +557,22 @@ class Headless:
         self.stopping = False
         self.resumed_session: str | None = None
         self.env_id = record["agent"]["env_id"]
+        csk_home = path.parent.parent
+        machine_cfg = _load_station_machine_config(csk_home)
+        station_project_id = resolve_station_project_id(csk_home, record, machine_cfg=machine_cfg)
+        _, self.slot_tag = _resolve_station_profile_and_slot(
+            record,
+            machine_cfg=machine_cfg,
+            project_id=station_project_id,
+            env_id=self.env_id,
+        )
         try:
             if auto_acquire_gateway and self.gateway_session is None:
-                self._gateway_lease = StationGatewayLease.acquire(path.parent.parent, record)
+                self._gateway_lease = StationGatewayLease.acquire(csk_home, record)
                 if self._gateway_lease is not None:
                     self.gateway_session = self._gateway_lease.session
-            station_project_id = resolve_station_project_id(path.parent.parent, record)
             self.base, self.env = launch_plan(
-                path.parent.parent,
+                csk_home,
                 fragment,
                 model=record["agent"]["model"],
                 effort=record["agent"]["effort"],
@@ -543,6 +585,7 @@ class Headless:
                 ),
                 cleanup_callbacks=self._cleanup_callbacks,
                 cwd=Path(record["project"]),
+                slot_tag=self.slot_tag,
             )
             apply_mail(record, path, self.base, self.env)
             self.env["CSK_STATION_ID"] = record["id"]
@@ -599,6 +642,29 @@ class Headless:
                 args.extend(["--session", session])
         return [*self.base, *args], session
 
+    def _station_reservation(self, root: Path, *, reserve: bool) -> None:
+        if self.slot_tag is None:
+            from .agent_process_lease import station_reservation
+
+            station_reservation(root, self.fragment, self.record["id"], reserve=reserve)
+            return
+        from .agent_env import _bytes, _publish, _state
+        from .agent_process_lease import check_free
+        from .locking import ManagerHomeLock
+
+        directory = _state(root, self.fragment["profile"]["name"], self.fragment["environment"], slot_tag=self.slot_tag)
+        target = directory / "station-reservation"
+        with ManagerHomeLock(root) as lock:
+            if reserve:
+                check_free(root, directory)
+            else:
+                expected = _bytes(target)
+                if expected is None:
+                    return
+                if expected != self.record["id"].encode():
+                    raise ValueError("environment_lease_holder_mismatch")
+            _publish(root, lock, {target: self.record["id"].encode() if reserve else None})
+
     def deliver(self, text: str, mode: str, session: str | None) -> str:
         require(mode == "next_turn", "station_mode_unsupported")
         if self.resumed_session:
@@ -611,21 +677,29 @@ class Headless:
         with self.lock:
             if self.stopping or self.child or self.group:
                 raise NoStart("station_not_idle")
-            from .agent_process_lease import station_reservation, bind_process
+            from .agent_run import _bind_process_for_slot
+
             root = self.path.parent.parent
-            station_reservation(root, self.fragment, self.record["id"], reserve=True)
+            self._station_reservation(root, reserve=True)
             try:
                 child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, cwd=self.record["project"], env=self.env,
                                          start_new_session=True, pass_fds=(self.lease_fd,))
             except OSError as exc:
-                station_reservation(root, self.fragment, self.record["id"], reserve=False)
+                self._station_reservation(root, reserve=False)
                 raise NoStart("station_runtime_start_failed") from exc
             self.child = child
             self.group = child.pid
         try:
             try:
-                bind_process(root, self.fragment, child.pid, "csk-station", station=self.record["id"])
+                _bind_process_for_slot(
+                    root,
+                    self.fragment,
+                    child.pid,
+                    "csk-station",
+                    slot_tag=self.slot_tag,
+                    station=self.record["id"],
+                )
             except ValueError as exc:
                 if str(exc) == "environment_lease_release_unconfirmed" and child.poll() is not None:
                     if child.stdin is not None:
@@ -649,7 +723,7 @@ class Headless:
                                 child.stdout.close()
                     if not terminated:
                         raise
-                    station_reservation(root, self.fragment, self.record["id"], reserve=False)
+                    self._station_reservation(root, reserve=False)
                     if child.returncode == 0 and raw_fast:
                         from .station_pipes import MAX_RECEIPT
 
@@ -659,11 +733,11 @@ class Headless:
                         return completed(self.env_id, io.BytesIO(raw_fast), session, self.record["project"])
                     raise NoStart("station_runtime_start_failed") from exc
                 if self._terminate(closing=False):
-                    station_reservation(root, self.fragment, self.record["id"], reserve=False)
+                    self._station_reservation(root, reserve=False)
                 raise
             except Exception:
                 if self._terminate(closing=False):
-                    station_reservation(root, self.fragment, self.record["id"], reserve=False)
+                    self._station_reservation(root, reserve=False)
                 raise
             from .station_pipes import exchange_turn
             from .station_receipts import completed
@@ -864,11 +938,13 @@ def make_runtime(
 ) -> Any:
     rt = record["runtime"]
     if record.get("kind") == "gui" or rt == "gui":
+        from . import station_gui
+
+        station_gui.ensure_unslotted_gui_profile(record=record, fragment=fragment)
         route = resolve_station_network_route(path.parent.parent, record)
         if route.route in {"gateway", "proxy"}:
             if route.gateway is None:
                 raise StationError("gateway_gui_unsupported")
-            from . import station_gui
 
             env_id = str(record.get("agent", {}).get("env_id", ""))
             station_gui.validate_gui_gateway_qualification(

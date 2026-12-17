@@ -1933,6 +1933,121 @@ def command(args: argparse.Namespace) -> int:
         from .agent_generation_evidence import inspect
         return inspect(args)
     home = config.config_path().absolute().parent
+    if op == "slots":
+        from . import profile_slots
+        raw_root = getattr(args, "name", None)
+        root_name = ident(raw_root) if raw_root is not None else None
+        slot_rows = profile_slots.list_slots(home, root_profile=root_name)
+        if getattr(args, "json", False):
+            print(json.dumps([row.to_dict() for row in slot_rows], sort_keys=True))
+        elif not slot_rows:
+            if root_name is not None:
+                print(f"No profile slots found for {terminal_text(root_name)}.")
+            else:
+                print("No profile slots found.")
+        else:
+            for slot_row in slot_rows:
+                kind = "ephemeral" if slot_row.ephemeral else "persistent"
+                track = "yes" if slot_row.track_parent else "no"
+                state = "leased" if slot_row.leased else "idle"
+                if slot_row.leased_harnesses:
+                    harnesses = ",".join(terminal_text(h) for h in slot_row.leased_harnesses)
+                    state = f"{state} ({harnesses})"
+                print(
+                    f"{terminal_text(slot_row.ref)}  auth={terminal_text(slot_row.slot_auth_mode)}  "
+                    f"kind={kind}  track_parent={track}  state={state}"
+                )
+        return 0
+    if op == "fork":
+        from . import profile_slots
+        from .agent_env_adapters import resolve_harness_id
+        root_name = ident(args.name)
+        raw_harness = getattr(args, "harness", None)
+        canonical_harness = resolve_harness_id(raw_harness) if raw_harness else None
+        raw_tag = getattr(args, "slot_tag", None)
+        ephemeral = bool(getattr(args, "ephemeral", False))
+        track_parent = not bool(getattr(args, "no_track_parent", False))
+        auth_mode = str(getattr(args, "auth_mode", "none") or "none")
+        if raw_tag is not None:
+            profile_slots.validate_slot_tag(raw_tag)
+        elif not ephemeral:
+            raise profile_slots.ProfileSlotError(
+                "slot_tag_invalid",
+                "--tag is required unless --ephemeral is set",
+            )
+        profile_slots.validate_slot_auth_mode(auth_mode, harness=canonical_harness)
+        with ManagerHomeLock(home) as lock:
+            from .transactions import TransactionEngine
+            TransactionEngine(home).require_recovered(lock)
+            cfg = _load_config(home)
+            try:
+                regs, _, _ = _locations(home)
+            except FileNotFoundError as exc:
+                raise ProfileError("profile_unknown", root_name) from exc
+            _registration(regs, root_name)
+            perm_map = cfg.environments.get("permissions", {})
+            root_perm = perm_map.get(root_name) if isinstance(perm_map, Mapping) else None
+            perm_floor = agent_config.profile_permission_floor(root_name, cfg)
+            sandboxed_bypass = (root_perm == "sandboxed_bypass") or (perm_floor == "sandboxed_bypass")
+            info = profile_slots.fork_slot(
+                home,
+                root_name,
+                slot_tag=raw_tag,
+                auth_mode=auth_mode,
+                ephemeral=ephemeral,
+                track_parent=track_parent,
+                harness=canonical_harness,
+                allow_slot_cloning=bool(cfg.allow_slot_cloning),
+                sandboxed_bypass=sandboxed_bypass,
+            )
+        if getattr(args, "json", False):
+            print(json.dumps(info.to_dict(), sort_keys=True))
+        else:
+            print(
+                f"forked {terminal_text(info.ref)} "
+                f"auth_mode={terminal_text(info.slot_auth_mode)} "
+                f"ephemeral={'yes' if info.ephemeral else 'no'} "
+                f"track_parent={'yes' if info.track_parent else 'no'} "
+                f"path={terminal_text(info.path)}"
+            )
+        return 0
+    if op == "prune-slots":
+        from . import profile_slots
+        raw_root = getattr(args, "name", None)
+        root_name = ident(raw_root) if raw_root is not None else None
+        all_idle = bool(getattr(args, "all_idle", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+        if dry_run:
+            prune_result = profile_slots.prune_slots(
+                home,
+                root_profile=root_name,
+                all_idle=all_idle,
+                ephemeral_only=not all_idle,
+                dry_run=True,
+            )
+        else:
+            with ManagerHomeLock(home) as lock:
+                from .transactions import TransactionEngine
+                TransactionEngine(home).require_recovered(lock)
+                prune_result = profile_slots.prune_slots(
+                    home,
+                    root_profile=root_name,
+                    all_idle=all_idle,
+                    ephemeral_only=not all_idle,
+                    dry_run=False,
+                )
+        if getattr(args, "json", False):
+            print(json.dumps(prune_result, sort_keys=True))
+        else:
+            prefix = "prune-slots (dry-run): would prune" if prune_result["dry_run"] else "prune-slots: pruned"
+            print(
+                f"{prefix} {prune_result['pruned_count']} slot(s), "
+                f"skipped {len(prune_result['skipped_leased'])} leased, "
+                f"{len(prune_result['skipped_persistent'])} persistent"
+            )
+            for item in prune_result["pruned"]:
+                print(f"  {terminal_text(item['ref'])}")
+        return 0
     if op == "status":
         rows = _profile_status_rows(home, getattr(args, "name", None))
         if getattr(args, "json", False):
@@ -2194,11 +2309,14 @@ def command(args: argparse.Namespace) -> int:
 
 
 def register_profile(subparsers: Any) -> None:
+    from . import profile_slots
+    from .agent_env_adapters import HARNESS_ALIASES
+
     profile = subparsers.add_parser(
         "profile",
         help="Install, update, inspect, and roll back agent profiles",
         epilog=(
-            "Primary commands: install, update, rollback, list, status, remove, exec, compose.\n"
+            "Primary commands: install, update, rollback, list, status, remove, exec, compose, fork, slots, prune-slots.\n"
             "Legacy/advanced commands remain available: use, generations, prepare, import, migrate-global, tools."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2206,7 +2324,7 @@ def register_profile(subparsers: Any) -> None:
     commands = profile.add_subparsers(
         dest="profile_action",
         required=True,
-        metavar="{install,update,rollback,list,status,remove,exec,compose}",
+        metavar="{install,update,rollback,list,status,remove,exec,compose,fork,slots,prune-slots}",
     )
     profile.set_defaults(agent_handler=command)
     def source_flags(parser: argparse.ArgumentParser) -> None:
@@ -2281,6 +2399,69 @@ def register_profile(subparsers: Any) -> None:
         if key == "add":
             edit.add_argument("--weight", type=int)
             source_flags(edit)
+    p = commands.add_parser(
+        "fork",
+        help="Fork a SafeName profile slot for concurrent isolated launches",
+    )
+    p.add_argument("name", metavar="ROOT_PROFILE", help="Installed root profile name")
+    p.add_argument(
+        "--tag",
+        dest="slot_tag",
+        default=None,
+        metavar="SLOT_TAG",
+        help="SafeName slot tag (auto-generated when --ephemeral is set)",
+    )
+    p.add_argument(
+        "--auth-mode",
+        dest="auth_mode",
+        choices=profile_slots.VALID_SLOT_AUTH_MODES,
+        default="none",
+        help="Slot credential mode (brokered_placeholder, none, copy_api_token, symlink_subscription)",
+    )
+    p.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Mark slot as ephemeral (pruned automatically by csk gc when idle)",
+    )
+    p.add_argument(
+        "--no-track-parent",
+        dest="no_track_parent",
+        action="store_true",
+        help="Do not track parent profile updates",
+    )
+    p.add_argument(
+        "--harness",
+        choices=sorted(HARNESS_ALIASES),
+        default=None,
+        help="Optional harness target for slot auth mode validation",
+    )
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
+
+    p = commands.add_parser("slots", help="List forked profile slots and live lease state")
+    p.add_argument("name", nargs="?", metavar="ROOT_PROFILE", help="Optional root profile filter")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
+
+    p = commands.add_parser(
+        "prune-slots",
+        help="Prune idle profile slots while preserving live leased slots",
+    )
+    p.add_argument("name", nargs="?", metavar="ROOT_PROFILE", help="Optional root profile filter")
+    prune_scope = p.add_mutually_exclusive_group()
+    prune_scope.add_argument(
+        "--all-idle",
+        dest="all_idle",
+        action="store_true",
+        help="Prune both persistent and ephemeral idle slots",
+    )
+    prune_scope.add_argument(
+        "--ephemeral-only",
+        dest="ephemeral_only",
+        action="store_true",
+        help="Prune only idle ephemeral slots (default)",
+    )
+    p.add_argument("--dry-run", action="store_true", help="Report slots that would be pruned without deleting")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
+
     # Legacy and advanced subcommands kept functional outside primary help listing.
     p = commands.add_parser("use")
     p.add_argument("name", nargs="?")

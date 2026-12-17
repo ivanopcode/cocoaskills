@@ -366,6 +366,44 @@ def probe_loopback_peer_uid_support(
     return api_name
 
 
+def ensure_unslotted_gui_profile(
+    profile: str | None = None,
+    *,
+    slot_tag: str | None = None,
+    record: Mapping[str, Any] | None = None,
+    fragment: Mapping[str, Any] | None = None,
+) -> None:
+    """Explicitly refuse slotted profile references on Desktop GUI stations (fail-closed)."""
+    if slot_tag is not None and str(slot_tag) != "":
+        raise StationError("gui_profile_slot_unsupported")
+    if isinstance(profile, str) and "@" in profile:
+        raise StationError("gui_profile_slot_unsupported")
+    if record is not None:
+        rec_profile = record.get("profile")
+        if isinstance(rec_profile, str) and "@" in rec_profile:
+            raise StationError("gui_profile_slot_unsupported")
+        rec_slot = record.get("slot_tag")
+        if rec_slot is not None and str(rec_slot) != "":
+            raise StationError("gui_profile_slot_unsupported")
+        agent = record.get("agent")
+        if isinstance(agent, Mapping):
+            agent_slot = agent.get("slot_tag")
+            if agent_slot is not None and str(agent_slot) != "":
+                raise StationError("gui_profile_slot_unsupported")
+            agent_profile = agent.get("profile")
+            if isinstance(agent_profile, str) and "@" in agent_profile:
+                raise StationError("gui_profile_slot_unsupported")
+    if fragment is not None:
+        frag_slot = fragment.get("slot_tag")
+        if frag_slot is not None and str(frag_slot) != "":
+            raise StationError("gui_profile_slot_unsupported")
+        frag_profile = fragment.get("profile")
+        if isinstance(frag_profile, Mapping):
+            frag_name = frag_profile.get("name")
+            if isinstance(frag_name, str) and "@" in frag_name:
+                raise StationError("gui_profile_slot_unsupported")
+
+
 def validate_gui_gateway_qualification(
     gateway: gateway_config.GatewayProfile,
     *,
@@ -373,6 +411,8 @@ def validate_gui_gateway_qualification(
     posture: str = "permissive",
     platform: str | None = None,
     peer_uid_probe: Callable[[], str] | None = None,
+    profile: str | None = None,
+    slot_tag: str | None = None,
 ) -> GuiGatewayQualification:
     """Validate all qualification criteria for a Desktop GUI gateway (fail-closed).
 
@@ -392,6 +432,7 @@ def validate_gui_gateway_qualification(
     Refuses deterministically fail-closed with ``StationError("gateway_gui_unsupported")``
     if any qualification requirement is missing.
     """
+    ensure_unslotted_gui_profile(profile=profile, slot_tag=slot_tag)
     require(str(posture).strip().lower() != "hardened", "gateway_gui_unsupported")
     spec = GUI_HOSTS.get(env_id)
     require(spec is not None, "gateway_gui_unsupported")
@@ -472,6 +513,7 @@ def build_gui_sidecar_configs(
     posture: str = "permissive",
     captured_proxy: str | None = None,
     peer_uid_probe: Callable[[], str] | None = None,
+    slot_tag: str | None = None,
 ) -> tuple[gateway_proxy.ReverseProxyConfig, gateway_connect.ConnectRelayConfig]:
     """Build ``gateway_sidecar`` :p1 and GUI-mode peer-UID :p2 configs for a qualified gateway.
 
@@ -480,6 +522,7 @@ def build_gui_sidecar_configs(
     so qualified GUI hosts tunnel through the broker while non-allowlisted hosts matching
     wildcard ``blocked_hosts[]`` rules still fail closed with ``403 gateway_host_blocked``.
     """
+    ensure_unslotted_gui_profile(slot_tag=slot_tag)
     require(str(posture).strip().lower() != "hardened", "gateway_gui_unsupported")
     relay = profile.connect_relay
     require(relay is not None and bool(relay.gui_connect_allowed_hosts), "gateway_gui_unsupported")
@@ -1469,6 +1512,7 @@ class GUI:
         path: Path,
         fd: int,
         *,
+        slot_tag: str | None = None,
         gateway_session: gateway_sidecar.GatewaySession | None = None,
         auto_acquire_gateway: bool = False,
         harness_version: str | None = None,
@@ -1477,6 +1521,12 @@ class GUI:
         peer_uid_probe: Callable[[], str] | None = None,
         require_utility_child: bool = False,
     ):
+        ensure_unslotted_gui_profile(
+            profile=rec.get("profile") if isinstance(rec, Mapping) else None,
+            slot_tag=slot_tag,
+            record=rec,
+            fragment=fragment,
+        )
         env_id = str(rec["agent"]["env_id"])
         # Gate Windows GUI stations cleanly until Windows station IPC and home-lease
         # support lands (station_host AF_UNIX + POSIX home leases are POSIX-only).
@@ -2197,5 +2247,19 @@ def open_runtime(
     *,
     lease_fd: int,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
+    slot_tag: str | None = None,
 ) -> GUI:
-    return GUI(record, fragment, station_dir, lease_fd, gateway_session=gateway_session)
+    ensure_unslotted_gui_profile(
+        profile=record.get("profile") if isinstance(record, Mapping) else None,
+        slot_tag=slot_tag,
+        record=record,
+        fragment=fragment,
+    )
+    return GUI(
+        record,
+        fragment,
+        station_dir,
+        lease_fd,
+        slot_tag=slot_tag,
+        gateway_session=gateway_session,
+    )

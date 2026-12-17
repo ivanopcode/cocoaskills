@@ -8,6 +8,8 @@ import contextlib
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
+import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +20,7 @@ import subprocess
 import sys
 import threading
 import tomllib
-from typing import Any
+from typing import Any, Literal
 import unicodedata
 import uuid
 
@@ -38,6 +40,7 @@ from . import (
     launch_defaults,
     local_models,
     model_backend,
+    profile_slots,
     protocol_json,
 )
 from .agent_config import validate_wire
@@ -53,7 +56,9 @@ from .agent_env_adapters import (
 )
 from .agent_profiles import load_profile
 from .agent_profiles_store import ProfileError
+from .exit_codes import is_non_interactive
 from .identifiers import is_valid_identifier
+from .locking import ManagerHomeLock
 from .terminal import terminal_text
 
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
@@ -1628,6 +1633,216 @@ class PlannedLaunch:
     backend: str | None = None
     symbolic_local_model: dict[str, Any] | None = None
     chain_digest_sha256: str | None = None
+    slot_tag: str | None = None
+
+
+@dataclass(frozen=True)
+class BusyHomeDecision:
+    """Explicit operator decision when a root profile home is already leased."""
+
+    action: Literal["abort", "named_slot", "ephemeral_slot"]
+    slot_tag: str | None = None
+
+
+BusyHomePromptCallback = Callable[[str, str], BusyHomeDecision]
+_BUSY_HOME_PROMPT_CALLBACK: BusyHomePromptCallback | None = None
+
+
+def _parse_run_profile_and_slot(
+    raw_profile: str | None,
+    raw_slot: str | None,
+) -> tuple[str | None, str | None]:
+    """Parse CLI ``--profile`` (optional ``profile@slot``) and ``--slot`` at ingress."""
+    if raw_profile is None:
+        validated_slot = profile_slots.validate_slot_tag(raw_slot) if raw_slot is not None else None
+        return None, validated_slot
+    if "@" not in raw_profile and not is_valid_identifier(raw_profile):
+        # Preserve exact machine code without echoing untrusted terminal bytes.
+        raise ProfileError("profile_name_invalid")
+    try:
+        root_profile, parsed_slot = profile_slots.parse_profile_ref(
+            raw_profile,
+            explicit_slot=raw_slot,
+        )
+    except profile_slots.ProfileSlotError as exc:
+        if exc.code == "profile_name_invalid":
+            raise ProfileError("profile_name_invalid") from exc
+        raise
+    return root_profile, parsed_slot
+
+
+def _is_home_leased_error(exc: BaseException) -> bool:
+    code = getattr(exc, "code", None)
+    if code == "environment_home_leased":
+        return True
+    text = str(exc).strip()
+    return text == "environment_home_leased" or text.startswith("environment_home_leased:")
+
+
+def _can_prompt_busy_home(
+    args: argparse.Namespace,
+    *,
+    allow_slot_cloning: bool,
+    station: bool,
+) -> bool:
+    if station or not allow_slot_cloning:
+        return False
+    return not is_non_interactive(args, require_stderr_tty=True)
+
+
+def _prompt_busy_home(profile: str, env_id: str) -> BusyHomeDecision:
+    """Present an explicit consent prompt on an interactive TTY when the root home is busy."""
+    print(
+        f"Managed home for profile {terminal_text(profile)} ({terminal_text(env_id)}) "
+        "is already leased by another session.\n"
+        "Choose an action:\n"
+        "  1) Abort (default)\n"
+        "  2) Fork a named persistent slot\n"
+        "  3) Fork an ephemeral temporary slot (tmp-<12hex>)",
+        file=sys.stderr,
+    )
+    sys.stderr.write("Selection [1/2/3]: ")
+    sys.stderr.flush()
+    try:
+        choice_raw = sys.stdin.readline()
+    except (EOFError, KeyboardInterrupt, OSError):
+        return BusyHomeDecision(action="abort")
+    if not choice_raw:
+        return BusyHomeDecision(action="abort")
+    choice = choice_raw.strip().lower()
+    if choice in {"", "1", "a", "abort", "n", "no"}:
+        return BusyHomeDecision(action="abort")
+    if choice in {"2", "named", "slot"}:
+        sys.stderr.write("Slot tag (SafeName, e.g. w1): ")
+        sys.stderr.flush()
+        try:
+            tag_raw = sys.stdin.readline()
+        except (EOFError, KeyboardInterrupt, OSError):
+            return BusyHomeDecision(action="abort")
+        tag = tag_raw.strip()
+        if not tag:
+            return BusyHomeDecision(action="abort")
+        validated = profile_slots.validate_slot_tag(tag)
+        return BusyHomeDecision(action="named_slot", slot_tag=validated)
+    if choice in {"3", "e", "ephemeral", "tmp"}:
+        return BusyHomeDecision(action="ephemeral_slot")
+    return BusyHomeDecision(action="abort")
+
+
+def _default_slot_auth_mode_for_route(
+    route: gateway_config.ResolvedNetworkRoute,
+    *,
+    effective_backend: str | None,
+) -> profile_slots.SlotAuthMode:
+    if effective_backend is None and route.route in {"gateway", "proxy"} and route.gateway is not None:
+        hops = route.chain_gateways or (route.gateway,)
+        if any(h.auth.swap_mode == "brokered_placeholder" for h in hops):
+            return "brokered_placeholder"
+    return "none"
+
+
+def _ensure_slot_ready_for_run(
+    root: Path,
+    root_profile: str,
+    slot_tag: str,
+    *,
+    env_id: str,
+    machine_cfg: config.GlobalConfig,
+    route: gateway_config.ResolvedNetworkRoute,
+    effective_backend: str | None,
+    requested_permissions: str | None,
+    ephemeral: bool = False,
+) -> profile_slots.SlotMetadata:
+    perm_map = machine_cfg.environments.get("permissions", {})
+    root_perm = perm_map.get(root_profile) if isinstance(perm_map, Mapping) else None
+    perm_floor = agent_config.profile_permission_floor(root_profile, machine_cfg)
+    is_sandboxed_bypass = (
+        requested_permissions == "sandboxed_bypass"
+        or root_perm == "sandboxed_bypass"
+        or perm_floor == "sandboxed_bypass"
+    )
+    existing = profile_slots.read_slot_metadata(root, root_profile, slot_tag)
+    if existing is not None:
+        profile_slots.validate_slot_auth_mode(
+            existing.slot_auth_mode,
+            harness=env_id,
+            sandboxed_bypass=is_sandboxed_bypass,
+        )
+        return existing
+    if not machine_cfg.allow_slot_cloning:
+        raise profile_slots.ProfileSlotError(
+            "policy_widening_forbidden",
+            "slot cloning is disabled by policy (environments.allow_slot_cloning=false)",
+            reason_code="slot_cloning_disabled",
+        )
+    default_auth_mode = _default_slot_auth_mode_for_route(route, effective_backend=effective_backend)
+    is_ephemeral = bool(ephemeral or profile_slots.is_ephemeral_slot_tag(slot_tag))
+    with ManagerHomeLock(root):
+        info = profile_slots.fork_slot(
+            root,
+            root_profile,
+            slot_tag=slot_tag,
+            auth_mode=default_auth_mode,
+            ephemeral=is_ephemeral,
+            track_parent=True,
+            harness=env_id,
+            allow_slot_cloning=bool(machine_cfg.allow_slot_cloning),
+            sandboxed_bypass=is_sandboxed_bypass,
+            exist_ok=True,
+        )
+    meta = profile_slots.read_slot_metadata(root, info.root_profile, info.slot_tag)
+    if meta is None:
+        raise profile_slots.ProfileSlotError(
+            "slot_metadata_invalid",
+            f"slot metadata missing after fork for {info.ref}",
+        )
+    return meta
+
+
+def _bind_process_for_slot(
+    root: Path,
+    fragment: dict[str, Any],
+    pid: int,
+    holder: str,
+    *,
+    slot_tag: str | None = None,
+    station: str = "",
+) -> None:
+    from .agent_process_lease import bind_process, check_free, incarnation
+
+    if slot_tag is None:
+        bind_process(root, fragment, pid, holder, station=station)
+        return
+    from .agent_env import Payload, _bytes, _publish, _state
+    from .agent_env_adapters import wire
+
+    directory = _state(root, fragment["profile"]["name"], fragment["environment"], slot_tag=slot_tag)
+    with ManagerHomeLock(root) as lock:
+        guard = directory / "station-reservation"
+        if station:
+            if _bytes(guard) != station.encode():
+                raise ValueError("environment_lease_holder_mismatch")
+        else:
+            check_free(root, directory)
+        process = incarnation(pid)
+        if not process:
+            raise ValueError("environment_lease_release_unconfirmed")
+        row = {
+            "kind": "csk-process-lease/1",
+            "holder": holder,
+            "request_id": uuid.uuid4().hex,
+            "process": process,
+            "lock_sha256": fragment["profile"]["lock_sha256"],
+            "acquired_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        envelope = {
+            "record": row,
+            "sha256": hashlib.sha256(protocol_json.canonical_bytes(row)).hexdigest(),
+        }
+        changes: dict[Path, Payload] = {directory / "process-lease.json": wire(envelope)}
+        if station:
+            changes[guard] = None
+        _publish(root, lock, changes)
 
 
 def _validate_cli_gateway_arg(cli_gateway: str | None) -> str | None:
@@ -1874,6 +2089,7 @@ def _build_launch_plan(
     opencode_version_probe: Callable[[str], str | None] | None = None,
     codex_help_probe: Callable[[str], str] | None = None,
     claude_version_probe: Callable[[str], str | None] | None = None,
+    slot_tag: str | None = None,
 ) -> PlannedLaunch:
     revision = fragment.get("fragment")
     if revision not in {f"launch-env-fragment-v{n}" for n in (1, 2, 3, 4, 5, 7, 9)}:
@@ -1881,14 +2097,17 @@ def _build_launch_plan(
     if revision != "launch-env-fragment-v9" and ("command_root" in fragment or fragment.get("path_prepend")):
         raise ValueError("profile_command_root_invalid")
     _validate_launch_fragment(revision, fragment)
-    ident, profile = fragment["environment"], fragment["profile"]["name"]
-    home = agent_env.managed_home(csk_home, ident, profile)
+    validated_slot_tag = profile_slots.validate_slot_tag(slot_tag) if slot_tag is not None else None
+    ident, raw_profile = fragment["environment"], fragment["profile"]["name"]
+    root_profile = profile_slots.validate_root_profile(agent_config.root_profile_name(raw_profile))
+    profile = root_profile
+    home = agent_env.managed_home(csk_home, ident, root_profile, slot_tag=validated_slot_tag)
     if fragment["env"] != home_env(ident, home):
         raise ValueError("environment_fragment_home_invalid")
     if fragment.get("home") and fragment["home"] != {"transport": "flag", "path": str(home)}:
         raise ValueError("environment_fragment_home_invalid")
     cli_native = list(native_args or [])
-    settings = load_profile(csk_home, profile, ident)
+    settings = load_profile(csk_home, root_profile, ident)
     advertised = {k: fragment[k] for k in ("path_prepend", "command_root") if k in fragment}
     if (
         settings["pin"] != "sha256:" + fragment["profile"]["lock_sha256"]
@@ -2239,6 +2458,15 @@ def _build_launch_plan(
             permission_floor=perm_floor,
             profile_config_mode=profile_cfg_perm,
         )
+        slot_meta: profile_slots.SlotMetadata | None = None
+        if validated_slot_tag is not None:
+            slot_meta = profile_slots.read_slot_metadata(csk_home, root_profile, validated_slot_tag)
+            if slot_meta is not None:
+                profile_slots.validate_slot_auth_mode(
+                    slot_meta.slot_auth_mode,
+                    harness=ident,
+                    sandboxed_bypass=(mode == "sandboxed_bypass"),
+                )
         if mode == "sandboxed_bypass":
             raise ValueError("sandbox_required_for_bypass")
         if mode == "yolo" and machine_cfg.sandbox_required_for_bypass:
@@ -2308,9 +2536,11 @@ def _build_launch_plan(
         if isinstance(mcp_frag, dict):
             admitted_env.update(item for item in mcp_frag.get("env_names", ()) if isinstance(item, str))
         mac_claude = ident == "claude_code" and sys.platform == "darwin"
-        isolation = knobs.get("isolation", {}).get(profile, {}).get(
+        isolation = knobs.get("isolation", {}).get(root_profile, {}).get(
             ident, "isolated" if mac_claude else "shared"
         )
+        if slot_meta is not None and slot_meta.slot_auth_mode in {"none", "brokered_placeholder"}:
+            isolation = "isolated"
         raw_xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
         real_xdg_data_home = Path(raw_xdg_data) if raw_xdg_data else None
         env = _scrub_child_env(
@@ -2506,7 +2736,7 @@ def _build_launch_plan(
         mapped_providers_out: dict[str, dict[str, Any]] = {}
         symbolic_gateway: dict[str, Any] | None = None
 
-        state_dir = agent_env._state(csk_home, profile, ident)
+        state_dir = agent_env._state(csk_home, root_profile, ident, slot_tag=validated_slot_tag)
         if gateway_policy_active:
             assert resolved_route.gateway is not None
             route_no_proxy = tuple(resolved_route.internal_no_proxy_suffixes)
@@ -2651,6 +2881,7 @@ def _build_launch_plan(
             backend=effective_backend,
             symbolic_local_model=symbolic_local_model,
             chain_digest_sha256=computed_chain_digest,
+            slot_tag=validated_slot_tag,
         )
     except BaseException:
         if local_session_cleanup:
@@ -2696,6 +2927,7 @@ def plan(
     opencode_version_probe: Callable[[str], str | None] | None = None,
     codex_help_probe: Callable[[str], str] | None = None,
     claude_version_probe: Callable[[str], str | None] | None = None,
+    slot_tag: str | None = None,
 ) -> PlannedLaunch:
     """Offline symbolic planning (default ``offline=True``: zero sockets, network, tokens, or spawns)."""
     return _build_launch_plan(
@@ -2734,6 +2966,7 @@ def plan(
         opencode_version_probe=opencode_version_probe,
         codex_help_probe=codex_help_probe,
         claude_version_probe=claude_version_probe,
+        slot_tag=slot_tag,
     )
 
 
@@ -2775,6 +3008,7 @@ def launch_plan(
     opencode_version_probe: Callable[[str], str | None] | None = None,
     codex_help_probe: Callable[[str], str] | None = None,
     claude_version_probe: Callable[[str], str | None] | None = None,
+    slot_tag: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Realize live ``(argv, env)``; fails closed ``gateway_session_required`` if active gateway has no session."""
     planned = _build_launch_plan(
@@ -2814,6 +3048,7 @@ def launch_plan(
         opencode_version_probe=opencode_version_probe,
         codex_help_probe=codex_help_probe,
         claude_version_probe=claude_version_probe,
+        slot_tag=slot_tag,
     )
     if cleanup_callbacks is not None and planned.cleanup_callbacks:
         cleanup_callbacks.extend(planned.cleanup_callbacks)
@@ -3530,7 +3765,11 @@ def _run_supervised_foreground(
             _run_cleanup_callbacks(cleanup_callbacks)
 
 
-def run(args: argparse.Namespace) -> int:
+def run(
+    args: argparse.Namespace,
+    *,
+    busy_home_prompt: BusyHomePromptCallback | None = None,
+) -> int:
     harness_arg = getattr(args, "harness", None)
     target_arg = getattr(args, "target", None)
     cli_gateway = _validate_cli_gateway_arg(getattr(args, "gateway", None))
@@ -3540,6 +3779,12 @@ def run(args: argparse.Namespace) -> int:
             "network_route_conflict",
             "cannot combine --gateway and --backend",
         )
+
+    parsed_profile_arg, slot_tag = _parse_run_profile_and_slot(
+        getattr(args, "profile", None),
+        getattr(args, "slot", None),
+    )
+    args.profile = parsed_profile_arg
 
     explicit_env_id: str | None = None
     if harness_arg is not None:
@@ -3612,6 +3857,11 @@ def run(args: argparse.Namespace) -> int:
         env_id=env_id,
         station_record=(station[1] if station else None),
     )
+    if effective_profile is not None and "@" in effective_profile:
+        effective_profile, slot_tag = profile_slots.parse_profile_ref(
+            effective_profile,
+            explicit_slot=slot_tag,
+        )
     profile_settings: dict[str, Any] = {}
     if effective_profile and is_valid_identifier(effective_profile):
         with contextlib.suppress(ProfileError):
@@ -3690,11 +3940,25 @@ def run(args: argparse.Namespace) -> int:
     if args.check:
         # Strictly offline read-only validation: ZERO sockets, ZERO network calls,
         # ZERO tokens/secrets, ZERO harness spawns, and ZERO file repairs/writes.
+        if slot_tag is not None:
+            check_root = effective_profile or str(load_profile(root, None, env_id)["name"])
+            if not profile_slots.slot_exists(root, check_root, slot_tag) and not machine_cfg.allow_slot_cloning:
+                raise profile_slots.ProfileSlotError(
+                    "policy_widening_forbidden",
+                    "slot cloning is disabled by policy (environments.allow_slot_cloning=false)",
+                    reason_code="slot_cloning_disabled",
+                )
         fragment = agent_env.resolve_environment(
-            root, env_id, effective_profile, repair=False, record_lapse=False, cwd=launch_cwd
+            root,
+            env_id,
+            effective_profile,
+            repair=False,
+            record_lapse=False,
+            cwd=launch_cwd,
+            slot_tag=slot_tag,
         )
         profile = fragment["profile"]["name"]
-        with agent_env._lease_fd(root, env_id, profile, create=False, exclusive=False):
+        with agent_env._lease_fd(root, env_id, profile, create=False, exclusive=False, slot_tag=slot_tag):
             pass
         planned = plan(
             root,
@@ -3718,6 +3982,7 @@ def run(args: argparse.Namespace) -> int:
             backend=cli_backend,
             profile_gateway=profile_gateway,
             cwd=effective_cwd,
+            slot_tag=slot_tag,
         )
         checked = agent_models.check_catalogue(
             env_id,
@@ -3735,6 +4000,8 @@ def run(args: argparse.Namespace) -> int:
             "cwd": str(effective_cwd),
             "route": "local" if planned.backend is not None else planned.route.route,
         }
+        if slot_tag is not None:
+            payload["slot_tag"] = slot_tag
         if planned.backend is not None:
             payload["backend"] = planned.backend
             payload["containment"] = local_models.TIER1_CONTAINMENT_LABEL
@@ -3752,20 +4019,23 @@ def run(args: argparse.Namespace) -> int:
             print(json.dumps(payload, sort_keys=True))
         else:
             extra_part = f" backend={terminal_text(planned.backend)}" if planned.backend else ""
+            slot_part = f" slot={terminal_text(slot_tag)}" if slot_tag else ""
             print(
                 f"ok: harness={payload['harness']} ({payload['environment']}) "
-                f"profile={terminal_text(profile)} cwd={terminal_text(payload['cwd'])}{extra_part}"
+                f"profile={terminal_text(profile)}{slot_part} cwd={terminal_text(payload['cwd'])}{extra_part}"
             )
         return 0
 
     captured_proxy = gateway_config.capture_host_proxy_url(os.environ)
-    fragment = agent_env.resolve_environment(root, env_id, effective_profile, repair=True, cwd=launch_cwd)
-    profile = fragment["profile"]["name"]
-    if effective_backend is None and profile != effective_profile:
-        resolved_profile_settings = load_profile(root, profile, env_id)
+
+    def _refresh_route_for_profile(target_profile: str) -> None:
+        nonlocal profile_gateway, profile_gateway_mode, effective_route, active_gateway
+        if effective_backend is not None:
+            return
+        resolved_profile_settings = load_profile(root, target_profile, env_id)
         profile_gateway, profile_gateway_mode = _derive_profile_gateway_binding(
             machine_cfg,
-            profile,
+            target_profile,
             resolved_profile_settings,
         )
         effective_route = _resolve_effective_network_route(
@@ -3777,13 +4047,118 @@ def run(args: argparse.Namespace) -> int:
         )
         _enforce_required_profile_gateway(
             effective_route,
-            profile_name=profile,
+            profile_name=target_profile,
             gateway_mode=profile_gateway_mode,
             offline=False,
         )
         active_gateway = effective_route.route in {"gateway", "proxy"}
-    with agent_env.home_lease(root, env_id, profile) as lease:
-        if agent_env.resolve_environment(root, env_id, profile, cwd=launch_cwd) != fragment:
+
+    if slot_tag is not None:
+        loaded_root = load_profile(root, effective_profile, env_id)
+        resolved_root = str(loaded_root["name"])
+        if resolved_root != effective_profile:
+            effective_profile = resolved_root
+            _refresh_route_for_profile(resolved_root)
+        _ensure_slot_ready_for_run(
+            root,
+            resolved_root,
+            slot_tag,
+            env_id=env_id,
+            machine_cfg=machine_cfg,
+            route=effective_route,
+            effective_backend=effective_backend,
+            requested_permissions=args.permissions,
+        )
+
+    with contextlib.ExitStack() as lease_stack:
+        try:
+            fragment = agent_env.resolve_environment(
+                root, env_id, effective_profile, repair=True, cwd=launch_cwd, slot_tag=slot_tag
+            )
+            profile = str(fragment["profile"]["name"])
+            if profile != effective_profile:
+                _refresh_route_for_profile(profile)
+            lease = lease_stack.enter_context(
+                agent_env.home_lease(root, env_id, profile, slot_tag=slot_tag)
+            )
+        except Exception as exc:
+            if not _is_home_leased_error(exc):
+                raise
+            busy_profile = effective_profile or str(load_profile(root, None, env_id)["name"])
+            if busy_profile != effective_profile:
+                _refresh_route_for_profile(busy_profile)
+            if slot_tag is not None:
+                raise profile_slots.ProfileSlotError(
+                    "lease_conflict",
+                    f"slot {busy_profile}@{slot_tag} ({env_id}) is already leased (reason_code=home_busy)",
+                    reason_code="home_busy",
+                ) from exc
+            if not _can_prompt_busy_home(
+                args,
+                allow_slot_cloning=bool(machine_cfg.allow_slot_cloning),
+                station=bool(station_arg),
+            ):
+                raise profile_slots.ProfileSlotError(
+                    "lease_conflict",
+                    f"managed home for profile {busy_profile!r} ({env_id}) is already leased (reason_code=home_busy)",
+                    reason_code="home_busy",
+                ) from exc
+            prompt_fn = busy_home_prompt or _BUSY_HOME_PROMPT_CALLBACK or _prompt_busy_home
+            decision = prompt_fn(busy_profile, env_id)
+            if decision.action == "abort":
+                raise profile_slots.ProfileSlotError(
+                    "lease_conflict",
+                    f"launch aborted because managed home for profile {busy_profile!r} ({env_id}) "
+                    "is already leased (reason_code=home_busy)",
+                    reason_code="home_busy",
+                ) from exc
+            if decision.action == "named_slot":
+                chosen_tag = profile_slots.validate_slot_tag(decision.slot_tag or "")
+                chosen_ephemeral = False
+            elif decision.action == "ephemeral_slot":
+                chosen_tag = (
+                    profile_slots.validate_slot_tag(decision.slot_tag)
+                    if decision.slot_tag
+                    else profile_slots.generate_ephemeral_slot_tag()
+                )
+                chosen_ephemeral = True
+            else:
+                raise profile_slots.ProfileSlotError(
+                    "lease_conflict",
+                    f"launch aborted because managed home for profile {busy_profile!r} ({env_id}) "
+                    "is already leased (reason_code=home_busy)",
+                    reason_code="home_busy",
+                ) from exc
+            _ensure_slot_ready_for_run(
+                root,
+                busy_profile,
+                chosen_tag,
+                env_id=env_id,
+                machine_cfg=machine_cfg,
+                route=effective_route,
+                effective_backend=effective_backend,
+                requested_permissions=args.permissions,
+                ephemeral=chosen_ephemeral,
+            )
+            slot_tag = chosen_tag
+            try:
+                fragment = agent_env.resolve_environment(
+                    root, env_id, busy_profile, repair=True, cwd=launch_cwd, slot_tag=slot_tag
+                )
+                profile = str(fragment["profile"]["name"])
+                lease = lease_stack.enter_context(
+                    agent_env.home_lease(root, env_id, profile, slot_tag=slot_tag)
+                )
+            except Exception as slot_exc:
+                if _is_home_leased_error(slot_exc):
+                    raise profile_slots.ProfileSlotError(
+                        "lease_conflict",
+                        f"slot {busy_profile}@{slot_tag} ({env_id}) is already leased (reason_code=home_busy)",
+                        reason_code="home_busy",
+                    ) from slot_exc
+                raise
+
+        if agent_env.resolve_environment(root, env_id, profile, cwd=launch_cwd, slot_tag=slot_tag) != fragment:
             raise ValueError("environment_generation_changed")
 
         planned_chain_digest: str | None = None
@@ -3840,7 +4215,7 @@ def run(args: argparse.Namespace) -> int:
                 "session_id": "sess-" + uuid.uuid4().hex,
                 "launch_id": launch_id,
                 "profile": profile,
-                "slot_tag": None,
+                "slot_tag": slot_tag,
                 "harness": env_id,
             }
             if gateway_pool.is_shared_pool_hops(live_hops):
@@ -3920,11 +4295,11 @@ def run(args: argparse.Namespace) -> int:
                     profile_gateway=profile_gateway,
                     cleanup_callbacks=cleanup_callbacks,
                     cwd=effective_cwd,
+                    slot_tag=slot_tag,
                 )
                 if os.name == "posix":
                     from . import agent_native
                     from .agent_env_trust import record_launch
-                    from .agent_process_lease import bind_process
 
                     os.set_inheritable(lease, True)
                     binding: contextlib.AbstractContextManager[int | None] = (
@@ -3941,7 +4316,13 @@ def run(args: argparse.Namespace) -> int:
                             cwd=effective_cwd,
                             pass_fds=pass_fds,
                             posture=machine_cfg.security_posture,
-                            on_spawn=lambda child_pid: bind_process(root, fragment, child_pid, "csk-run"),
+                            on_spawn=lambda child_pid: _bind_process_for_slot(
+                                root,
+                                fragment,
+                                child_pid,
+                                "csk-run",
+                                slot_tag=slot_tag,
+                            ),
                             cleanup_callbacks=cleanup_callbacks,
                         )
                 return _run_supervised_foreground(
@@ -3971,7 +4352,14 @@ def register_run(subparsers: Any) -> None:
         choices=sorted(HARNESS_ALIASES),
         help="Target agent harness (claude, codex, antigravity, opencode, pi, muse)",
     )
-    parser.add_argument("--profile", help="Installed profile name")
+    parser.add_argument("--profile", help="Installed profile name (supports <root>@<slot> syntax)")
+    parser.add_argument(
+        "--slot",
+        dest="slot",
+        default=None,
+        metavar="TAG",
+        help="SafeName profile slot tag for concurrent isolated homes",
+    )
     parser.add_argument("--cwd", help="Working directory for the launched harness")
     route_group = parser.add_mutually_exclusive_group()
     route_group.add_argument(

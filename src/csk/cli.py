@@ -1710,11 +1710,16 @@ def _dispatch(args: argparse.Namespace) -> int:
                 payload["dry_run"] = True
                 print(json.dumps(payload, sort_keys=True))
             else:
+                slots_suffix = (
+                    f", {terminal_text(stats.ephemeral_slots_pruned)} ephemeral slot(s)"
+                    if stats.ephemeral_slots_pruned
+                    else ""
+                )
                 print(
                     f"gc (dry-run): would remove {terminal_text(stats.runtime_removed)} runtime dir(s), "
                     f"{terminal_text(stats.snapshots_removed)} snapshot(s), "
                     f"{terminal_text(stats.builds_removed)} build(s), "
-                    f"would prune {terminal_text(stats.consumers_pruned)} consumer(s)"
+                    f"would prune {terminal_text(stats.consumers_pruned)} consumer(s){slots_suffix}"
                 )
                 for warning in stats.warnings:
                     print(f"gc: warning: {terminal_text(warning)}", file=sys.stderr)
@@ -1736,11 +1741,16 @@ def _dispatch(args: argparse.Namespace) -> int:
             payload["dry_run"] = False
             print(json.dumps(payload, sort_keys=True))
         else:
+            slots_suffix = (
+                f", {terminal_text(stats.ephemeral_slots_pruned)} ephemeral slot(s)"
+                if stats.ephemeral_slots_pruned
+                else ""
+            )
             print(
                 f"gc: removed {terminal_text(stats.runtime_removed)} runtime dir(s), "
                 f"{terminal_text(stats.snapshots_removed)} snapshot(s), "
                 f"{terminal_text(stats.builds_removed)} build(s), "
-                f"pruned {terminal_text(stats.consumers_pruned)} consumer(s)"
+                f"pruned {terminal_text(stats.consumers_pruned)} consumer(s){slots_suffix}"
             )
             for warning in stats.warnings:
                 print(f"gc: warning: {terminal_text(warning)}", file=sys.stderr)

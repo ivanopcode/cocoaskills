@@ -391,6 +391,27 @@ def _v0250_cli_operation(cmd, tmp_path, monkeypatch, capsys, field, value):
         assert terminal_document(combined) == combined
         assert "\nremediation: FORGED" not in combined
         return code in (0, 2, 3)
+    if cmd[0] == "profile" and cmd[1] in {"fork", "slots", "prune-slots"}:
+        op = cmd[1]
+        if op == "fork":
+            argv = ["profile", "fork", value, "--tag", "w1"]
+        else:
+            argv = ["profile", op, value]
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert terminal_document(combined) == combined
+        assert "\nremediation: FORGED" not in combined
+        assert not (home / "config.json").exists()
+        if op == "fork":
+            # Also exercise untrusted --tag escaping without mutating disk.
+            tag_code = cli.main(["profile", "fork", "dev", "--tag", value])
+            tag_cap = capsys.readouterr()
+            tag_combined = tag_cap.out + tag_cap.err
+            assert terminal_document(tag_combined) == tag_combined
+            assert "\nremediation: FORGED" not in tag_combined
+            assert tag_code in (2, 3)
+        return code in (2, 3)
     if cmd[:3] == ("env", "config", "validate") and len(cmd) == 4:
         schema = cmd[3]
         version = {"manager-config-v11": 11, "system-config-v4": 4}.get(schema)
@@ -434,6 +455,7 @@ _V0250_COMMANDS = {
     **{("catalog", op): (_partial(_v0250_cli_operation, ("catalog", op)), ("catalog",)) for op in ("add", "list", "remove", "show", "update")},
     **{("local-model", op): (_partial(_v0250_cli_operation, ("local-model", op)), ("local-model",)) for op in ("add", "install", "list", "recommend", "remove", "search", "show", "start", "status", "stop")},
     ("skill", "add"): (_partial(_v0250_cli_operation, ("skill", "add")), ("skill",)),
+    **{("profile", op): (_partial(_v0250_cli_operation, ("profile", op)), ("profile",)) for op in ("fork", "slots", "prune-slots")},
 }
 
 OPERATIONAL_COVERAGE = {

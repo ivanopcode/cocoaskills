@@ -16,6 +16,7 @@ from . import (
     consumers,
     install_marker,
     locking,
+    profile_slots,
     protocol_json,
     published_trees,
     snapshot,
@@ -69,6 +70,7 @@ class GcStats:
     # An entry gc tried to inspect or remove raised an error. Retention by
     # documented policy (uncertain references or boundaries) is only a warning.
     cleanup_failed: bool = False
+    ephemeral_slots_pruned: int = 0
 
 
 @dataclass
@@ -409,6 +411,13 @@ def collect_runtime_dry_run(
         stats.warnings.append(
             f"external build cache retained because collection could not prove its boundary: {exc}"
         )
+    try:
+        pruned_slots = profile_slots.prune_idle_ephemeral_slots(csk_home, dry_run=True)
+        stats.ephemeral_slots_pruned = len(pruned_slots)
+    except (profile_slots.ProfileSlotError, OSError, ValueError) as exc:
+        stats.warnings.append(
+            f"ephemeral profile slots retained because collection could not prove their boundary: {exc}"
+        )
     stats.cleanup_failed = bool(failures)
     return stats
 
@@ -502,6 +511,13 @@ def _collect_locked(
     except (ExternalBuildError, OSError, ValueError) as exc:
         stats.warnings.append(
             f"external build cache retained because collection could not prove its boundary: {exc}"
+        )
+    try:
+        pruned_slots = profile_slots.prune_idle_ephemeral_slots(csk_home, dry_run=False)
+        stats.ephemeral_slots_pruned = len(pruned_slots)
+    except (profile_slots.ProfileSlotError, OSError, ValueError) as exc:
+        stats.warnings.append(
+            f"ephemeral profile slots retained because collection could not prove their boundary: {exc}"
         )
     stats.cleanup_failed = bool(failures)
     return stats
