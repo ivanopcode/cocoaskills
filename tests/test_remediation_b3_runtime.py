@@ -24,6 +24,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 import pytest
 
+from process_state_support import exited_unreaped_or_gone
+
 from csk import (
     agent_env,
     agent_login,
@@ -884,25 +886,51 @@ def test_fix13_live_session_codex_app_server_custom_only_propagates_selected_pro
 # ---------------------------------------------------------------------------
 
 
+_HAS_PROCESS_STATE_PROBE = sys.platform.startswith("linux") or sys.platform == "darwin"
+
+
+def _wait_for_child_exit_without_reaping(pid: int, timeout: float) -> bool:
+    """Poll until child ``pid`` has exited, leaving it unreaped for its ``Popen``.
+
+    Returns False if the child is still running at the deadline.
+    """
+    deadline = time.monotonic() + timeout
+    while not exited_unreaped_or_gone(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+@pytest.mark.skipif(not _HAS_PROCESS_STATE_PROBE, reason="process state probe exists for Linux and macOS only")
+def test_fix14_child_exit_wait_neither_returns_early_nor_reaps() -> None:
+    # Claim: the exit wait that stages the fast-exit race below reports a running child as
+    # running at its deadline, and reports an exited child without reaping it, so Popen still
+    # collects the child's own exit status.
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert _wait_for_child_exit_without_reaping(live.pid, 0.2) is False
+        assert live.poll() is None
+    finally:
+        live.kill()
+        live.wait()
+
+    exited = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(23)"])
+    assert _wait_for_child_exit_without_reaping(exited.pid, 60.0) is True
+    assert exited.wait(timeout=10) == 23
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX foreground supervision required")
+@pytest.mark.skipif(not _HAS_PROCESS_STATE_PROBE, reason="process state probe exists for Linux and macOS only")
 def test_fix14_fast_exit_zombie_bind_process_returns_clean_exit_code() -> None:
-    # Fast-exiting child: simulate bind_process seeing exited/zombie child and raising environment_lease_release_unconfirmed.
+    # Claim: when bind_process reports environment_lease_release_unconfirmed for a child that has
+    # already exited, the supervisor returns the child's own exit status (17, then 0); a live child
+    # with that error, or an exited child with a different error, still raises.
+    # The race is staged by waiting for the child's actual exit, not for a fixed delay: a loaded
+    # macOS runner once needed more than 50 ms to run `python -c pass`, and the child was still
+    # alive when the error was raised.
     def _race_on_spawn(pid: int) -> None:
-        # Wait briefly so the child enters zombie/exited state before raising.
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if sys.platform == "linux":
-                stat_path = Path("/proc") / str(pid) / "stat"
-                if not stat_path.exists():
-                    break
-                raw = stat_path.read_bytes()
-                tail = raw.rpartition(b")")[2].split()
-                if tail and tail[0] in (b"Z", b"X", b"x"):
-                    break
-            else:
-                time.sleep(0.05)
-                break
-            time.sleep(0.005)
+        assert _wait_for_child_exit_without_reaping(pid, 60.0), "child did not exit"
         raise ValueError("environment_lease_release_unconfirmed")
 
     rc17 = agent_run._run_supervised_foreground(
@@ -932,7 +960,7 @@ def test_fix14_fast_exit_zombie_bind_process_returns_clean_exit_code() -> None:
 
     # Negative control 2: exited child where on_spawn raises a DIFFERENT error MUST NOT swallow it!
     def _different_err_after_exit(pid: int) -> None:
-        time.sleep(0.1)
+        assert _wait_for_child_exit_without_reaping(pid, 60.0), "child did not exit"
         raise ValueError("environment_home_leased")
 
     with pytest.raises(ValueError, match=r"^environment_home_leased$"):
@@ -942,6 +970,70 @@ def test_fix14_fast_exit_zombie_bind_process_returns_clean_exit_code() -> None:
             on_spawn=_different_err_after_exit,
             use_pdeathsig=False,
         )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX foreground supervision required")
+def test_fix14_child_finishing_after_unconfirmed_release_returns_its_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Claim: when bind_process reports environment_lease_release_unconfirmed while the child
+    # is still running, a child that exits within the grace returns its own exit status (on
+    # macOS libproc stops identifying a child inside exit before it can be waited for), and a
+    # child still running when the grace ends is stopped and the refusal stands.
+    # Limit: the child here finishes 0.3 s after the refusal instead of being caught inside
+    # exit; the grace is raised to 60 s so a loaded runner cannot outlast it.
+    assert agent_process_lease.EXIT_IN_PROGRESS_GRACE_SECONDS >= 1.0
+
+    def _refuse(_pid: int) -> None:
+        raise ValueError("environment_lease_release_unconfirmed")
+
+    monkeypatch.setattr(agent_process_lease, "EXIT_IN_PROGRESS_GRACE_SECONDS", 60.0)
+    rc = agent_run._run_supervised_foreground(
+        [sys.executable, "-c", "import sys, time; time.sleep(0.3); sys.exit(17)"],
+        os.environ,
+        on_spawn=_refuse,
+        use_pdeathsig=False,
+    )
+    assert rc == 17
+
+    monkeypatch.setattr(agent_process_lease, "EXIT_IN_PROGRESS_GRACE_SECONDS", 0.3)
+    spawned: list[int] = []
+
+    def _record_and_refuse(pid: int) -> None:
+        spawned.append(pid)
+        raise ValueError("environment_lease_release_unconfirmed")
+
+    with pytest.raises(ValueError, match=r"^environment_lease_release_unconfirmed$"):
+        agent_run._run_supervised_foreground(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            os.environ,
+            on_spawn=_record_and_refuse,
+            use_pdeathsig=False,
+        )
+    with pytest.raises(ProcessLookupError):
+        os.kill(spawned[0], 0)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="libproc exit window is macOS-specific")
+def test_fix14_macos_child_inside_exit_returns_its_exit_code() -> None:
+    # Claim: on macOS, when the real incarnation probe stops identifying a child that is inside
+    # exit and bind_process refuses with environment_lease_release_unconfirmed, the supervisor
+    # returns the child's own exit status.
+    # Limit: before the fix the single poll() saw such a child still running in 198 of 200 local
+    # runs of this staging, so the old supervisor failed here almost always, not always.
+    def _refuse_once_unidentifiable(pid: int) -> None:
+        deadline = time.monotonic() + 60.0
+        while agent_process_lease.incarnation(pid) is not None:
+            assert time.monotonic() < deadline, "child never became unidentifiable"
+        raise ValueError("environment_lease_release_unconfirmed")
+
+    rc = agent_run._run_supervised_foreground(
+        [sys.executable, "-c", "import sys; sys.exit(17)"],
+        os.environ,
+        on_spawn=_refuse_once_unidentifiable,
+        use_pdeathsig=False,
+    )
+    assert rc == 17
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux /proc/<pid>/stat zombie test")

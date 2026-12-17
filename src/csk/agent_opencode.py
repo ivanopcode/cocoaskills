@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 from . import gateway_sidecar, protocol_json
 from .agent_run import launch_plan
+from .process_groups import signal_group
 from .station_runtime import (
     NoStart,
     StationGatewayLease,
@@ -39,6 +40,7 @@ class OpenCodeServer:
         lease_fd: int,
         *,
         gateway_session: gateway_sidecar.GatewaySession | None = None,
+        expected_chain_digest: str | None = None,
         auto_acquire_gateway: bool = False,
     ):
         require(rec["agent"]["env_id"] == "opencode", "station_runtime_mismatch")
@@ -48,15 +50,29 @@ class OpenCodeServer:
         self.observer = Observer()
         self.project = rec["project"]
         self.gateway_session: gateway_sidecar.GatewaySession | None = gateway_session
+        self._expected_chain_digest: str | None = expected_chain_digest
         self._gateway_lease: StationGatewayLease | None = None
         self._cleanup_callbacks: list[Callable[[], None]] = []
         selection: dict[str, Any] = {}
         try:
             if auto_acquire_gateway and self.gateway_session is None:
-                self._gateway_lease = StationGatewayLease.acquire(path.parent.parent, rec)
+                self._gateway_lease = StationGatewayLease.acquire(
+                    path.parent.parent,
+                    rec,
+                    expected_chain_digest=self._expected_chain_digest,
+                )
                 if self._gateway_lease is not None:
                     self.gateway_session = self._gateway_lease.session
             station_project_id = resolve_station_project_id(path.parent.parent, rec)
+            from .station_runtime import _load_station_machine_config, _resolve_station_profile_and_slot
+
+            _oc_cfg = _load_station_machine_config(path.parent.parent)
+            _, resolved_slot_tag = _resolve_station_profile_and_slot(
+                rec,
+                machine_cfg=_oc_cfg,
+                project_id=station_project_id,
+                env_id="opencode",
+            )
             cmd, self.env = launch_plan(
                 path.parent.parent,
                 frag,
@@ -69,8 +85,14 @@ class OpenCodeServer:
                 native_args=[],
                 protocol_selection=selection,
                 gateway_session=self.gateway_session,
+                expected_chain_digest=(
+                    self._expected_chain_digest
+                    if self._expected_chain_digest is not None
+                    else (self._gateway_lease.chain_digest_sha256 if self._gateway_lease is not None else None)
+                ),
                 cleanup_callbacks=self._cleanup_callbacks,
                 cwd=Path(self.project),
+                slot_tag=resolved_slot_tag,
             )
             self.cmd = [cmd[0], "serve", "--hostname", "127.0.0.1", "--port", "0"]
             self.model: dict[str, str] | None = None
@@ -260,17 +282,13 @@ class OpenCodeServer:
                 for sig in sigs:
                     if proc.poll() is not None:
                         break
-                    try:
-                        os.killpg(proc.pid, sig)
-                    except ProcessLookupError:
+                    if not signal_group(proc.pid, sig, proc):
                         break
                     try:
                         proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
                         continue
-                    try:
-                        os.killpg(proc.pid, 0)
-                    except ProcessLookupError:
+                    if not signal_group(proc.pid, 0, proc):
                         break
             else:
                 if proc.poll() is None:
@@ -291,9 +309,7 @@ class OpenCodeServer:
             if proc.stdout:
                 proc.stdout.close()
             if sys.platform != "win32" and hasattr(os, "killpg"):
-                try:
-                    os.killpg(proc.pid, 0)
-                except ProcessLookupError:
+                if not signal_group(proc.pid, 0, proc):
                     return proc.returncode is not None
                 return False
             return proc.returncode is not None
@@ -312,6 +328,7 @@ def open_runtime(
     lease_fd: int,
     *,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
+    expected_chain_digest: str | None = None,
     auto_acquire_gateway: bool = False,
 ) -> OpenCodeServer:
     return OpenCodeServer(
@@ -320,5 +337,6 @@ def open_runtime(
         path,
         lease_fd,
         gateway_session=gateway_session,
+        expected_chain_digest=expected_chain_digest,
         auto_acquire_gateway=auto_acquire_gateway,
     )

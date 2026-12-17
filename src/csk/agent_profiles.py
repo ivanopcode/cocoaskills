@@ -346,7 +346,7 @@ def project_verified(csk_home: Path, cfg: config.GlobalConfig, policy: dict[str,
         result["gateway_mode"] = meta.get("gateway_mode", "required")
     if "recommended_launch_params" in root.manifest:
         result["recommended_launch_params"] = root.manifest["recommended_launch_params"]
-    bound_gateway = meta.get("gateway") or cfg.network.gateway_bindings.get(name)
+    bound_gateway = meta.get("gateway") or agent_config.lookup_profile_map(cfg.network.gateway_bindings, name)
     if isinstance(bound_gateway, str) and bound_gateway:
         result["gateway"] = bound_gateway
     if "catalog" in meta:
@@ -615,11 +615,17 @@ def _plan_config_network_edits(
         bindings = network.setdefault("gateway_bindings", {})
         if not isinstance(bindings, dict):
             raise ProfileError("network_config_invalid", "config.json#network.gateway_bindings must be an object")
+        folded_prof = prof_name.casefold()
+        matching_keys = [k for k in list(bindings) if isinstance(k, str) and k.casefold() == folded_prof]
         if bound_gw is None:
-            bindings.pop(prof_name, None)
+            for mk in matching_keys:
+                bindings.pop(mk, None)
             if not bindings:
                 network.pop("gateway_bindings", None)
         else:
+            for mk in matching_keys:
+                if mk != prof_name:
+                    bindings.pop(mk, None)
             bindings[prof_name] = bound_gw
     if not network:
         document.pop("network", None)
@@ -882,7 +888,7 @@ def _check_update_live_gateway_policy(
         if compatible:
             catalog._assert_profile_origins_allowed(locked_gw, allowed_origins, context=f"gateway.{locked_gw.id}")
         return
-    bound_gw_id = old_reg.get("gateway") or cfg.network.gateway_bindings.get(profile_name)
+    bound_gw_id = old_reg.get("gateway") or agent_config.lookup_profile_map(cfg.network.gateway_bindings, profile_name)
     if isinstance(bound_gw_id, str) and bound_gw_id in profiles_map:
         catalog._assert_profile_origins_allowed(
             profiles_map[bound_gw_id],
@@ -1105,7 +1111,7 @@ def _publish(
         before = load_profile(home, name, _reconciling=True)
         if old["source"] != source:
             raise ProfileError("profile_name_taken")
-        ensure_profile_idle(home, name)
+        ensure_profile_idle(home, name, locked=held)
         if updating:
             old_root_entry = next(
                 r for r in old["entries"] if r["kind"] == "context" and r["name"] == before["lock"]["root"]
@@ -1343,7 +1349,7 @@ def _import(home: Path, cfg: config.GlobalConfig, name: str, accept: bool) -> di
     except FileNotFoundError:
         with tempfile.TemporaryDirectory(dir=imports) as tmp:
             tree = Path(tmp) / "tree"
-            tree.mkdir()
+            tree.mkdir(mode=0o700)
             write_tree(tree, files, {"context"})
             os.rename(tree, source)
     return {"path": str(source)}
@@ -1631,7 +1637,7 @@ def _generation(home: Path, args: argparse.Namespace) -> int:
         if args.generation_action == "inspect":
             print(json.dumps(view["lock"], sort_keys=True))
             return 0
-        ensure_profile_idle(home, name)
+        ensure_profile_idle(home, name, locked=lock)
         if view.get("command_fragment"):
             from .agent_profiles_commands import verify
             verify(home, name, selected, view["command_fragment"], full=True)
@@ -1975,7 +1981,8 @@ def command(args: argparse.Namespace) -> int:
                 "slot_tag_invalid",
                 "--tag is required unless --ephemeral is set",
             )
-        profile_slots.validate_slot_auth_mode(auth_mode, harness=canonical_harness)
+        # Pre-lock syntax check before config is loaded; fork_slot re-validates with root_sb_enabled below.
+        profile_slots.validate_slot_auth_mode(auth_mode, harness=canonical_harness, tier2_sandbox=False)
         with ManagerHomeLock(home) as lock:
             from .transactions import TransactionEngine
             TransactionEngine(home).require_recovered(lock)
@@ -1986,9 +1993,24 @@ def command(args: argparse.Namespace) -> int:
                 raise ProfileError("profile_unknown", root_name) from exc
             _registration(regs, root_name)
             perm_map = cfg.environments.get("permissions", {})
-            root_perm = perm_map.get(root_name) if isinstance(perm_map, Mapping) else None
+            matched_perm = agent_config._lookup_profile_ci(perm_map, root_name) if isinstance(perm_map, Mapping) else None
+            root_perm = matched_perm[1] if matched_perm is not None else None
             perm_floor = agent_config.profile_permission_floor(root_name, cfg)
-            sandboxed_bypass = (root_perm == "sandboxed_bypass") or (perm_floor == "sandboxed_bypass")
+            sb_map = cfg.environments.get("sandbox", {})
+            matched_sb = agent_config._lookup_profile_ci(sb_map, root_name) if isinstance(sb_map, Mapping) else None
+            root_sb_enabled = bool(isinstance(matched_sb[1], Mapping) and matched_sb[1].get("enabled") is True) if matched_sb is not None else False
+            sandboxed_bypass = (
+                root_perm == "sandboxed_bypass"
+                or perm_floor == "sandboxed_bypass"
+                or (root_sb_enabled and root_perm == "yolo")
+            )
+            knobs = cfg.agent_policy()
+            raw_iso = knobs.get("isolation", {})
+            prof_iso_raw = agent_config.lookup_profile_map(raw_iso, root_name)
+            prof_iso = prof_iso_raw if isinstance(prof_iso_raw, Mapping) else {}
+            isolated_harnesses = frozenset(
+                h for h, v in prof_iso.items() if isinstance(h, str) and v == "isolated"
+            )
             info = profile_slots.fork_slot(
                 home,
                 root_name,
@@ -1999,6 +2021,8 @@ def command(args: argparse.Namespace) -> int:
                 harness=canonical_harness,
                 allow_slot_cloning=bool(cfg.allow_slot_cloning),
                 sandboxed_bypass=sandboxed_bypass,
+                isolated_harnesses=isolated_harnesses,
+                tier2_sandbox=root_sb_enabled,
             )
         if getattr(args, "json", False):
             print(json.dumps(info.to_dict(), sort_keys=True))
@@ -2035,6 +2059,7 @@ def command(args: argparse.Namespace) -> int:
                     all_idle=all_idle,
                     ephemeral_only=not all_idle,
                     dry_run=False,
+                    locked=lock,
                 )
         if getattr(args, "json", False):
             print(json.dumps(prune_result, sort_keys=True))
@@ -2047,7 +2072,9 @@ def command(args: argparse.Namespace) -> int:
             )
             for item in prune_result["pruned"]:
                 print(f"  {terminal_text(item['ref'])}")
-        return 0
+            for err in prune_result.get("errors", []):
+                print(f"error: {terminal_text(err)}", file=sys.stderr)
+        return 1 if prune_result.get("errors") else 0
     if op == "status":
         rows = _profile_status_rows(home, getattr(args, "name", None))
         if getattr(args, "json", False):
@@ -2138,9 +2165,10 @@ def command(args: argparse.Namespace) -> int:
             inherited = dict(os.environ)
             fds: tuple[int, ...] = ()
             if env_id:
-                resolve_environment(home, env_id, args.name, repair=True)
-                fds = (held.enter_context(home_lease(home, env_id, args.name)),)
-                inherited.update(resolve_environment(home, env_id, args.name)["env"])
+                with ManagerHomeLock(home) as held_lock:
+                    resolve_environment(home, env_id, args.name, repair=True, locked=held_lock)
+                    fds = (held.enter_context(home_lease(home, env_id, args.name, locked=held_lock)),)
+                    inherited.update(resolve_environment(home, env_id, args.name, locked=held_lock)["env"])
             with ManagerHomeLock(home):
                 from .agent_profiles_purge import command_lease
                 fds += (held.enter_context(command_lease(home,args.name)),)
@@ -2270,7 +2298,7 @@ def command(args: argparse.Namespace) -> int:
             from .agent_env import ensure_profile_idle
             if name == knobs.get("current_profile") or name in knobs.get("scoped_current", {}).values():
                 raise ProfileError("profile_in_use")
-            ensure_profile_idle(home, name)
+            ensure_profile_idle(home, name, locked=lock)
             root_name = (record(regs.parent/"locks"/r["lock"])["root"] if orphan else load_profile(home, name)["lock"]["root"])
             for other in _list(regs):
                 if other != name and any(row["overlay"] and row["name"] == root_name for row in load_profile(home, other)["members"]):
@@ -2283,11 +2311,12 @@ def command(args: argparse.Namespace) -> int:
             if name in overlay_map:
                 del overlay_map[name]
                 changes.update(agent_config.plan_knob("overlays", overlay_map))
-            if name in cfg.network.gateway_bindings:
+            matched_gw_bind = agent_config._lookup_profile_ci(cfg.network.gateway_bindings, name)
+            if matched_gw_bind is not None:
                 changes.update(
                     _plan_config_network_edits(
                         home,
-                        profile_gateway_binding=(name, None),
+                        profile_gateway_binding=(matched_gw_bind[0], None),
                         existing_changes=changes,
                     )
                 )

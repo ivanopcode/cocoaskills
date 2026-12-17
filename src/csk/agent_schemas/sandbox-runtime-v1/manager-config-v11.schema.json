@@ -101,6 +101,57 @@
     }
   },
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "security_posture": {
+            "const": "hardened"
+          }
+        },
+        "required": [
+          "security_posture"
+        ]
+      },
+      "then": {
+        "properties": {
+          "permissions": {
+            "properties": {
+              "allow_destructive_bypass_in_sandbox": {
+                "const": false
+              }
+            }
+          },
+          "environments": {
+            "properties": {
+              "sandbox": {
+                "additionalProperties": {
+                  "properties": {
+                    "allow_destructive_bypass_in_sandbox": {
+                      "const": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "projects": {
+            "additionalProperties": {
+              "properties": {
+                "sandbox": {
+                  "properties": {
+                    "allow_destructive_bypass_in_sandbox": {
+                      "const": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "custodyTier": {
       "enum": [
@@ -305,7 +356,7 @@
           "propertyNames": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 256
+            "maxLength": 128
           },
           "additionalProperties": {
             "type": "integer",
@@ -607,6 +658,12 @@
         },
         "extra_headers": {
           "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]{1,128}$"
+          },
           "additionalProperties": {
             "type": "string",
             "maxLength": 4096
@@ -626,6 +683,9 @@
         },
         "provider_upstream_map": {
           "type": "object",
+          "propertyNames": {
+            "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+          },
           "additionalProperties": {
             "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
           }
@@ -664,7 +724,106 @@
         "connect_relay": {
           "oneOf": [
             {
-              "type": "object"
+              "type": "object",
+              "required": [
+                "broker_url"
+              ],
+              "properties": {
+                "broker_url": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                "auth_username": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "zone_header": {
+                  "oneOf": [
+                    {
+                      "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "zone_value": {
+                  "oneOf": [
+                    {
+                      "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "require_zone_echo": {
+                  "oneOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "login_allowed_hosts": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "uniqueItems": true
+                },
+                "run_allowed_hosts": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "uniqueItems": true
+                },
+                "blocked_hosts": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "uniqueItems": true
+                },
+                "gui_connect_allowed_hosts": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "uniqueItems": true
+                },
+                "internal_no_proxy_suffixes": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "uniqueItems": true
+                },
+                "unlisted_hosts": {
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "upstream",
+                        "refuse"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "login_window_ttl_seconds": {
+                  "type": "integer",
+                  "minimum": 30,
+                  "maximum": 3600
+                }
+              },
+              "additionalProperties": false
             },
             {
               "type": "null"
@@ -674,7 +833,27 @@
         "health_probe": {
           "oneOf": [
             {
-              "type": "object"
+              "type": "object",
+              "required": [
+                "expected_zone"
+              ],
+              "properties": {
+                "path": {
+                  "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                },
+                "field": {
+                  "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                },
+                "expected_zone": {
+                  "$ref": "../v1/common.schema.json#/$defs/nonEmptyString"
+                },
+                "timeout_seconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 60
+                }
+              },
+              "additionalProperties": false
             },
             {
               "type": "null"
@@ -773,28 +952,30 @@
           },
           "then": {},
           "else": {
-            "properties": {
-              "url": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2048
-              },
-              "upstream_base_url": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2048
-              }
-            },
             "anyOf": [
               {
                 "required": [
                   "url"
-                ]
+                ],
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048
+                  }
+                }
               },
               {
                 "required": [
                   "upstream_base_url"
-                ]
+                ],
+                "properties": {
+                  "upstream_base_url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048
+                  }
+                }
               }
             ]
           }

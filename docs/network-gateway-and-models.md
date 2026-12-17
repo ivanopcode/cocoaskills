@@ -2,6 +2,8 @@
 
 CocoaSkills (`csk`) routes agent sessions through authenticated corporate gateways or verified local inference engines without modifying personal shell profiles or storing tokens on disk. This guide covers the runtime architecture, CLI commands, zero-touch corporate device-management policy, three end-to-end walkthroughs, managed Desktop GUI hosts, and offline verification.
 
+> **Russian User Guides ([`docs/guides/ru/`](guides/ru/README.md)):** Step-by-step Russian walkthroughs for `csk >= 0.26.0` cover [agent profiles](guides/ru/profiles.md), [skill registries](guides/ru/skill-registry.md), [profile registries](guides/ru/profile-registry.md), [network gateways](guides/ru/gateway.md), and [local models](guides/ru/local-models.md).
+
 ## Architecture overview
 
 When a session uses a managed network gateway, `csk` starts ephemeral loopback listeners owned by that session instead of running a persistent background daemon. No background process survives after the session ends unless you explicitly run a hosted station or a shared local model engine.

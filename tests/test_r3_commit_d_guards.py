@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+from process_state_support import exited_unreaped_or_gone
+
 from csk import (
     agent_config,
     agent_env,
@@ -963,13 +965,8 @@ def test_headless_fast_exit_kills_grandchild_and_drains_stdout_without_blocking(
     def _wait_child_exit_and_raise(root: Path, fragment: dict[str, Any], pid: int, *_a: Any, **_kw: Any) -> None:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            if pid_file.exists():
-                stat_path = Path("/proc") / str(pid) / "stat"
-                if not stat_path.exists():
-                    break
-                tail = stat_path.read_bytes().rpartition(b")")[2].split()
-                if tail and tail[0] in (b"Z", b"X", b"x"):
-                    break
+            if pid_file.exists() and exited_unreaped_or_gone(pid):
+                break
             time.sleep(0.01)
         raise ValueError("environment_lease_release_unconfirmed")
 

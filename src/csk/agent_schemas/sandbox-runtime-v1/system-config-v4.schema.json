@@ -58,8 +58,42 @@
             ]
           },
           {
-            "type": "string",
-            "pattern": "^environments\\.permissions\\.[a-z0-9][a-z0-9._-]{0,63}$"
+            "allOf": [
+              {
+                "type": "string",
+                "maxLength": 153,
+                "pattern": "^environments\\.permissions\\.[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$"
+              },
+              {
+                "not": {
+                  "pattern": "[\\r\\n]"
+                }
+              },
+              {
+                "not": {
+                  "pattern": "^environments\\.permissions\\.(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\.|$)"
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "type": "string",
+                "maxLength": 149,
+                "pattern": "^environments\\.sandbox\\.[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$"
+              },
+              {
+                "not": {
+                  "pattern": "[\\r\\n]"
+                }
+              },
+              {
+                "not": {
+                  "pattern": "^environments\\.sandbox\\.(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\.|$)"
+                }
+              }
+            ]
           }
         ]
       },
@@ -122,6 +156,44 @@
       "$ref": "manager-config-v11.schema.json#/$defs/sandboxPolicy"
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "security_posture"
+        ],
+        "properties": {
+          "security_posture": {
+            "const": "hardened"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "permissions": {
+            "properties": {
+              "allow_destructive_bypass_in_sandbox": {
+                "const": false
+              }
+            }
+          },
+          "environments": {
+            "properties": {
+              "sandbox": {
+                "additionalProperties": {
+                  "properties": {
+                    "allow_destructive_bypass_in_sandbox": {
+                      "const": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "additionalProperties": false,
   "$defs": {
     "environmentsV4": {

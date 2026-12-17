@@ -18,6 +18,7 @@ import re
 import socket
 import stat
 import sys
+import tempfile
 from typing import Any
 import urllib.parse
 
@@ -776,103 +777,103 @@ async def test_uds_listener_uds_upstream_override_and_host_enforcement(tmp_path:
         writer.write(conn.send(h11.EndOfMessage()))
         await writer.drain()
 
-    uds_dir = tmp_path / "run"
-    uds_dir.mkdir(mode=0o700)
-    uds_path = uds_dir / "hop1.sock"
+    with tempfile.TemporaryDirectory(prefix="csk-", dir="/tmp") as tmp_uds_dir:
+        os.chmod(tmp_uds_dir, 0o700)
+        uds_path = Path(tmp_uds_dir) / "hop1.sock"
 
-    async with _RawHTTPUpstream(upstream_handler) as upstream:
-        # Hop 1 listens on BOTH TCP loopback and 0700 UDS socket.
-        hop1_cfg = ReverseProxyConfig(
-            upstream_base_url=upstream.base_url,
-            provider_prefixes=("/v1",),
-            auth_mode="static_secret",
-            listen_uds_path=uds_path,
-        )
-        async with ReverseProxyServer(hop1_cfg, StaticTokenProvider("real-egress-secret-1")) as hop1:
-            assert hop1.uds_path == uds_path
-            assert stat.S_IMODE(uds_path.lstat().st_mode) == 0o700
-
-            # Direct UDS request with exact Host: localhost succeeds.
-            st_ok, _, body_ok = await _raw_uds_http(
-                uds_path,
-                (
-                    f"GET /v1/ping HTTP/1.1\r\n"
-                    f"Host: localhost\r\n"
-                    f"X-Csk-Cap: {hop1.capability}\r\n\r\n"
-                ).encode("ascii"),
+        async with _RawHTTPUpstream(upstream_handler) as upstream:
+            # Hop 1 listens on BOTH TCP loopback and 0700 UDS socket.
+            hop1_cfg = ReverseProxyConfig(
+                upstream_base_url=upstream.base_url,
+                provider_prefixes=("/v1",),
+                auth_mode="static_secret",
+                listen_uds_path=uds_path,
             )
-            assert st_ok == 200
-            assert b"real-egress-secret-1" not in body_ok
-            assert b"[REDACTED]" in body_ok
+            async with ReverseProxyServer(hop1_cfg, StaticTokenProvider("real-egress-secret-1")) as hop1:
+                assert hop1.uds_path == uds_path
+                assert stat.S_IMODE(uds_path.lstat().st_mode) == 0o700
 
-            # Direct UDS request with spoofed Host header is refused 403!
-            for bad_host in ("evil.example", f"127.0.0.1:{hop1.port}", "localhost:80"):
-                st_bad, _, body_bad = await _raw_uds_http(
+                # Direct UDS request with exact Host: localhost succeeds.
+                st_ok, _, body_ok = await _raw_uds_http(
                     uds_path,
                     (
                         f"GET /v1/ping HTTP/1.1\r\n"
-                        f"Host: {bad_host}\r\n"
+                        f"Host: localhost\r\n"
                         f"X-Csk-Cap: {hop1.capability}\r\n\r\n"
                     ).encode("ascii"),
                 )
-                assert st_bad == 403
-                assert json.loads(body_bad)["error"] == "gateway_host_mismatch"
+                assert st_ok == 200
+                assert b"real-egress-secret-1" not in body_ok
+                assert b"[REDACTED]" in body_ok
 
-            # Hop 0 forwards to Hop 1 exclusively via UpstreamOverride(transport="uds")!
-            hop0_cfg = ReverseProxyConfig(
-                upstream_base_url=None,
-                provider_prefixes=("/v1",),
-                auth_mode="none",
-                upstream_override=UpstreamOverride(
-                    transport="uds",
-                    endpoint=str(uds_path),
-                    host_header="localhost",
-                    cap_header_name="X-Csk-Cap",
-                    cap_secret=hop1.capability,
-                ),
-            )
-            async with ReverseProxyServer(
-                hop0_cfg, StaticTokenProvider("", allow_empty=True)
-            ) as hop0:
-                st_chain, _, body_chain = await _raw_tcp_http(
-                    hop0.port,
-                    (
-                        f"GET /v1/chain-uds HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{hop0.port}\r\n"
-                        f"X-Csk-Cap: {hop0.capability}\r\n\r\n"
-                    ).encode("ascii"),
+                # Direct UDS request with spoofed Host header is refused 403!
+                for bad_host in ("evil.example", f"127.0.0.1:{hop1.port}", "localhost:80"):
+                    st_bad, _, body_bad = await _raw_uds_http(
+                        uds_path,
+                        (
+                            f"GET /v1/ping HTTP/1.1\r\n"
+                            f"Host: {bad_host}\r\n"
+                            f"X-Csk-Cap: {hop1.capability}\r\n\r\n"
+                        ).encode("ascii"),
+                    )
+                    assert st_bad == 403
+                    assert json.loads(body_bad)["error"] == "gateway_host_mismatch"
+
+                # Hop 0 forwards to Hop 1 exclusively via UpstreamOverride(transport="uds")!
+                hop0_cfg = ReverseProxyConfig(
+                    upstream_base_url=None,
+                    provider_prefixes=("/v1",),
+                    auth_mode="none",
+                    upstream_override=UpstreamOverride(
+                        transport="uds",
+                        endpoint=str(uds_path),
+                        host_header="localhost",
+                        cap_header_name="X-Csk-Cap",
+                        cap_secret=hop1.capability,
+                    ),
                 )
-                assert st_chain == 200
-                assert b"real-egress-secret-1" not in body_chain
-                assert seen_upstream[-1]["x-gateway-token"] == "Bearer real-egress-secret-1"
+                async with ReverseProxyServer(
+                    hop0_cfg, StaticTokenProvider("", allow_empty=True)
+                ) as hop0:
+                    st_chain, _, body_chain = await _raw_tcp_http(
+                        hop0.port,
+                        (
+                            f"GET /v1/chain-uds HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{hop0.port}\r\n"
+                            f"X-Csk-Cap: {hop0.capability}\r\n\r\n"
+                        ).encode("ascii"),
+                    )
+                    assert st_chain == 200
+                    assert b"real-egress-secret-1" not in body_chain
+                    assert seen_upstream[-1]["x-gateway-token"] == "Bearer real-egress-secret-1"
 
-            # Loopback HTTP upstream_override also works cleanly (Windows/cross-platform chain path).
-            hop0_http_cfg = ReverseProxyConfig(
-                upstream_base_url=None,
-                provider_prefixes=("/v1",),
-                auth_mode="none",
-                upstream_override=UpstreamOverride(
-                    transport="loopback_http",
-                    endpoint=hop1.base_url,
-                    cap_header_name="X-Csk-Cap",
-                    cap_secret=hop1.capability,
-                ),
-            )
-            async with ReverseProxyServer(
-                hop0_http_cfg, StaticTokenProvider("", allow_empty=True)
-            ) as hop0_http:
-                st_http, _, _ = await _raw_tcp_http(
-                    hop0_http.port,
-                    (
-                        f"GET /v1/chain-http HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{hop0_http.port}\r\n"
-                        f"X-Csk-Cap: {hop0_http.capability}\r\n\r\n"
-                    ).encode("ascii"),
+                # Loopback HTTP upstream_override also works cleanly (Windows/cross-platform chain path).
+                hop0_http_cfg = ReverseProxyConfig(
+                    upstream_base_url=None,
+                    provider_prefixes=("/v1",),
+                    auth_mode="none",
+                    upstream_override=UpstreamOverride(
+                        transport="loopback_http",
+                        endpoint=hop1.base_url,
+                        cap_header_name="X-Csk-Cap",
+                        cap_secret=hop1.capability,
+                    ),
                 )
-                assert st_http == 200
+                async with ReverseProxyServer(
+                    hop0_http_cfg, StaticTokenProvider("", allow_empty=True)
+                ) as hop0_http:
+                    st_http, _, _ = await _raw_tcp_http(
+                        hop0_http.port,
+                        (
+                            f"GET /v1/chain-http HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{hop0_http.port}\r\n"
+                            f"X-Csk-Cap: {hop0_http.capability}\r\n\r\n"
+                        ).encode("ascii"),
+                    )
+                    assert st_http == 200
 
-        # UDS socket file is unlinked cleanly on stop().
-        assert not os.path.lexists(uds_path)
+            # UDS socket file is unlinked cleanly on stop().
+            assert not os.path.lexists(uds_path)
 
 
 @_async_test
@@ -1003,103 +1004,120 @@ async def test_multi_session_capability_table_isolated_session_revocation() -> N
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="SCM_RIGHTS FD channel is POSIX-only")
+@pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(socket, "AF_UNIX"),
+    reason="SCM_RIGHTS FD channel is POSIX-only",
+)
 @_async_test
 async def test_sidecar_acquire_zero_raw_caps_on_control_json_wire_and_scm_rights_delivery(
     tmp_path: Path,
 ) -> None:
     # Part A: Direct raw AF_UNIX socketpair wire capture verifying control-FD JSON has
     # ZERO plaintext proxy_cap, connect_cap, connect_url, or placeholders!
-    uds_path = tmp_path / "run" / "sidecar-p1.sock"
-    proxy_cfg = ReverseProxyConfig(
-        upstream_base_url="https://gateway.corp.example",
-        provider_prefixes=("/anthropic", "/openai"),
-        auth_mode="static_secret",
-        swap_mode="brokered_placeholder",
-        prefix_wire_headers=(("/anthropic", "x-api-key"), ("/openai", "authorization")),
-        listen_uds_path=uds_path,
-    )
-    connect_cfg = ConnectRelayConfig(
-        blocked_hosts=("blocked.corp.example",),
-        unlisted_hosts="refuse",
-    )
-
-    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv = GatewaySidecarServer()
-    loop_task = asyncio.create_task(gateway_sidecar._run_control_loop_socket(srv, child))
-    try:
-        parent.settimeout(5.0)
-        acquire_req = {
-            "op": "Acquire",
-            "idempotency_token": "idem-wire-capture-1",
-            "gateway_id": "corp-gw",
-            "holder_pid": os.getpid(),
-            "proxy_config": gateway_sidecar.serialize_proxy_config(proxy_cfg),
-            "connect_config": gateway_sidecar.serialize_connect_config(connect_cfg),
-            "static_token": "real-secret-token-xyz",
-        }
-        parent.sendall((json.dumps(acquire_req, separators=(",", ":")) + "\n").encode("utf-8"))
-
-        # Capture exact raw control-FD JSON wire bytes AND ancillary SCM_RIGHTS FD!
-        cmsg_space = socket.CMSG_SPACE(array.array("i").itemsize * 8)
-        raw_buf = bytearray()
-        received_fds: list[int] = []
-        while b"\n" not in raw_buf:
-            chunk, ancdata, _, _ = await asyncio.to_thread(parent.recvmsg, 65_536, cmsg_space)
-            assert chunk
-            raw_buf.extend(chunk)
-            received_fds.extend(gateway_sidecar._extract_scm_rights_fds(ancdata))
-
-        raw_json_line = bytes(raw_buf)
-        assert len(received_fds) == 1
-        secret_doc = gateway_sidecar._read_secret_payload_fd(received_fds[0])
-
-        # Verify FD is closed immediately after single read.
-        with pytest.raises(OSError):
-            os.read(received_fds[0], 1)
-
-        # Verify secret payload received over SCM_RIGHTS FD has exact caps and placeholders.
-        proxy_cap = secret_doc["proxy_cap"]
-        connect_cap = secret_doc["connect_cap"]
-        connect_url = secret_doc["connect_url"]
-        placeholders = secret_doc["placeholders"]
-        assert len(proxy_cap) == 64
-        assert len(connect_cap) == 64
-        assert connect_cap in connect_url
-        assert set(placeholders.keys()) == {"/anthropic", "/openai"}
-
-        # CRITICAL ASSERTION: ZERO plaintext capabilities or placeholders on control-FD JSON wire!
-        raw_text = raw_json_line.decode("utf-8")
-        for secret_val in (proxy_cap, connect_cap, connect_url, *placeholders.values()):
-            assert secret_val not in raw_text
-
-        wire_resp = json.loads(raw_text)
-        assert wire_resp["ok"] is True
-        descriptors = wire_resp["secret_channel_descriptors"]
-        assert len(descriptors) == 1
-        assert descriptors[0]["kind"] == "scm_rights_fd"
-        assert descriptors[0]["format"] == "json_v1"
-        assert set(descriptors[0]["fields"]) >= {"proxy_cap", "connect_cap", "placeholders"}
-        sess_wire = wire_resp["session"]
-        for forbidden_key in ("proxy_cap", "connect_cap", "connect_url", "placeholders"):
-            assert forbidden_key not in sess_wire
-        assert sess_wire["custody_tier"] == CUSTODY_TIER_TIER1_SAME_UID
-        assert sess_wire["uds_path"] == str(uds_path)
-        assert sess_wire["swap_mode"] == "brokered_placeholder"
-
-        # Inspect & Release also return strictly non-secret JSON and zero FDs.
-        parent.sendall(
-            (json.dumps({"op": "Inspect", "session_id": sess_wire["session_id"]}) + "\n").encode("utf-8")
+    with tempfile.TemporaryDirectory(prefix="csk-", dir="/tmp") as tmp_uds_dir:
+        os.chmod(tmp_uds_dir, 0o700)
+        uds_path = Path(tmp_uds_dir) / "sidecar-p1.sock"
+        proxy_cfg = ReverseProxyConfig(
+            upstream_base_url="https://gateway.corp.example",
+            provider_prefixes=("/anthropic", "/openai"),
+            auth_mode="static_secret",
+            swap_mode="brokered_placeholder",
+            prefix_wire_headers=(("/anthropic", "x-api-key"), ("/openai", "authorization")),
+            listen_uds_path=uds_path,
         )
-        insp_buf, insp_anc, _, _ = await asyncio.to_thread(parent.recvmsg, 65_536, cmsg_space)
-        assert gateway_sidecar._extract_scm_rights_fds(insp_anc) == []
-        insp_text = insp_buf.decode("utf-8")
-        for secret_val in (proxy_cap, connect_cap, *placeholders.values()):
-            assert secret_val not in insp_text
-    finally:
-        parent.close()
-        await asyncio.wait_for(loop_task, timeout=5.0)
-        await srv.shutdown_all()
+        connect_cfg = ConnectRelayConfig(
+            blocked_hosts=("blocked.corp.example",),
+            unlisted_hosts="refuse",
+        )
+
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv = GatewaySidecarServer()
+        loop_task = asyncio.create_task(gateway_sidecar._run_control_loop_socket(srv, child))
+        try:
+            parent.settimeout(5.0)
+            acquire_req = {
+                "op": "Acquire",
+                "idempotency_token": "idem-wire-capture-1",
+                "gateway_id": "corp-gw",
+                "holder_pid": os.getpid(),
+                "proxy_config": gateway_sidecar.serialize_proxy_config(proxy_cfg),
+                "connect_config": gateway_sidecar.serialize_connect_config(connect_cfg),
+                "request_secret_channel": {
+                    "kind": "scm_rights_fd",
+                    "format": gateway_sidecar.SECRET_CHANNEL_FORMAT,
+                },
+            }
+            sec_in_fd = gateway_sidecar._create_secret_payload_fd(
+                json.dumps({"static_token": "real-secret-token-xyz"}).encode("utf-8")
+            )
+            try:
+                parent.sendmsg(
+                    [(json.dumps(acquire_req, separators=(",", ":")) + "\n").encode("utf-8")],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [sec_in_fd]))],
+                )
+            finally:
+                os.close(sec_in_fd)
+
+            # Capture exact raw control-FD JSON wire bytes AND ancillary SCM_RIGHTS FD!
+            cmsg_space = socket.CMSG_SPACE(array.array("i").itemsize * 8)
+            raw_buf = bytearray()
+            received_fds: list[int] = []
+            while b"\n" not in raw_buf:
+                chunk, ancdata, _, _ = await asyncio.to_thread(parent.recvmsg, 65_536, cmsg_space)
+                assert chunk
+                raw_buf.extend(chunk)
+                received_fds.extend(gateway_sidecar._extract_scm_rights_fds(ancdata))
+
+            raw_json_line = bytes(raw_buf)
+            assert len(received_fds) == 1
+            secret_doc = gateway_sidecar._read_secret_payload_fd(received_fds[0])
+
+            # Verify FD is closed immediately after single read.
+            with pytest.raises(OSError):
+                os.read(received_fds[0], 1)
+
+            # Verify secret payload received over SCM_RIGHTS FD has exact caps and placeholders.
+            proxy_cap = secret_doc["proxy_cap"]
+            connect_cap = secret_doc["connect_cap"]
+            connect_url = secret_doc["connect_url"]
+            placeholders = secret_doc["placeholders"]
+            assert len(proxy_cap) == 64
+            assert len(connect_cap) == 64
+            assert connect_cap in connect_url
+            assert set(placeholders.keys()) == {"/anthropic", "/openai"}
+
+            # CRITICAL ASSERTION: ZERO plaintext capabilities or placeholders on control-FD JSON wire!
+            raw_text = raw_json_line.decode("utf-8")
+            for secret_val in (proxy_cap, connect_cap, connect_url, *placeholders.values()):
+                assert secret_val not in raw_text
+
+            wire_resp = json.loads(raw_text)
+            assert wire_resp["ok"] is True
+            descriptors = wire_resp["secret_channel_descriptors"]
+            assert len(descriptors) == 1
+            assert descriptors[0]["kind"] == "scm_rights_fd"
+            assert descriptors[0]["format"] == "json_v1"
+            assert set(descriptors[0]["fields"]) >= {"proxy_cap", "connect_cap", "placeholders"}
+            sess_wire = wire_resp["session"]
+            for forbidden_key in ("proxy_cap", "connect_cap", "connect_url", "placeholders"):
+                assert forbidden_key not in sess_wire
+            assert sess_wire["custody_tier"] == CUSTODY_TIER_TIER1_SAME_UID
+            assert sess_wire["uds_path"] == str(uds_path)
+            assert sess_wire["swap_mode"] == "brokered_placeholder"
+
+            # Inspect & Release also return strictly non-secret JSON and zero FDs.
+            parent.sendall(
+                (json.dumps({"op": "Inspect", "session_id": sess_wire["session_id"]}) + "\n").encode("utf-8")
+            )
+            insp_buf, insp_anc, _, _ = await asyncio.to_thread(parent.recvmsg, 65_536, cmsg_space)
+            assert gateway_sidecar._extract_scm_rights_fds(insp_anc) == []
+            insp_text = insp_buf.decode("utf-8")
+            for secret_val in (proxy_cap, connect_cap, *placeholders.values()):
+                assert secret_val not in insp_text
+        finally:
+            parent.close()
+            await asyncio.wait_for(loop_task, timeout=5.0)
+            await srv.shutdown_all()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX UDS + SCM_RIGHTS subprocess test is POSIX-only")
@@ -1123,97 +1141,99 @@ async def test_sidecar_subprocess_end_to_end_brokered_placeholder_and_uds_chain(
         writer.write(conn.send(h11.EndOfMessage()))
         await writer.drain()
 
-    uds_path = tmp_path / "run" / "subproc-hop1.sock"
-    async with _RawHTTPUpstream(upstream_handler) as upstream:
-        hop1_cfg = ReverseProxyConfig(
-            upstream_base_url=upstream.base_url,
-            provider_prefixes=("/anthropic", "/openai"),
-            auth_mode="static_secret",
-            auth_inject_header="x-api-key",
-            auth_inject_prefix="",
-            swap_mode="brokered_placeholder",
-            prefix_wire_headers=(("/anthropic", "x-api-key"), ("/openai", "authorization")),
-            listen_uds_path=uds_path,
-        )
-        with GatewaySidecarClient(liveness_interval=0.1) as client:
-            sess = await asyncio.to_thread(
-                client.acquire,
-                gateway_id="subproc-gw",
-                proxy_config=hop1_cfg,
-                require_bind=True,
-                bind_timeout_seconds=15.0,
-                static_token=real_secret,
+    with tempfile.TemporaryDirectory(prefix="csk-", dir="/tmp") as tmp_uds_dir:
+        os.chmod(tmp_uds_dir, 0o700)
+        uds_path = Path(tmp_uds_dir) / "subproc-hop1.sock"
+        async with _RawHTTPUpstream(upstream_handler) as upstream:
+            hop1_cfg = ReverseProxyConfig(
+                upstream_base_url=upstream.base_url,
+                provider_prefixes=("/anthropic", "/openai"),
+                auth_mode="static_secret",
+                auth_inject_header="x-api-key",
+                auth_inject_prefix="",
+                swap_mode="brokered_placeholder",
+                prefix_wire_headers=(("/anthropic", "x-api-key"), ("/openai", "authorization")),
+                listen_uds_path=uds_path,
             )
-            assert sess.state == "acquired"
-            assert sess.uds_path == uds_path
-            assert sess.custody_tier == CUSTODY_TIER_TIER1_SAME_UID
-            assert set(sess.placeholders.keys()) == {"/anthropic", "/openai"}
-
-            # Verify zero plaintext cap or placeholders appeared on the control JSON wire!
-            assert client.last_raw_response_line is not None
-            wire_text = client.last_raw_response_line.decode("utf-8")
-            for sec in (sess.proxy_cap, real_secret, *sess.placeholders.values()):
-                assert sec not in wire_text
-
-            # Bind returns non-secret JSON on wire while client preserves session secrets.
-            bound = await asyncio.to_thread(client.bind, sess.session_id, os.getpid())
-            assert bound.state == "bound"
-            assert bound.proxy_cap == sess.proxy_cap
-            assert bound.placeholders == sess.placeholders
-            assert client.last_raw_response_line is not None
-            bind_wire = client.last_raw_response_line.decode("utf-8")
-            for sec in (bound.proxy_cap, *bound.placeholders.values()):
-                assert sec not in bind_wire
-
-            # Live request through spawned sidecar proxy verifies placeholder, injects real secret,
-            # and redacts real secret from the echoed response body!
-            st, _, body = await _raw_tcp_http(
-                bound.proxy_port,
-                (
-                    f"GET /anthropic/v1/models HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{bound.proxy_port}\r\n"
-                    f"X-Csk-Cap: {bound.proxy_cap}\r\n"
-                    f"X-Api-Key: {bound.placeholders['/anthropic']}\r\n\r\n"
-                ).encode("ascii"),
-            )
-            assert st == 200
-            assert real_secret.encode("utf-8") not in body
-            assert b"[REDACTED]" in body
-
-            # Spawn a second sidecar hop forwarding to hop1 over UDS via UpstreamOverride
-            # with cap_secret delivered strictly over incoming SCM_RIGHTS FD!
-            hop0_cfg = ReverseProxyConfig(
-                upstream_base_url=None,
-                provider_prefixes=("/anthropic",),
-                auth_mode="none",
-                upstream_override=UpstreamOverride(
-                    transport="uds",
-                    endpoint=str(uds_path),
-                    host_header="localhost",
-                    cap_header_name="X-Csk-Cap",
-                    cap_secret=bound.proxy_cap,
-                ),
-            )
-            with GatewaySidecarClient(liveness_interval=0.1) as hop0_client:
-                sess0 = await asyncio.to_thread(
-                    hop0_client.acquire,
-                    gateway_id="hop0-policy",
-                    proxy_config=hop0_cfg,
-                    holder_pid=os.getpid(),
+            with GatewaySidecarClient(liveness_interval=0.1) as client:
+                sess = await asyncio.to_thread(
+                    client.acquire,
+                    gateway_id="subproc-gw",
+                    proxy_config=hop1_cfg,
+                    require_bind=True,
+                    bind_timeout_seconds=15.0,
+                    static_token=real_secret,
                 )
-                # Forward through hop0 -> UDS hop1 -> upstream!
-                st_hop0, _, body_hop0 = await _raw_tcp_http(
-                    sess0.proxy_port,
+                assert sess.state == "acquired"
+                assert sess.uds_path == uds_path
+                assert sess.custody_tier == CUSTODY_TIER_TIER1_SAME_UID
+                assert set(sess.placeholders.keys()) == {"/anthropic", "/openai"}
+
+                # Verify zero plaintext cap or placeholders appeared on the control JSON wire!
+                assert client.last_raw_response_line is not None
+                wire_text = client.last_raw_response_line.decode("utf-8")
+                for sec in (sess.proxy_cap, real_secret, *sess.placeholders.values()):
+                    assert sec not in wire_text
+
+                # Bind returns non-secret JSON on wire while client preserves session secrets.
+                bound = await asyncio.to_thread(client.bind, sess.session_id, os.getpid())
+                assert bound.state == "bound"
+                assert bound.proxy_cap == sess.proxy_cap
+                assert bound.placeholders == sess.placeholders
+                assert client.last_raw_response_line is not None
+                bind_wire = client.last_raw_response_line.decode("utf-8")
+                for sec in (bound.proxy_cap, *bound.placeholders.values()):
+                    assert sec not in bind_wire
+
+                # Live request through spawned sidecar proxy verifies placeholder, injects real secret,
+                # and redacts real secret from the echoed response body!
+                st, _, body = await _raw_tcp_http(
+                    bound.proxy_port,
                     (
                         f"GET /anthropic/v1/models HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{sess0.proxy_port}\r\n"
-                        f"X-Csk-Cap: {sess0.proxy_cap}\r\n"
+                        f"Host: 127.0.0.1:{bound.proxy_port}\r\n"
+                        f"X-Csk-Cap: {bound.proxy_cap}\r\n"
                         f"X-Api-Key: {bound.placeholders['/anthropic']}\r\n\r\n"
                     ).encode("ascii"),
                 )
-                assert st_hop0 == 200
-                assert real_secret.encode("utf-8") not in body_hop0
-                assert b"[REDACTED]" in body_hop0
+                assert st == 200
+                assert real_secret.encode("utf-8") not in body
+                assert b"[REDACTED]" in body
+
+                # Spawn a second sidecar hop forwarding to hop1 over UDS via UpstreamOverride
+                # with cap_secret delivered strictly over incoming SCM_RIGHTS FD!
+                hop0_cfg = ReverseProxyConfig(
+                    upstream_base_url=None,
+                    provider_prefixes=("/anthropic",),
+                    auth_mode="none",
+                    upstream_override=UpstreamOverride(
+                        transport="uds",
+                        endpoint=str(uds_path),
+                        host_header="localhost",
+                        cap_header_name="X-Csk-Cap",
+                        cap_secret=bound.proxy_cap,
+                    ),
+                )
+                with GatewaySidecarClient(liveness_interval=0.1) as hop0_client:
+                    sess0 = await asyncio.to_thread(
+                        hop0_client.acquire,
+                        gateway_id="hop0-policy",
+                        proxy_config=hop0_cfg,
+                        holder_pid=os.getpid(),
+                    )
+                    # Forward through hop0 -> UDS hop1 -> upstream!
+                    st_hop0, _, body_hop0 = await _raw_tcp_http(
+                        sess0.proxy_port,
+                        (
+                            f"GET /anthropic/v1/models HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{sess0.proxy_port}\r\n"
+                            f"X-Csk-Cap: {sess0.proxy_cap}\r\n"
+                            f"X-Api-Key: {bound.placeholders['/anthropic']}\r\n\r\n"
+                        ).encode("ascii"),
+                    )
+                    assert st_hop0 == 200
+                    assert real_secret.encode("utf-8") not in body_hop0
+                    assert b"[REDACTED]" in body_hop0
 
 
 @_async_test

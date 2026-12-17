@@ -263,6 +263,9 @@ class DarwinObserver(_BaseProcessObserver):
         if not n and ctypes.get_errno() in (errno.ESRCH, errno.ENOENT):
             return None
         require(n == len(b), "gui_process_observation_unknown")
+        pbi_status = struct.unpack_from("=I", b.raw, 4)[0]
+        if pbi_status == 5:  # SZOMB
+            return None
         actual, _, uid, _, ruid = struct.unpack_from("=5I", b.raw, 12)
         require(actual == pid and uid == ruid == _posix_uid(), "gui_process_identity_mismatch")
         sec, usec = struct.unpack_from("=QQ", b.raw, 120)

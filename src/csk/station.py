@@ -184,11 +184,14 @@ def run(home: Path, args: argparse.Namespace) -> Any:
 
 
 _CLASSIFIED_STATION_ERROR_PREFIXES = (
+    "containment_",
+    "destructive_bypass_",
     "gateway_",
     "network_",
     "policy_",
     "gui_",
     "host_",
+    "sandbox_",
     "sidecar_",
     "local_model_",
     "model_",
@@ -213,12 +216,24 @@ def handle(args: argparse.Namespace) -> int:
         RuntimeError,
         config.ConfigError,
     ) as exc:
+        from . import agent_run
         from .exit_codes import classify_exception, extract_error_code
         from .gateway_connect import ConnectRelayError
         from .gateway_proxy import GatewayProxyError
         from .gateway_sidecar import GatewaySidecarError
+        from .sandbox_runtime import SandboxRuntimeError
 
-        if isinstance(exc, (GatewaySidecarError, ConnectRelayError, GatewayProxyError, config.ConfigError)):
+        if isinstance(
+            exc,
+            (
+                GatewaySidecarError,
+                ConnectRelayError,
+                GatewayProxyError,
+                SandboxRuntimeError,
+                agent_run.SandboxPolicyError,
+                config.ConfigError,
+            ),
+        ):
             exit_code, default_code = classify_exception(exc)
             code = extract_error_code(exc) or default_code
             print(json.dumps({"ok": False, "error": code}), file=sys.stderr)

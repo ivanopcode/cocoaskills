@@ -54,7 +54,7 @@ def migrate(root: Path, env_id: str, legacy: tuple[str,dict[str,Any],dict[str,An
     current = selected(root, env_id, name)
     if current != legacy:
         raise ValueError("environment_repair_failed")
-    ensure_profile_idle(root, name)
+    ensure_profile_idle(root, name, locked=lock)
     regs, store, locks = _locations(root)
     cfg = _load_config(root)
     entries = {(r["kind"],r["name"]):r for r in meta["entries"]}

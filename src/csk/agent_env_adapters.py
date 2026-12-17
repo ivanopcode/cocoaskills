@@ -191,10 +191,15 @@ def file_metadata(path: Path) -> os.stat_result | None:
 
 
 def credential_policy(env_id: str, name: str, knobs: dict[str, Any], source: Path | None = None) -> tuple[dict[str, Any], Path | None, dict[str, Any] | None]:
+    from . import agent_config
+
     mac_claude = env_id == "claude_code" and sys.platform == "darwin"
-    iso = knobs.get("isolation", {}).get(name, {}).get(env_id, "isolated" if mac_claude else "shared")
-    selection = knobs.get("credential_store", {}).get(name, {}).get(env_id, "native")
-    selected_source = knobs.get("credential_source", {}).get(name, {}).get(env_id, "per-home")
+    iso_prof = agent_config.lookup_profile_map(knobs.get("isolation"), name)
+    store_prof = agent_config.lookup_profile_map(knobs.get("credential_store"), name)
+    source_prof = agent_config.lookup_profile_map(knobs.get("credential_source"), name)
+    iso = (iso_prof if isinstance(iso_prof, dict) else {}).get(env_id, "isolated" if mac_claude else "shared")
+    selection = (store_prof if isinstance(store_prof, dict) else {}).get(env_id, "native")
+    selected_source = (source_prof if isinstance(source_prof, dict) else {}).get(env_id, "per-home")
     if selected_source != "per-home":
         if selection != "native":
             raise ValueError("environment_credential_store_unsupported")

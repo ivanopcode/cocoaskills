@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 import hashlib
 import http.cookiejar
 import ipaddress
@@ -20,14 +20,13 @@ import ssl
 import stat
 import sys
 import tempfile
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 import unicodedata
 import urllib.parse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import certifi
-import httpx
-import truststore
+if TYPE_CHECKING:
+    import httpx
 
 from . import agent_config, config, git_trust, identifiers, launch_defaults, transactions
 from .agent_env_adapters import ADAPTERS, resolve_harness_id
@@ -344,6 +343,7 @@ def build_httpx_proxy(
     ssl_ctx: ssl.SSLContext,
 ) -> str | httpx.Proxy | None:
     """Wrap ``https://`` upstream proxy URLs in ``httpx.Proxy(..., ssl_context=ssl_ctx)``."""
+    import httpx
     if not proxy_url:
         return None
     if proxy_url.lower().startswith("https://"):
@@ -951,6 +951,32 @@ class GatewayRpmWindow:
         }
 
 
+_UTC_IANA_ALIASES: frozenset[str] = frozenset({"UTC", "Etc/UTC", "Etc/GMT", "GMT"})
+
+
+def resolve_iana_timezone(tz_name: str) -> tzinfo:
+    """Resolve an IANA timezone name, falling back to ``timezone.utc`` for UTC aliases when tzdata is absent."""
+    if not isinstance(tz_name, str) or not tz_name or len(tz_name) > 128 or _has_control_or_newline(tz_name):
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            "rpm_policy.tz: must be a valid IANA timezone name",
+        )
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError as exc:
+        if tz_name in _UTC_IANA_ALIASES:
+            return timezone.utc
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"rpm_policy.tz: unknown IANA timezone {tz_name!r}",
+        ) from exc
+    except (KeyError, ValueError) as exc:
+        raise GatewayConfigError(
+            "gateway_config_invalid",
+            f"rpm_policy.tz: unknown IANA timezone {tz_name!r}",
+        ) from exc
+
+
 @dataclass(frozen=True)
 class GatewayRpmPolicy:
     """Closed RPM rate-limiting policy with IANA timezone windows and per-model overrides."""
@@ -973,18 +999,7 @@ class GatewayRpmPolicy:
                 "gateway_config_invalid",
                 "rpm_policy.default_rpm: must be an integer between 1 and 1000000",
             )
-        if not isinstance(self.tz, str) or not self.tz or len(self.tz) > 128 or _has_control_or_newline(self.tz):
-            raise GatewayConfigError(
-                "gateway_config_invalid",
-                "rpm_policy.tz: must be a valid IANA timezone name",
-            )
-        try:
-            ZoneInfo(self.tz)
-        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
-            raise GatewayConfigError(
-                "gateway_config_invalid",
-                f"rpm_policy.tz: unknown IANA timezone {self.tz!r}",
-            ) from exc
+        resolve_iana_timezone(self.tz)
         if self.on_limit not in {"queue", "refuse_429"}:
             raise GatewayConfigError(
                 "gateway_config_invalid",
@@ -1004,12 +1019,12 @@ class GatewayRpmPolicy:
             if (
                 not isinstance(model_name, str)
                 or not model_name
-                or len(model_name) > 256
+                or len(model_name) > 128
                 or _has_control_or_newline(model_name)
             ):
                 raise GatewayConfigError(
                     "gateway_config_invalid",
-                    "rpm_policy.per_model_rpm: model name must be a non-empty string",
+                    "rpm_policy.per_model_rpm: model name must be a non-empty string (<= 128 chars)",
                 )
             if isinstance(rpm_val, bool) or not isinstance(rpm_val, int) or rpm_val < 1 or rpm_val > 1_000_000:
                 raise GatewayConfigError(
@@ -1026,7 +1041,13 @@ class GatewayRpmPolicy:
         """Resolve effective RPM: ``per_model_rpm[model]`` > active window ``rpm`` > ``default_rpm``."""
         if model is not None and model in self.per_model_rpm:
             return self.per_model_rpm[model]
-        dt = (datetime.now(timezone.utc) if now_utc is None else now_utc).astimezone(ZoneInfo(self.tz))
+        if now_utc is None:
+            dt_utc = datetime.now(timezone.utc)
+        elif now_utc.tzinfo is None:
+            dt_utc = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            dt_utc = now_utc
+        dt = dt_utc.astimezone(resolve_iana_timezone(self.tz))
         minute_of_day = dt.hour * 60 + dt.minute
         for win in self.windows:
             if win.matches_minute(minute_of_day):
@@ -1576,7 +1597,7 @@ def parse_rpm_policy(raw: Any, *, context: str = "gateway.rpm_policy") -> Gatewa
         raise GatewayConfigError("gateway_config_invalid", f"{context}.per_model_rpm: must be an object")
     per_model_rpm: dict[str, int] = {}
     for model_key, model_val in per_model_raw.items():
-        if not isinstance(model_key, str) or not model_key or len(model_key) > 256 or _has_control_or_newline(model_key):
+        if not isinstance(model_key, str) or not model_key or len(model_key) > 128 or _has_control_or_newline(model_key):
             raise GatewayConfigError("gateway_config_invalid", f"{context}.per_model_rpm: invalid model key")
         per_model_rpm[model_key] = _parse_bounded_int(
             model_val,
@@ -2470,6 +2491,7 @@ def validate_gateway_chains(
 
     chains: dict[str, GatewayChainConfig] = {}
     seen_chains_lower: dict[str, str] = {}
+    all_chain_ids_lower: set[str] = {str(cid).lower() for cid in chains_raw if isinstance(cid, str)}
 
     for chain_id, raw_chain in chains_raw.items():
         chain = parse_gateway_chain_config(chain_id, raw_chain)
@@ -2485,6 +2507,18 @@ def validate_gateway_chains(
                 f"network.chains.{chain.id}: chain ID collides case-insensitively with {seen_chains_lower[cid_lower]!r}",
             )
         seen_chains_lower[cid_lower] = chain.id
+
+        for hop_ref in chain.hops:
+            if hop_ref.lower() == cid_lower:
+                raise GatewayConfigError(
+                    "gateway_chain_cycle",
+                    f"network.chains.{chain.id}: chain cannot reference itself ({hop_ref!r})",
+                )
+            if hop_ref.lower() in all_chain_ids_lower:
+                raise GatewayConfigError(
+                    "gateway_chain_cycle",
+                    f"network.chains.{chain.id}: hop {hop_ref!r} references another chain (nested/cyclic chains are forbidden)",
+                )
 
         if require_hop_targets:
             resolved_hops: list[GatewayProfile] = []
@@ -3254,6 +3288,7 @@ def _collect_os_root_pem_bytes() -> bytes:
     or ``ssl.create_default_context()``) so an untrusted process environment variable
     cannot poison the synthesized combined CA bundle.
     """
+    import certifi
     if sys.platform == "win32":
         enum_certs = getattr(ssl, "enum_certificates", None)
         if callable(enum_certs):
@@ -3314,6 +3349,7 @@ def build_gateway_ssl_context(
 
     Suitable for both ``httpx.AsyncClient(verify=ctx)`` and ``asyncio.open_connection(ssl=ctx)``.
     """
+    import truststore
     corp_pem: bytes | None = None
     if ca_bundle_path is not None:
         _, corp_pem = validate_ca_bundle_path(ca_bundle_path)

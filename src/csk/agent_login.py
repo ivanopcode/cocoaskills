@@ -1241,8 +1241,9 @@ def login(
     if effective_profile and identifiers.is_valid_identifier(effective_profile):
         with contextlib.suppress(ProfileError):
             profile_settings = load_profile(root, effective_profile, env_id)
-    raw_profile_gw = profile_settings.get("gateway") or (
-        cfg.network.gateway_bindings.get(effective_profile) if effective_profile else None
+    from . import agent_config
+    raw_profile_gw = profile_settings.get("gateway") or agent_config.lookup_profile_map(
+        cfg.network.gateway_bindings, effective_profile
     )
     profile_gateway = raw_profile_gw if isinstance(raw_profile_gw, str) and raw_profile_gw else None
     profile_gateway_mode = (

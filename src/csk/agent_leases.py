@@ -149,7 +149,7 @@ def _operation(args: argparse.Namespace, root: Path, lock: ManagerHomeLock, hold
             reason = "already_" + row["phase"] if row["phase"] in TERMINAL else "acquired"
             return reason, {"lease": row, "changed": False}
         try:
-            fragment = resolve_environment(root, args.env, args.profile)
+            fragment = resolve_environment(root, args.env, args.profile, locked=lock)
         except ValueError as exc:
             if str(exc) == "profile_unknown":
                 raise Refused("profile_unknown", "profile_absent") from exc

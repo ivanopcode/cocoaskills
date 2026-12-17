@@ -249,12 +249,21 @@ def _setup_managed_home(
         "name": profile_name,
         "version": "1.0.0",
     }
-    (prof_src / "agent-context.json").write_text(json.dumps(ctx, indent=2) + "\n", encoding="utf-8")
+    ctx_path = prof_src / "agent-context.json"
+    ctx_path.write_text(json.dumps(ctx, indent=2) + "\n", encoding="utf-8")
+    models_path: Path | None = None
     if providers is not None:
-        (prof_src / "agent-models.json").write_text(
+        models_path = prof_src / "agent-models.json"
+        models_path.write_text(
             json.dumps({"schema_version": 1, "providers": providers}, indent=2) + "\n",
             encoding="utf-8",
         )
+    if os.name == "posix":
+        os.chmod(home, 0o700)
+        os.chmod(prof_src, 0o700)
+        os.chmod(ctx_path, 0o600)
+        if models_path is not None:
+            os.chmod(models_path, 0o600)
     assert cli.main(["profile", "install", str(prof_src)]) == cli.EXIT_OK
     for h in harnesses:
         agent_env.resolve_environment(home, h, profile_name, repair=True)
@@ -829,7 +838,7 @@ async def test_pi_brokered_placeholder_models_json_end_to_end_and_scrubbing(
                 models_file = pi_home / "models.json"
                 assert models_file.is_file()
                 if os.name == "posix":
-                    assert stat.S_IMODE(models_file.stat().st_mode) == 0o600
+                    assert stat.S_IMODE(models_file.stat().st_mode) == 0o400
                 raw_models_text = models_file.read_text(encoding="utf-8")
                 for secret_val in (real_anthropic_secret, real_openai_secret, real_openrouter_secret):
                     assert secret_val not in raw_models_text

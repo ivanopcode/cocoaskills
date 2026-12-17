@@ -240,14 +240,34 @@ def test_schema_discovery_and_cli_validate_v11_and_sys_v4(
     assert cli.main(["env", "config", "validate", "system-config-v4", str(valid_sys_v4)]) == cli.EXIT_OK
     capsys.readouterr()
 
-    # Invalid lock key rejected by system-config-v4.
-    invalid_sys_v4 = tmp_path / "invalid-sys-v4.json"
-    invalid_sys_v4.write_text(
-        json.dumps({"schema_version": 4, "locked": ["environments.permissions.UPPER_BAD"]}),
+    # Uppercase and per-profile sandbox lock keys aligned with common.schema.json#/$defs/identifier are accepted.
+    valid_upper_sys_v4 = tmp_path / "valid-upper-sys-v4.json"
+    valid_upper_sys_v4.write_text(
+        json.dumps(
+            {
+                "schema_version": 4,
+                "locked": ["environments.permissions.WorkProfile", "environments.sandbox.WorkProfile"],
+            }
+        ),
         encoding="utf-8",
     )
-    assert cli.main(["env", "config", "validate", "system-config-v4", str(invalid_sys_v4)]) == cli.EXIT_POLICY
+    assert cli.main(["env", "config", "validate", "system-config-v4", str(valid_upper_sys_v4)]) == cli.EXIT_OK
     capsys.readouterr()
+
+    # Invalid lock keys (e.g. slot syntax, leading dot, Windows reserved name) are rejected by system-config-v4.
+    for bad_lock in (
+        "environments.permissions.dev@slot",
+        "environments.permissions..bad",
+        "environments.permissions.CON",
+        "environments.sandbox.dev@slot",
+    ):
+        invalid_sys_v4 = tmp_path / "invalid-sys-v4.json"
+        invalid_sys_v4.write_text(
+            json.dumps({"schema_version": 4, "locked": [bad_lock]}),
+            encoding="utf-8",
+        )
+        assert cli.main(["env", "config", "validate", "system-config-v4", str(invalid_sys_v4)]) == cli.EXIT_POLICY
+        capsys.readouterr()
 
 
 def test_schema_v11_round_trip_and_future_version_refusal(isolated_home: Path, tmp_path: Path) -> None:
@@ -494,10 +514,11 @@ def test_policy_proxy_null_url_rules_and_standalone_refusal(isolated_home: Path)
 
 
 def test_rpm_policy_zoneinfo_and_overnight_windows() -> None:
-    policy = gateway_config.parse_rpm_policy(
+    # UTC overnight windows and precedence work even when OS/tzdata zoneinfo files are absent.
+    utc_policy = gateway_config.parse_rpm_policy(
         {
             "default_rpm": 30,
-            "tz": "America/New_York",
+            "tz": "UTC",
             "windows": [
                 {"name": "business", "start": "09:00", "end": "17:00", "rpm": 20},
                 {"name": "overnight", "start": "22:00", "end": "06:00", "rpm": 100},
@@ -507,28 +528,65 @@ def test_rpm_policy_zoneinfo_and_overnight_windows() -> None:
             "max_queue_wait_ms": 15000,
         }
     )
-    assert policy.windows[1].wraps_midnight is True
-    assert policy.windows[0].wraps_midnight is False
-
-    # Winter EST = UTC-5:
-    # 15:00 UTC == 10:00 EST -> business window (20 rpm)
-    assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 15, 0, tzinfo=timezone.utc)) == 20
-    # 04:30 UTC == 23:30 EST -> overnight window (100 rpm)
-    assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 4, 30, tzinfo=timezone.utc)) == 100
-    # 07:15 UTC == 02:15 EST -> overnight window past midnight (100 rpm)
-    assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 7, 15, tzinfo=timezone.utc)) == 100
-    # 11:00 UTC == 06:00 EST -> end boundary is exclusive -> default_rpm (30)
-    assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 11, 0, tzinfo=timezone.utc)) == 30
-    # 23:00 UTC == 18:00 EST -> outside all windows -> default_rpm (30)
-    assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 23, 0, tzinfo=timezone.utc)) == 30
-    # per_model_rpm takes highest precedence over active window and default_rpm
+    assert utc_policy.windows[1].wraps_midnight is True
+    assert utc_policy.windows[0].wraps_midnight is False
+    assert utc_policy.effective_rpm(now_utc=datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)) == 20
+    assert utc_policy.effective_rpm(now_utc=datetime(2026, 1, 15, 23, 30, tzinfo=timezone.utc)) == 100
+    assert utc_policy.effective_rpm(now_utc=datetime(2026, 1, 15, 2, 15, tzinfo=timezone.utc)) == 100
+    assert utc_policy.effective_rpm(now_utc=datetime(2026, 1, 15, 6, 0, tzinfo=timezone.utc)) == 30
+    assert utc_policy.effective_rpm(now_utc=datetime(2026, 1, 15, 18, 0, tzinfo=timezone.utc)) == 30
     assert (
-        policy.effective_rpm(
-            now_utc=datetime(2026, 1, 15, 4, 30, tzinfo=timezone.utc),
+        utc_policy.effective_rpm(
+            now_utc=datetime(2026, 1, 15, 23, 30, tzinfo=timezone.utc),
             model="claude-opus",
         )
         == 10
     )
+
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        ZoneInfo("America/New_York")
+        has_ny_tz = True
+    except ZoneInfoNotFoundError:
+        has_ny_tz = False
+
+    if has_ny_tz:
+        policy = gateway_config.parse_rpm_policy(
+            {
+                "default_rpm": 30,
+                "tz": "America/New_York",
+                "windows": [
+                    {"name": "business", "start": "09:00", "end": "17:00", "rpm": 20},
+                    {"name": "overnight", "start": "22:00", "end": "06:00", "rpm": 100},
+                ],
+                "per_model_rpm": {"claude-opus": 10},
+                "on_limit": "queue",
+                "max_queue_wait_ms": 15000,
+            }
+        )
+        assert policy.windows[1].wraps_midnight is True
+        assert policy.windows[0].wraps_midnight is False
+
+        # Winter EST = UTC-5:
+        # 15:00 UTC == 10:00 EST -> business window (20 rpm)
+        assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 15, 0, tzinfo=timezone.utc)) == 20
+        # 04:30 UTC == 23:30 EST -> overnight window (100 rpm)
+        assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 4, 30, tzinfo=timezone.utc)) == 100
+        # 07:15 UTC == 02:15 EST -> overnight window past midnight (100 rpm)
+        assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 7, 15, tzinfo=timezone.utc)) == 100
+        # 11:00 UTC == 06:00 EST -> end boundary is exclusive -> default_rpm (30)
+        assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 11, 0, tzinfo=timezone.utc)) == 30
+        # 23:00 UTC == 18:00 EST -> outside all windows -> default_rpm (30)
+        assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 23, 0, tzinfo=timezone.utc)) == 30
+        # per_model_rpm takes highest precedence over active window and default_rpm
+        assert (
+            policy.effective_rpm(
+                now_utc=datetime(2026, 1, 15, 4, 30, tzinfo=timezone.utc),
+                model="claude-opus",
+            )
+            == 10
+        )
 
     # Invalid timezone rejected.
     with pytest.raises(gateway_config.GatewayConfigError) as exc_info:
@@ -551,6 +609,22 @@ def test_rpm_policy_zoneinfo_and_overnight_windows() -> None:
         with pytest.raises(gateway_config.GatewayConfigError) as exc_info:
             gateway_config.parse_rpm_policy(bad_policy)
         assert exc_info.value.code == "gateway_config_invalid", bad_policy
+
+
+def test_rpm_policy_utc_fallback_when_zoneinfo_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zoneinfo import ZoneInfoNotFoundError
+
+    def _raise_missing(key: str) -> Any:
+        raise ZoneInfoNotFoundError(key)
+
+    monkeypatch.setattr(gateway_config, "ZoneInfo", _raise_missing)
+    for utc_alias in ("UTC", "Etc/UTC", "Etc/GMT", "GMT"):
+        assert gateway_config.resolve_iana_timezone(utc_alias) is timezone.utc
+    policy = gateway_config.parse_rpm_policy({"default_rpm": 15, "tz": "UTC"})
+    assert policy.effective_rpm(now_utc=datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)) == 15
+    with pytest.raises(gateway_config.GatewayConfigError) as exc_info:
+        gateway_config.parse_rpm_policy({"default_rpm": 15, "tz": "America/New_York"})
+    assert exc_info.value.code == "gateway_config_invalid"
 
 
 def test_telemetry_sink_path_safety() -> None:

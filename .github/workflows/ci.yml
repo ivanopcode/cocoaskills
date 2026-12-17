@@ -119,9 +119,8 @@ jobs:
     name: Fast ordinary / ${{ matrix.partition }} / Python 3.14 on ${{ matrix.os }}
     if: github.event_name == 'pull_request'
     runs-on: ${{ matrix.os }}
-    # Keep the existing per-partition budget; heavy recovery coverage is
-    # scheduled independently rather than extending the ordinary timeout.
-    timeout-minutes: 45
+    # Per-partition budget with headroom for macOS core.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

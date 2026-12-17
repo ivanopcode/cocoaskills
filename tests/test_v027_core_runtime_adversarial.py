@@ -202,8 +202,24 @@ def _make_adversarial_spec(
     session_ro = csk_home / "run" / "sessions" / "sess-adv"
     tmp_rw = tmp_path / "sandbox_tmp"
 
-    for d in (user_home, csk_home, ws, home_rw, store_ro, session_ro, tmp_rw):
-        d.mkdir(parents=True, exist_ok=True)
+    for d in (
+        user_home,
+        csk_home,
+        ws,
+        csk_home / "environments",
+        csk_home / "environments" / "slots",
+        csk_home / "environments" / "slots" / "work",
+        csk_home / "environments" / "slots" / "work" / "w1",
+        home_rw,
+        store_ro,
+        csk_home / "run",
+        csk_home / "run" / "sessions",
+        session_ro,
+        tmp_rw,
+    ):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(d, 0o700)
 
     skills_dir = home_rw / "skills"
     skills_dir.mkdir(parents=True, exist_ok=True)
@@ -324,15 +340,25 @@ def _setup_isolated_runtime_env(
     monkeypatch.delenv("CSK_ALLOW_OWNER_SYSTEM_CONFIG", raising=False)
 
     src_dir = tmp_path / f"profile-src-{profile_name}"
-    (src_dir / "context").mkdir(mode=0o700, parents=True, exist_ok=True)
-    (src_dir / "context" / "rules.md").write_text("# Managed Profile Rules\n", encoding="utf-8")
+    src_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ctx_dir = src_dir / "context"
+    ctx_dir.mkdir(mode=0o700, exist_ok=True)
+    rules_path = ctx_dir / "rules.md"
+    rules_path.write_text("# Managed Profile Rules\n", encoding="utf-8")
     manifest = {
         "schema_version": 1,
         "name": profile_name,
         "version": "1.0.0",
         "context": {"modules": [{"path": "rules.md"}]},
     }
-    (src_dir / "agent-context.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest_path = src_dir / "agent-context.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(csk_home, 0o700)
+        os.chmod(src_dir, 0o700)
+        os.chmod(ctx_dir, 0o700)
+        os.chmod(rules_path, 0o600)
+        os.chmod(manifest_path, 0o600)
     assert cli.main(["profile", "install", str(src_dir)]) == exit_codes.EXIT_OK
 
     merged_cfg: dict[str, Any] = {
@@ -489,6 +515,7 @@ async def _raw_tcp_http(port: int, raw_request: bytes) -> tuple[int, dict[str, s
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only symlink, 0600 mode, and macOS Seatbelt compiler audit")
 def test_pillar1_cross_os_seatbelt_compiled_profile_rule_ordering_and_endpoints(tmp_path: Path) -> None:
     """Cross-OS audit of macOS Seatbelt profile rule ordering and mechanical allowed_endpoints[] emission."""
     real_root = tmp_path / "real_root"
@@ -532,7 +559,7 @@ def test_pillar1_cross_os_seatbelt_compiled_profile_rule_ordering_and_endpoints(
         '(deny file-write*\n    (literal (param "WORKSPACE_GIT_DIR"))',
         '(deny file-read* file-write*\n    (subpath (param "DENY_SSH"))',
         "(deny network*)",
-        '(allow network-outbound (remote ip (string-append "localhost:" (param "EP_PORT_0"))))',
+        '(allow network-outbound (remote tcp (string-append "localhost:" (param "EP_PORT_0"))))',
         '(allow network-outbound (remote unix-socket (path-literal (param "EP_SOCK_1"))))',
     ]
     positions = [profile.index(marker) for marker in ordered_markers]
@@ -812,11 +839,13 @@ res["git_commit_rc"] = r_commit.returncode
 res["git_commit_stderr"] = r_commit.stderr
 print(json.dumps(res))
 """
-        prepared = build_sandbox_command(spec, [sys.executable, "-c", child_script], os.environ)
+        # No imports from the test checkout outside the allowed workspace.
+        prepared = build_sandbox_command(spec, [sys.executable, "-I", "-c", child_script], os.environ, cwd=ws)
         try:
             child_env = {**os.environ, **prepared.env_overrides}
             proc = subprocess.run(
                 prepared.argv,
+                cwd=ws,
                 env=child_env,
                 capture_output=True,
                 text=True,
@@ -1250,9 +1279,8 @@ else:
             continue
         target = None
         try:
-            buf = bytearray(1024)
-            fcntl.fcntl(fd_num, F_GETPATH, buf)
-            target = bytes(buf).split(b"\\x00", 1)[0].decode("utf-8", errors="replace")
+            buf = fcntl.fcntl(fd_num, F_GETPATH, bytes(1024))
+            target = buf.split(b"\\x00", 1)[0].decode("utf-8", errors="replace")
         except OSError:
             target = None
         fds.append({{"fd": fd_num, "target": target, "fdinfo_flags": None, "getfl_flags": getfl_flags}})
@@ -1681,9 +1709,8 @@ else:
             continue
         fd_num = int(entry)
         try:
-            buf = bytearray(1024)
-            fcntl.fcntl(fd_num, F_GETPATH, buf)
-            tgt = bytes(buf).split(b"\\x00", 1)[0].decode("utf-8", errors="replace")
+            buf = fcntl.fcntl(fd_num, F_GETPATH, bytes(1024))
+            tgt = buf.split(b"\\x00", 1)[0].decode("utf-8", errors="replace")
         except OSError:
             continue
         if "ownership" in tgt or tgt.endswith("/lease"):

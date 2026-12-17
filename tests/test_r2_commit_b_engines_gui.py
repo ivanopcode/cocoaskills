@@ -298,6 +298,10 @@ def test_linux_rpath_edge_cases_and_pre_custody_before_readelf_ldd(tmp_path: Pat
             os.chmod(bad_lib, 0o755)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="dyld search paths are ':'-separated darwin paths; Windows drive letters contain ':'",
+)
 def test_darwin_rpath_subpaths_and_pre_custody_before_otool(tmp_path: Path) -> None:
     csk_home = tmp_path / "csk"
     mac_root = tmp_path / "mac"

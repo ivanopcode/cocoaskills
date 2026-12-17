@@ -57,8 +57,24 @@ def _make_sample_spec(
     tmp_rw = tmp_path / "sandbox_tmp"
 
     if create_dirs:
-        for d in (user_home, csk_home, ws, home_rw, store_ro, session_ro, tmp_rw):
-            d.mkdir(parents=True, exist_ok=True)
+        for d in (
+            user_home,
+            csk_home,
+            ws,
+            csk_home / "environments",
+            csk_home / "environments" / "slots",
+            csk_home / "environments" / "slots" / "work",
+            csk_home / "environments" / "slots" / "work" / "slot1",
+            home_rw,
+            store_ro,
+            csk_home / "run",
+            csk_home / "run" / "sessions",
+            session_ro,
+            tmp_rw,
+        ):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(d, 0o700)
 
     ro_dirs = (
         (home_rw / "skills",)
@@ -188,6 +204,7 @@ def test_allowed_endpoint_validation() -> None:
         assert exc_port.value.reason_code == "sandbox_spec_invalid"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only macOS Seatbelt compiler validation")
 def test_spec_rejects_duplicate_endpoints_and_unsafe_extra_ro_paths(tmp_path: Path) -> None:
     spec_dup_name = _make_sample_spec(
         tmp_path,
@@ -320,6 +337,7 @@ def test_unavailable_bwrap_or_sandbox_exec_fails_closed(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only macOS Seatbelt compiler audit")
 def test_macos_seatbelt_compiler_rule_order_and_hardening_invariants(tmp_path: Path) -> None:
     toolchain_dir = tmp_path / "toolchain_bin"
     toolchain_dir.mkdir()
@@ -431,7 +449,7 @@ def test_macos_seatbelt_compiler_rule_order_and_hardening_invariants(tmp_path: P
     idx_post_rw_deny_creds = profile.index('(deny file-read* file-write*\n    (subpath (param "DENY_SSH"))')
     idx_deny_net = profile.index("(deny network*)")
     idx_ep_port = profile.index(
-        '(allow network-outbound (remote ip (string-append "localhost:" (param "EP_PORT_0"))))'
+        '(allow network-outbound (remote tcp (string-append "localhost:" (param "EP_PORT_0"))))'
     )
     idx_ep_sock = profile.index(
         '(allow network-outbound (remote unix-socket (path-literal (param "EP_SOCK_1"))))'
@@ -499,6 +517,7 @@ def test_macos_seatbelt_compiler_rule_order_and_hardening_invariants(tmp_path: P
     assert params["EP_SOCK_1"] == os.path.realpath(sock_path)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only macOS Seatbelt compiler audit")
 def test_macos_seatbelt_zero_endpoints_has_no_network_outbound_allows(tmp_path: Path) -> None:
     spec = _make_sample_spec(tmp_path, allowed_endpoints=())
     profile, params = compile_macos_seatbelt_profile(spec)
@@ -508,6 +527,7 @@ def test_macos_seatbelt_zero_endpoints_has_no_network_outbound_allows(tmp_path: 
     assert not any(k.startswith("EP_") for k in params)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only symlink, 0600 mode, and macOS Seatbelt builder")
 def test_macos_sandbox_command_realpath_params_and_non_xcrun_git_path(tmp_path: Path) -> None:
     real_root = tmp_path / "real_root"
     real_root.mkdir()
@@ -1550,6 +1570,7 @@ def test_uds_peer_verification_cross_platform_parsing(monkeypatch: pytest.Monkey
     assert verify_uds_peer_same_uid(_FakeSock(501, 42), expected_uid=502) is False  # type: ignore[arg-type]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only macOS Seatbelt compiler and builder")
 def test_macos_seatbelt_nested_csk_home_carveouts_and_path_dedup(tmp_path: Path) -> None:
     spec = _make_sample_spec(tmp_path)
     profile, params = compile_macos_seatbelt_profile(spec)

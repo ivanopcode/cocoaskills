@@ -11,6 +11,7 @@ from .gateway_connect import ConnectRelayError
 from .gateway_proxy import GatewayProxyError
 from .gateway_sidecar import GatewaySidecarError
 from .locking import LockError
+from .sandbox_runtime import SandboxRuntimeError
 from .transactions import TransactionError
 
 ROOT_COMMANDS = ("agents", "profile", "env", "run")
@@ -107,6 +108,7 @@ def main(argv: list[str], *, non_interactive: bool = False) -> int:
         GatewaySidecarError,
         ConnectRelayError,
         GatewayProxyError,
+        SandboxRuntimeError,
     ) as exc:
         exit_code, default_code = classify_exception(exc)
         print(format_error_line(exc, default_code), file=sys.stderr)

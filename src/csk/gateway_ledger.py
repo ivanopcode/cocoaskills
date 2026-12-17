@@ -14,6 +14,7 @@ Security and privacy invariants:
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
@@ -25,6 +26,7 @@ import stat
 import sys
 import threading
 from typing import Any
+from urllib.parse import unquote
 
 from . import gateway_config, identifiers
 
@@ -35,12 +37,13 @@ VALID_USAGE_GROUP_BY: tuple[str, ...] = ("model", "profile", "slot", "gateway")
 
 MAX_MODEL_EXTRACT_BYTES = 1_048_576  # 1 MiB ceiling for top-level request model parsing
 MAX_USAGE_OBJECT_BYTES = 8_192       # Hard bound for capturing a single JSON "usage" object
-MAX_MODEL_VALUE_BYTES = 256          # Hard bound for capturing a single JSON "model" value
-MAX_JSON_KEY_BYTES = 32              # Keys longer than this are skipped without buffering
+MAX_MODEL_VALUE_BYTES = 1_024        # Hard bound for capturing a single JSON "model" value (supports \uXXXX escapes)
+MAX_JSON_KEY_BYTES = 64              # Keys longer than this are skipped without buffering
 MAX_JSON_STACK_DEPTH = 64
 MAX_LEDGER_LINE_BYTES = 4_096
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
+_PATH_MODEL_RE = re.compile(r"(?:^|/)models/([^/:?#]+)")
 _REFUSAL_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _META_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
 _RELATIVE_SINCE_RE = re.compile(r"^([1-9][0-9]{0,5})([smhdw])$")
@@ -387,20 +390,160 @@ class GatewayUsageRecord:
         )
 
 
-def _ensure_private_parent_dirs(path: Path, *, csk_home: Path | None) -> None:
-    """Create missing parent dirs at ``0700`` while refusing any symlink component."""
+def _open_dir_nofollow_posix(path: Path, *, dir_fd: int | None = None, name: str | None = None) -> int:
+    flags = (
+        os.O_RDONLY
+        | int(getattr(os, "O_DIRECTORY", 0))
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_CLOEXEC", 0))
+    )
+    target: str | Path = name if (dir_fd is not None and name is not None) else path
+    try:
+        fd = os.open(target, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(target, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            raise GatewayLedgerError(
+                "gateway_ledger_unsafe_path",
+                f"symlink or non-directory refused along ledger path: {path}",
+            ) from exc
+        raise GatewayLedgerError(
+            "gateway_ledger_io_error",
+            f"unable to open ledger parent directory: {exc.strerror or exc}",
+        ) from exc
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode):
+        os.close(fd)
+        raise GatewayLedgerError(
+            "gateway_ledger_unsafe_path",
+            f"ledger parent component must be a directory: {path}",
+        )
+    return fd
+
+
+def _check_private_dir_mode_posix(path: Path, info: os.stat_result) -> None:
+    if sys.platform == "win32":
+        return
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise GatewayLedgerError(
+            "gateway_ledger_unsafe_path",
+            f"ledger parent directory must not be group/world accessible: {path}",
+        )
+
+
+def _acquire_file_lock(fd: int) -> None:
+    if sys.platform != "win32":
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    import msvcrt
+
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    except OSError as exc:
+        raise GatewayLedgerError(
+            "gateway_ledger_io_error",
+            f"unable to lock ledger file: {exc.strerror or exc}",
+        ) from exc
+
+
+def _release_file_lock(fd: int) -> None:
+    if sys.platform != "win32":
+        import fcntl
+
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    import msvcrt
+
+    with contextlib.suppress(OSError):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def _clear_nonblock_posix(fd: int) -> None:
+    if sys.platform == "win32":
+        return
+    nonblock = int(getattr(os, "O_NONBLOCK", 0))
+    if not nonblock:
+        return
+    import fcntl
+
+    cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    if cur_flags & nonblock:
+        fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~nonblock)
+
+
+def _walk_standalone_dir_nofollow_posix(target: Path) -> int:
+    """Open an existing standalone directory via component-wise ``O_NOFOLLOW`` from anchor.
+
+    Refuses attacker-controlled user-owned symlink ancestors while permitting
+    root-owned OS-standard root symlinks (e.g. macOS ``/var -> /private/var``).
+    """
+    abs_target = Path(os.path.abspath(os.fspath(target)))
+    parts = abs_target.parts
+    if not parts:
+        return _open_dir_nofollow_posix(abs_target)
+    cur_path = Path(parts[0])
+    cur_fd = _open_dir_nofollow_posix(cur_path)
+    try:
+        for part in parts[1:]:
+            cur_path = cur_path / part
+            try:
+                next_fd = _open_dir_nofollow_posix(cur_path, dir_fd=cur_fd, name=part)
+            except GatewayLedgerError:
+                # Allow root-owned top-level OS symlinks (e.g. macOS /var, /tmp) ONLY.
+                try:
+                    st_link = cur_path.lstat()
+                except OSError as stat_exc:
+                    raise GatewayLedgerError(
+                        "gateway_ledger_unsafe_path",
+                        f"unable to stat ledger ancestor {cur_path}: {stat_exc.strerror or stat_exc}",
+                    ) from stat_exc
+                if (
+                    stat.S_ISLNK(st_link.st_mode)
+                    and st_link.st_uid == 0
+                    and len(cur_path.parts) == 2
+                    and part in {"tmp", "var", "etc"}
+                ):
+                    resolved_dir = Path(os.path.realpath(cur_path))
+                    next_fd = _open_dir_nofollow_posix(resolved_dir)
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _ensure_private_parent_dirs(path: Path, *, csk_home: Path | None) -> int | None:
+    """Create missing parent dirs at ``0700`` while refusing any symlink component.
+
+    On POSIX, returns an open ``O_DIRECTORY | O_NOFOLLOW`` descriptor for
+    ``path.parent`` so callers can open the ledger file atomically via ``dir_fd``.
+    """
     parent = path.parent
     if csk_home is not None:
         home = Path(csk_home)
-        if os.path.lexists(home):
-            h_info = home.lstat()
-            _check_not_symlink_stat(home, h_info)
-            if not stat.S_ISDIR(h_info.st_mode):
-                raise GatewayLedgerError("gateway_ledger_unsafe_path", f"csk_home is not a directory: {home}")
-        else:
-            home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not os.path.lexists(home):
+            try:
+                home.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as exc:
+                raise GatewayLedgerError(
+                    "gateway_ledger_io_error",
+                    f"unable to create csk_home: {exc.strerror or exc}",
+                ) from exc
             if sys.platform != "win32":
-                os.chmod(home, 0o700)
+                with contextlib.suppress(OSError):
+                    os.chmod(home, 0o700)
+        h_info = home.lstat()
+        _check_not_symlink_stat(home, h_info)
+        if not stat.S_ISDIR(h_info.st_mode):
+            raise GatewayLedgerError("gateway_ledger_unsafe_path", f"csk_home is not a directory: {home}")
+        _check_owner_posix(home, h_info)
 
         try:
             rel_parts = parent.relative_to(home).parts
@@ -409,6 +552,48 @@ def _ensure_private_parent_dirs(path: Path, *, csk_home: Path | None) -> None:
                 "gateway_ledger_unsafe_path",
                 f"ledger path escapes csk_home: {path}",
             ) from exc
+
+        if sys.platform != "win32":
+            cur_fd = _open_dir_nofollow_posix(home)
+            try:
+                cur_info = os.fstat(cur_fd)
+                _check_owner_posix(home, cur_info)
+                cur = home
+                for part in rel_parts:
+                    cur = cur / part
+                    created = False
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=cur_fd)
+                        created = True
+                    except FileExistsError:
+                        created = False
+                    except OSError as exc:
+                        raise GatewayLedgerError(
+                            "gateway_ledger_io_error",
+                            f"unable to create ledger parent directory {cur}: {exc.strerror or exc}",
+                        ) from exc
+                    next_fd = _open_dir_nofollow_posix(cur, dir_fd=cur_fd, name=part)
+                    os.close(cur_fd)
+                    cur_fd = next_fd
+                    info = os.fstat(cur_fd)
+                    _check_owner_posix(cur, info)
+                    if created:
+                        fchmod = getattr(os, "fchmod", None)
+                        if callable(fchmod) and stat.S_IMODE(info.st_mode) != 0o700:
+                            fchmod(cur_fd, 0o700)
+                    else:
+                        _check_private_dir_mode_posix(cur, info)
+                resolved_home = home.resolve(strict=False)
+                resolved_parent = parent.resolve(strict=False)
+                if resolved_parent != resolved_home and not resolved_parent.is_relative_to(resolved_home):
+                    raise GatewayLedgerError(
+                        "gateway_ledger_unsafe_path",
+                        f"ledger parent escapes csk_home: {parent}",
+                    )
+                return cur_fd
+            except BaseException:
+                os.close(cur_fd)
+                raise
 
         cur = home
         for part in rel_parts:
@@ -421,11 +606,17 @@ def _ensure_private_parent_dirs(path: Path, *, csk_home: Path | None) -> None:
                         "gateway_ledger_unsafe_path",
                         f"ledger parent component must be a directory: {cur}",
                     )
-                _check_owner_posix(cur, info)
             else:
-                os.mkdir(cur, 0o700)
-                if sys.platform != "win32":
-                    os.chmod(cur, 0o700)
+                try:
+                    os.mkdir(cur, 0o700)
+                except FileExistsError:
+                    info = cur.lstat()
+                    _check_not_symlink_stat(cur, info)
+                    if not stat.S_ISDIR(info.st_mode):
+                        raise GatewayLedgerError(
+                            "gateway_ledger_unsafe_path",
+                            f"ledger parent component must be a directory: {cur}",
+                        )
         resolved_home = home.resolve(strict=False)
         resolved_parent = parent.resolve(strict=False)
         if resolved_parent != resolved_home and not resolved_parent.is_relative_to(resolved_home):
@@ -433,7 +624,7 @@ def _ensure_private_parent_dirs(path: Path, *, csk_home: Path | None) -> None:
                 "gateway_ledger_unsafe_path",
                 f"ledger parent escapes csk_home: {parent}",
             )
-        return
+        return None
 
     # Standalone mode without explicit csk_home: find deepest existing ancestor,
     # refuse symlinks there, and create any missing child directories at 0700.
@@ -448,17 +639,77 @@ def _ensure_private_parent_dirs(path: Path, *, csk_home: Path | None) -> None:
 
     if os.path.lexists(probe):
         info = probe.lstat()
-        _check_not_symlink_stat(probe, info)
-        if not stat.S_ISDIR(info.st_mode):
+        is_trusted_os_root_link = (
+            sys.platform != "win32"
+            and stat.S_ISLNK(info.st_mode)
+            and info.st_uid == 0
+            and len(probe.parts) == 2
+            and probe.name in {"tmp", "var", "etc"}
+        )
+        if not is_trusted_os_root_link:
+            _check_not_symlink_stat(probe, info)
+            if not stat.S_ISDIR(info.st_mode):
+                raise GatewayLedgerError(
+                    "gateway_ledger_unsafe_path",
+                    f"ledger parent must be a directory: {probe}",
+                )
+
+    if sys.platform != "win32":
+        cur_fd = _walk_standalone_dir_nofollow_posix(probe)
+        try:
+            cur = probe
+            for directory in reversed(to_create):
+                part = directory.name
+                cur = cur / part
+                created = False
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    created = False
+                except OSError as exc:
+                    raise GatewayLedgerError(
+                        "gateway_ledger_io_error",
+                        f"unable to create ledger parent directory {cur}: {exc.strerror or exc}",
+                    ) from exc
+                next_fd = _open_dir_nofollow_posix(cur, dir_fd=cur_fd, name=part)
+                os.close(cur_fd)
+                cur_fd = next_fd
+                info = os.fstat(cur_fd)
+                _check_owner_posix(cur, info)
+                if created:
+                    fchmod = getattr(os, "fchmod", None)
+                    if callable(fchmod) and stat.S_IMODE(info.st_mode) != 0o700:
+                        fchmod(cur_fd, 0o700)
+            p_info = os.fstat(cur_fd)
+            _check_owner_posix(parent, p_info)
+            _check_private_dir_mode_posix(parent, p_info)
+            return cur_fd
+        except BaseException:
+            os.close(cur_fd)
+            raise
+
+    # Windows standalone: refuse symlinks and junctions on all existing ancestors.
+    abs_parent = Path(os.path.abspath(os.fspath(parent)))
+    cur_w = Path(abs_parent.anchor) if abs_parent.anchor else Path(".")
+    for part in abs_parent.parts[1:]:
+        cur_w = cur_w / part
+        if not os.path.lexists(cur_w):
+            break
+        w_info = cur_w.lstat()
+        _check_not_symlink_stat(cur_w, w_info)
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and is_junc(cur_w):
             raise GatewayLedgerError(
                 "gateway_ledger_unsafe_path",
-                f"ledger parent must be a directory: {probe}",
+                f"junction refused in ledger path: {cur_w}",
             )
 
     for directory in reversed(to_create):
-        os.mkdir(directory, 0o700)
-        if sys.platform != "win32":
-            os.chmod(directory, 0o700)
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
 
     p_info = parent.lstat()
     _check_not_symlink_stat(parent, p_info)
@@ -467,7 +718,7 @@ def _ensure_private_parent_dirs(path: Path, *, csk_home: Path | None) -> None:
             "gateway_ledger_unsafe_path",
             f"ledger parent must be a directory: {parent}",
         )
-    _check_owner_posix(parent, p_info)
+    return None
 
 
 class GatewayUsageLedger:
@@ -503,85 +754,192 @@ class GatewayUsageLedger:
             raise GatewayLedgerError("gateway_ledger_invalid_record", "serialized ledger record exceeds bound")
 
         with self._lock:
-            _ensure_private_parent_dirs(self._path, csk_home=self._csk_home)
-            if os.path.lexists(self._path):
-                pre_info = self._path.lstat()
-                _check_not_symlink_stat(self._path, pre_info)
-                if not stat.S_ISREG(pre_info.st_mode):
-                    raise GatewayLedgerError(
-                        "gateway_ledger_unsafe_path",
-                        f"ledger target must be a regular file: {self._path}",
-                    )
-                _check_owner_posix(self._path, pre_info)
-
-            flags = (
-                os.O_CREAT
-                | os.O_APPEND
-                | os.O_WRONLY
-                | int(getattr(os, "O_NOFOLLOW", 0))
-                | int(getattr(os, "O_CLOEXEC", 0))
-                | int(getattr(os, "O_BINARY", 0))
-            )
+            parent_fd = _ensure_private_parent_dirs(self._path, csk_home=self._csk_home)
             try:
-                fd = os.open(self._path, flags, 0o600)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                flags = (
+                    os.O_CREAT
+                    | os.O_APPEND
+                    | os.O_WRONLY
+                    | int(getattr(os, "O_NOFOLLOW", 0))
+                    | int(getattr(os, "O_CLOEXEC", 0))
+                    | int(getattr(os, "O_NONBLOCK", 0))
+                    | int(getattr(os, "O_BINARY", 0))
+                )
+                try:
+                    if parent_fd is not None:
+                        fd = os.open(self._path.name, flags, 0o600, dir_fd=parent_fd)
+                    else:
+                        if os.path.lexists(self._path):
+                            pre_info = self._path.lstat()
+                            _check_not_symlink_stat(self._path, pre_info)
+                            if not stat.S_ISREG(pre_info.st_mode):
+                                raise GatewayLedgerError(
+                                    "gateway_ledger_unsafe_path",
+                                    f"ledger target must be a regular file: {self._path}",
+                                )
+                        fd = os.open(self._path, flags, 0o600)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.EMLINK):
+                        raise GatewayLedgerError(
+                            "gateway_ledger_unsafe_path",
+                            f"symlink refused when opening ledger file: {self._path}",
+                        ) from exc
+                    if exc.errno in (errno.EISDIR, errno.ENXIO):
+                        raise GatewayLedgerError(
+                            "gateway_ledger_unsafe_path",
+                            f"ledger target must be a regular file: {self._path}",
+                        ) from exc
                     raise GatewayLedgerError(
-                        "gateway_ledger_unsafe_path",
-                        f"symlink refused when opening ledger file: {self._path}",
+                        "gateway_ledger_io_error",
+                        f"unable to open ledger file: {exc.strerror or exc}",
                     ) from exc
-                raise GatewayLedgerError(
-                    "gateway_ledger_io_error",
-                    f"unable to open ledger file: {exc.strerror or exc}",
-                ) from exc
 
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
-                    raise GatewayLedgerError(
-                        "gateway_ledger_unsafe_path",
-                        f"ledger file must be a regular file: {self._path}",
-                    )
-                _check_owner_posix(self._path, info)
-                if sys.platform != "win32":
-                    fchmod = getattr(os, "fchmod", None)
-                    if callable(fchmod) and stat.S_IMODE(info.st_mode) != 0o600:
-                        fchmod(fd, 0o600)
-                view = memoryview(line_bytes)
-                written = 0
-                while written < len(line_bytes):
-                    n = os.write(fd, view[written:])
-                    if n <= 0:
-                        raise GatewayLedgerError("gateway_ledger_io_error", "short write to ledger file")
-                    written += n
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise GatewayLedgerError(
+                            "gateway_ledger_unsafe_path",
+                            f"ledger file must be a regular file: {self._path}",
+                        )
+                    _clear_nonblock_posix(fd)
+                    if info.st_nlink > 1:
+                        raise GatewayLedgerError(
+                            "gateway_ledger_unsafe_path",
+                            f"hard-linked ledger file refused: {self._path}",
+                        )
+                    _check_owner_posix(self._path, info)
+                    if sys.platform != "win32":
+                        fchmod = getattr(os, "fchmod", None)
+                        if callable(fchmod) and stat.S_IMODE(info.st_mode) != 0o600:
+                            fchmod(fd, 0o600)
+                    _acquire_file_lock(fd)
+                    try:
+                        view = memoryview(line_bytes)
+                        written = 0
+                        while written < len(line_bytes):
+                            n = os.write(fd, view[written:])
+                            if n <= 0:
+                                raise GatewayLedgerError("gateway_ledger_io_error", "short write to ledger file")
+                            written += n
+                    finally:
+                        _release_file_lock(fd)
+                finally:
+                    os.close(fd)
             finally:
-                os.close(fd)
+                if parent_fd is not None:
+                    os.close(parent_fd)
 
 
 # ---------------------------------------------------------------------------
-# Request Model Extraction (Top-Level JSON "model" Only)
+# Request Model Extraction (Top-Level JSON "model" Only + URL Path Fallback)
 # ---------------------------------------------------------------------------
 
 
-def extract_request_model(body: bytes) -> str | None:
+def extract_request_model_with_status(
+    body: bytes,
+    *,
+    allow_partial: bool = False,
+) -> tuple[str | None, bool]:
+    """Extract top-level ``"model"`` plus whether a conflicting/invalid ``"model"`` key was seen.
+
+    Returns ``(model, model_ambiguous)`` where ``model_ambiguous`` is ``True``
+    when one or more top-level ``"model"`` keys were present in the JSON object
+    but conflicted (duplicate keys with different values) or had a non-string /
+    oversized / invalid value.
+    """
+    if not body:
+        return None, False
+    if not allow_partial and len(body) > MAX_MODEL_EXTRACT_BYTES:
+        return None, False
+    view = body[:MAX_MODEL_EXTRACT_BYTES]
+    if view.startswith(b"\xef\xbb\xbf"):
+        view = view[3:]
+    stripped = view.lstrip(b" \t\r\n")
+    if not stripped.startswith(b"{"):
+        return None, False
+    scanner = _StreamingJsonUsageScanner(root_model_only=True)
+    scanner.feed(stripped)
+    truncated = (len(body) > MAX_MODEL_EXTRACT_BYTES) or (allow_partial and not scanner._root_closed)
+    unclosed_model = False
+    if scanner._capturing_model:
+        unclosed_model = True
+    elif scanner._overflow_depth == 0 and scanner._stack and scanner._is_allowed_metadata_scope():
+        top = scanner._stack[-1]
+        if top[0] == "{" and top[3] == "model" and top[2] in ("expect_colon", "expect_value"):
+            unclosed_model = True
+        elif truncated and scanner._capturing_key and not scanner._key_overflow:
+            partial_key = bytes(scanner._key_buf)
+            if b"\\" in partial_key or b"model".startswith(partial_key):
+                unclosed_model = True
+    if unclosed_model:
+        return None, True
+    return scanner.model, bool(scanner._model_seen and scanner.model is None)
+
+
+def extract_request_model(body: bytes, *, allow_partial: bool = False) -> str | None:
     """Extract and sanitize only the top-level ``"model"`` string from a JSON request body.
 
-    Never retains or logs prompts, messages, or other body content. Returns
-    ``None`` safely on empty, invalid, non-object, or oversized payloads.
+    Uses the bounded byte-level JSON scanner so arbitrary-length integers or
+    deeply nested payloads never trigger Python ``json.loads`` DoS errors, and
+    never retains prompts or message bodies. When ``allow_partial=True``, scans
+    up to ``MAX_MODEL_EXTRACT_BYTES`` from a streaming prefix of larger bodies.
     """
-    if not body or len(body) > MAX_MODEL_EXTRACT_BYTES:
-        return None
-    stripped = body.lstrip()
-    if not stripped.startswith(b"{"):
-        return None
+    model, _ambiguous = extract_request_model_with_status(body, allow_partial=allow_partial)
+    return model
+
+
+def extract_model_from_path_with_status(raw_path: str) -> tuple[str | None, bool]:
+    """Extract and sanitize a model identifier from URL paths such as ``/v1beta/models/<id>:generateContent``.
+
+    Returns ``(model, path_model_ambiguous)`` where ``path_model_ambiguous`` is ``True``
+    when multiple ``models/`` segments (including overlapping ``models/models/<id>``),
+    case-variant ``MODELS/<id>``, or invalid/empty model identifiers follow ``models/``.
+    """
+    if not raw_path or not isinstance(raw_path, str):
+        return None, False
+    path_only = raw_path.split("?", 1)[0]
     try:
-        doc = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        return None
-    if not isinstance(doc, dict):
-        return None
-    raw_model = doc.get("model")
-    return sanitize_model_name(raw_model)
+        decoded = unquote(path_only)
+    except Exception:
+        decoded = path_only
+    raw_segs = decoded.split("/")
+    model_indices: list[int] = []
+    for idx, seg in enumerate(raw_segs):
+        if seg.lower() != "models":
+            continue
+        # Trailing `/models` or `/models/` (e.g. OpenAI list-models endpoint) has no model ID.
+        if idx == len(raw_segs) - 1:
+            if model_indices:
+                return None, True
+            continue
+        if idx == len(raw_segs) - 2 and raw_segs[idx + 1] == "":
+            if model_indices:
+                return None, True
+            continue
+        model_indices.append(idx)
+    if not model_indices:
+        return None, False
+    if len(model_indices) > 1:
+        return None, True
+    idx = model_indices[0]
+    if raw_segs[idx] != "models":
+        return None, True
+    candidate_seg = raw_segs[idx + 1]
+    if not candidate_seg:
+        return None, True
+    model_part = candidate_seg.split(":", 1)[0]
+    if model_part.lower() == "models":
+        return None, True
+    sanitized = sanitize_model_name(model_part)
+    if sanitized is None:
+        return None, True
+    return sanitized, False
+
+
+def extract_model_from_path(raw_path: str) -> str | None:
+    """Extract and sanitize a model identifier from URL paths such as ``/v1beta/models/<id>:generateContent``."""
+    model, _ambiguous = extract_model_from_path_with_status(raw_path)
+    return model
 
 
 # ---------------------------------------------------------------------------
@@ -617,7 +975,8 @@ class _StreamingJsonUsageScanner:
         ``response`` object depth (max 256 B).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, root_model_only: bool = False) -> None:
+        self._root_model_only = bool(root_model_only)
         self.input_tokens: int | None = None
         self.output_tokens: int | None = None
         self.cache_read_tokens: int | None = None
@@ -629,6 +988,7 @@ class _StreamingJsonUsageScanner:
         # Each frame: [kind ("{" or "["), parent_key (str | None), state, last_key (str | None)]
         self._stack: list[list[Any]] = []
         self._overflow_depth: int = 0
+        self._root_closed: bool = False
         self._in_string: bool = False
         self._escape: bool = False
         self._in_primitive: bool = False
@@ -639,6 +999,7 @@ class _StreamingJsonUsageScanner:
         self._capturing_model: bool = False
         self._model_buf = bytearray()
         self._model_overflow: bool = False
+        self._model_seen: bool = False
 
         self._capturing_usage: bool = False
         self._usage_depth: int = 0
@@ -656,6 +1017,8 @@ class _StreamingJsonUsageScanner:
             return False
         if len(self._stack) == 1 and self._stack[0][0] == "{":
             return True
+        if self._root_model_only:
+            return False
         if (
             len(self._stack) == 2
             and self._stack[0][0] == "{"
@@ -711,7 +1074,7 @@ class _StreamingJsonUsageScanner:
         if not self._usage_overflow and self._usage_buf:
             try:
                 parsed = json.loads(self._usage_buf.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 parsed = None
             if isinstance(parsed, dict):
                 self._apply_usage_dict(parsed)
@@ -725,20 +1088,34 @@ class _StreamingJsonUsageScanner:
             self._stack[-1][2] = "after_value"
 
     def _finish_model_capture(self) -> None:
+        parsed: Any = None
         if not self._model_overflow and self._model_buf:
             try:
                 parsed = json.loads(self._model_buf.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 parsed = None
-            sanitized = sanitize_model_name(parsed)
+        sanitized = sanitize_model_name(parsed)
+        if self._root_model_only:
             if sanitized is not None:
-                self.model = sanitized
+                if self._model_seen and self.model != sanitized:
+                    # Conflicting duplicate "model" keys must fail closed (avoid parser differentials).
+                    self.model = None
+                elif not self._model_seen:
+                    self.model = sanitized
+            else:
+                # Duplicate/overflowing/invalid "model" key must overwrite any earlier decoy.
+                self.model = None
+            self._model_seen = True
+        elif sanitized is not None:
+            self.model = sanitized
         self._model_buf.clear()
         self._model_overflow = False
         self._capturing_model = False
 
     def feed(self, data: bytes) -> None:
         for b in data:
+            if self._root_closed:
+                return
             # 1. Fast path while capturing a bounded "usage" JSON object.
             if self._capturing_usage:
                 if not self._usage_overflow:
@@ -788,8 +1165,12 @@ class _StreamingJsonUsageScanner:
                         key_name: str | None = None
                         if not self._key_overflow:
                             try:
-                                key_name = self._key_buf.decode("ascii")
-                            except UnicodeDecodeError:
+                                if b"\\" in self._key_buf:
+                                    decoded_key = json.loads(b'"' + bytes(self._key_buf) + b'"')
+                                    key_name = decoded_key if isinstance(decoded_key, str) else None
+                                else:
+                                    key_name = self._key_buf.decode("ascii")
+                            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                                 key_name = None
                         self._key_buf.clear()
                         self._key_overflow = False
@@ -856,7 +1237,17 @@ class _StreamingJsonUsageScanner:
                 if self._stack:
                     top = self._stack[-1]
                     if (
-                        top[0] == "{"
+                        self._root_model_only
+                        and top[0] == "{"
+                        and top[2] == "expect_value"
+                        and top[3] == "model"
+                        and self._is_allowed_metadata_scope()
+                    ):
+                        self.model = None
+                        self._model_seen = True
+                    if (
+                        not self._root_model_only
+                        and top[0] == "{"
                         and top[2] == "expect_value"
                         and top[3] in ("usage", "usageMetadata")
                         and self._is_allowed_metadata_scope()
@@ -882,6 +1273,16 @@ class _StreamingJsonUsageScanner:
                 if self._overflow_depth > 0:
                     self._overflow_depth += 1
                     continue
+                if (
+                    self._root_model_only
+                    and self._stack
+                    and self._stack[-1][0] == "{"
+                    and self._stack[-1][2] == "expect_value"
+                    and self._stack[-1][3] == "model"
+                    and self._is_allowed_metadata_scope()
+                ):
+                    self.model = None
+                    self._model_seen = True
                 parent_key = self._stack[-1][3] if (self._stack and self._stack[-1][0] == "{") else None
                 if len(self._stack) >= MAX_JSON_STACK_DEPTH:
                     self._overflow_depth = 1
@@ -899,6 +1300,8 @@ class _StreamingJsonUsageScanner:
                     self._stack.pop()
                     if self._stack:
                         self._stack[-1][2] = "after_value"
+                    else:
+                        self._root_closed = True
                 continue
 
             if b == 0x3A:  # ':'
@@ -939,6 +1342,17 @@ class _StreamingJsonUsageScanner:
                 continue
 
             # Primitive value token (number, true, false, null).
+            if (
+                self._root_model_only
+                and self._overflow_depth == 0
+                and self._stack
+                and self._stack[-1][0] == "{"
+                and self._stack[-1][2] == "expect_value"
+                and self._stack[-1][3] == "model"
+                and self._is_allowed_metadata_scope()
+            ):
+                self.model = None
+                self._model_seen = True
             self._in_primitive = True
 
     def snapshot(self) -> UsageSnapshot:
@@ -1189,18 +1603,109 @@ def _accumulate_record(bucket: dict[str, Any], rec: GatewayUsageRecord) -> None:
         bucket["cache_write_tokens"] += rec.cache_write_tokens
 
 
+def _open_ledger_for_read_posix(path: Path, *, csk_home: Path | None) -> int | None:
+    """Safely open an existing ledger file read-only via ``dir_fd`` + ``O_NOFOLLOW``.
+
+    Returns ``None`` if the file (or any parent directory) does not exist yet.
+    Refuses symlinks, hardlinks, owner mismatches, and group/world-accessible
+    relative directories beneath ``csk_home``.
+    """
+    parent = path.parent
+    parent_fd: int | None = None
+    if csk_home is not None:
+        home = Path(csk_home)
+        if not os.path.lexists(home):
+            return None
+        home_info = home.lstat()
+        _check_not_symlink_stat(home, home_info)
+        if not stat.S_ISDIR(home_info.st_mode):
+            raise GatewayLedgerError("gateway_ledger_unsafe_path", f"csk_home is not a directory: {home}")
+        _check_owner_posix(home, home_info)
+        try:
+            rel_parts = parent.relative_to(home).parts
+        except ValueError as exc:
+            raise GatewayLedgerError(
+                "gateway_ledger_unsafe_path",
+                f"ledger path escapes csk_home: {path}",
+            ) from exc
+        cur_fd = _open_dir_nofollow_posix(home)
+        try:
+            cur = home
+            for part in rel_parts:
+                cur = cur / part
+                if not os.path.lexists(cur):
+                    os.close(cur_fd)
+                    return None
+                next_fd = _open_dir_nofollow_posix(cur, dir_fd=cur_fd, name=part)
+                os.close(cur_fd)
+                cur_fd = next_fd
+                info = os.fstat(cur_fd)
+                _check_owner_posix(cur, info)
+                _check_private_dir_mode_posix(cur, info)
+            parent_fd = cur_fd
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(cur_fd)
+            raise
+    else:
+        if not os.path.lexists(parent):
+            return None
+        p_info = parent.lstat()
+        _check_not_symlink_stat(parent, p_info)
+        if not stat.S_ISDIR(p_info.st_mode):
+            raise GatewayLedgerError(
+                "gateway_ledger_unsafe_path",
+                f"ledger parent must be a directory: {parent}",
+            )
+        parent_fd = _walk_standalone_dir_nofollow_posix(parent)
+
+    try:
+        if csk_home is None:
+            p_stat = os.fstat(parent_fd)
+            _check_owner_posix(parent, p_stat)
+            _check_private_dir_mode_posix(parent, p_stat)
+        flags = (
+            os.O_RDONLY
+            | int(getattr(os, "O_NOFOLLOW", 0))
+            | int(getattr(os, "O_CLOEXEC", 0))
+            | int(getattr(os, "O_NONBLOCK", 0))
+            | int(getattr(os, "O_BINARY", 0))
+        )
+        try:
+            fd = os.open(path.name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise GatewayLedgerError(
+                    "gateway_ledger_unsafe_path",
+                    f"symlink refused when reading ledger file: {path}",
+                ) from exc
+            raise GatewayLedgerError(
+                "gateway_ledger_io_error",
+                f"unable to open ledger file: {exc.strerror or exc}",
+            ) from exc
+        return fd
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
 def query_usage(
     ledger_path: Path,
     *,
     since: str | None = None,
     group_by: str = "model",
     now_utc: datetime | None = None,
+    csk_home: Path | None = None,
 ) -> dict[str, Any]:
     """Aggregate usage counts and integer token sums from a JSONL ledger file.
 
     Supports ``since`` (``24h``, ``7d``, ``YYYY-MM-DD``, or ISO-8601) and
     ``group_by`` (``model``, ``profile``, ``slot``, or ``gateway``). Refuses
-    symlinks and non-regular files via ``O_NOFOLLOW`` + ``fstat``.
+    symlinks, hardlinks, owner mismatches, and non-regular files via
+    ``dir_fd`` + ``O_NOFOLLOW`` + ``fstat``, reads bounded lines, and recovers
+    leniently from malformed or non-UTF-8 lines.
     """
     if group_by not in VALID_USAGE_GROUP_BY:
         raise GatewayLedgerError(
@@ -1215,33 +1720,62 @@ def query_usage(
     buckets: dict[str, dict[str, Any]] = {}
     skipped_malformed = 0
 
-    if os.path.lexists(path):
-        pre_info = path.lstat()
-        _check_not_symlink_stat(path, pre_info)
-        if not stat.S_ISREG(pre_info.st_mode):
-            raise GatewayLedgerError(
-                "gateway_ledger_unsafe_path",
-                f"ledger file must be a regular file: {path}",
-            )
-        flags = (
-            os.O_RDONLY
-            | int(getattr(os, "O_NOFOLLOW", 0))
-            | int(getattr(os, "O_CLOEXEC", 0))
-            | int(getattr(os, "O_BINARY", 0))
-        )
-        try:
-            fd = os.open(path, flags)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.EMLINK):
+    fd: int | None = None
+    if sys.platform != "win32":
+        fd = _open_ledger_for_read_posix(path, csk_home=csk_home)
+    else:
+        abs_parent_w = Path(os.path.abspath(os.fspath(path.parent)))
+        cur_w = Path(abs_parent_w.anchor) if abs_parent_w.anchor else Path(".")
+        is_junc = getattr(os.path, "isjunction", None)
+        for part in abs_parent_w.parts[1:]:
+            cur_w = cur_w / part
+            if not os.path.lexists(cur_w):
+                break
+            w_st = cur_w.lstat()
+            _check_not_symlink_stat(cur_w, w_st)
+            if callable(is_junc) and is_junc(cur_w):
                 raise GatewayLedgerError(
                     "gateway_ledger_unsafe_path",
-                    f"symlink refused when reading ledger file: {path}",
+                    f"junction refused in ledger path: {cur_w}",
+                )
+        if os.path.lexists(path.parent):
+            p_info = path.parent.lstat()
+            _check_not_symlink_stat(path.parent, p_info)
+            if not stat.S_ISDIR(p_info.st_mode):
+                raise GatewayLedgerError(
+                    "gateway_ledger_unsafe_path",
+                    f"ledger parent must be a directory: {path.parent}",
+                )
+        if os.path.lexists(path):
+            pre_info = path.lstat()
+            _check_not_symlink_stat(path, pre_info)
+            if not stat.S_ISREG(pre_info.st_mode):
+                raise GatewayLedgerError(
+                    "gateway_ledger_unsafe_path",
+                    f"ledger file must be a regular file: {path}",
+                )
+            flags = (
+                os.O_RDONLY
+                | int(getattr(os, "O_NOFOLLOW", 0))
+                | int(getattr(os, "O_CLOEXEC", 0))
+                | int(getattr(os, "O_BINARY", 0))
+            )
+            try:
+                fd = os.open(path, flags)
+            except FileNotFoundError:
+                fd = None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise GatewayLedgerError(
+                        "gateway_ledger_unsafe_path",
+                        f"symlink refused when reading ledger file: {path}",
+                    ) from exc
+                raise GatewayLedgerError(
+                    "gateway_ledger_io_error",
+                    f"unable to open ledger file: {exc.strerror or exc}",
                 ) from exc
-            raise GatewayLedgerError(
-                "gateway_ledger_io_error",
-                f"unable to open ledger file: {exc.strerror or exc}",
-            ) from exc
 
+    if fd is not None:
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
@@ -1249,17 +1783,37 @@ def query_usage(
                     "gateway_ledger_unsafe_path",
                     f"ledger file must be a regular file: {path}",
                 )
-            with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as handle:
+            _clear_nonblock_posix(fd)
+            if info.st_nlink > 1:
+                raise GatewayLedgerError(
+                    "gateway_ledger_unsafe_path",
+                    f"hard-linked ledger file refused: {path}",
+                )
+            _check_owner_posix(path, info)
+            with os.fdopen(fd, "rb") as handle:
                 fd = -1
-                for raw_line in handle:
-                    line = raw_line.strip()
-                    if not line:
+                max_read = MAX_LEDGER_LINE_BYTES + 2
+                while True:
+                    raw_bytes = handle.readline(max_read)
+                    if not raw_bytes:
+                        break
+                    if len(raw_bytes) > MAX_LEDGER_LINE_BYTES and not raw_bytes.endswith(b"\n"):
+                        # Drain remainder of oversized line without buffering it in RAM.
+                        while True:
+                            drain = handle.readline(max_read)
+                            if not drain or drain.endswith(b"\n"):
+                                break
+                        skipped_malformed += 1
+                        continue
+                    stripped_bytes = raw_bytes.strip()
+                    if not stripped_bytes:
                         continue
                     try:
+                        line = stripped_bytes.decode("utf-8", errors="strict")
                         parsed = json.loads(line)
                         rec = GatewayUsageRecord.from_dict(parsed)
                         rec_ts = _parse_iso_utc(rec.ts_utc)
-                    except (json.JSONDecodeError, GatewayLedgerError, TypeError, ValueError):
+                    except (UnicodeDecodeError, json.JSONDecodeError, GatewayLedgerError, TypeError, ValueError):
                         skipped_malformed += 1
                         continue
                     if cutoff is not None and rec_ts < cutoff:
@@ -1271,11 +1825,6 @@ def query_usage(
                         buckets[gkey] = gbucket
                     _accumulate_record(gbucket, rec)
                     _accumulate_record(totals, rec)
-        except UnicodeDecodeError as exc:
-            raise GatewayLedgerError(
-                "gateway_ledger_io_error",
-                f"ledger file is not valid UTF-8: {path}",
-            ) from exc
         finally:
             if fd >= 0:
                 os.close(fd)

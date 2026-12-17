@@ -230,8 +230,13 @@ def _write_epoch_file(
     revoked: bool,
     slot_key: str = "a" * 64,
 ) -> Path:
-    ep_dir = csk_home / "state" / "gateways"
-    ep_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    state_dir = csk_home / "state"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    ep_dir = state_dir / "gateways"
+    ep_dir.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(state_dir, 0o700)
+        os.chmod(ep_dir, 0o700)
     ep_path = ep_dir / f"{gateway_id}.epoch"
     payload = {
         "schema_version": 1,
@@ -1324,6 +1329,7 @@ def test_cli_gateway_usage_aggregations_and_since_filters(
     assert "Total: requests=3" in text_out
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only managed profile install and agent_env resolution")
 def test_agent_run_plan_pins_chain_digest_and_refuses_live_tampering(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1379,10 +1385,15 @@ def test_agent_run_plan_pins_chain_digest_and_refuses_live_tampering(
     monkeypatch.setenv("HOME", str(user_home))
     prof_src = tmp_path / "prof-src"
     prof_src.mkdir(mode=0o700)
-    (prof_src / "agent-context.json").write_text(
+    ctx_path = prof_src / "agent-context.json"
+    ctx_path.write_text(
         json.dumps({"schema_version": 1, "name": "dev", "version": "1.0.0"}),
         encoding="utf-8",
     )
+    if os.name == "posix":
+        os.chmod(csk_home, 0o700)
+        os.chmod(prof_src, 0o700)
+        os.chmod(ctx_path, 0o600)
     assert cli.main(["profile", "install", str(prof_src)]) == cli.EXIT_OK
     fragment = agent_env.resolve_environment(csk_home, "claude_code", "dev", repair=True)
 

@@ -55,7 +55,13 @@ def ticket(home: Path, name: str) -> Path | None:
 
 def _paths(home: Path, name: str) -> dict[str, Path]:
     base = home/"environments"
-    return {"homes":base/"homes"/name, "ownership":base/"ownership"/name, "history":base/"history"/name}
+    return {
+        "homes": base/"homes"/name,
+        "ownership": base/"ownership"/name,
+        "history": base/"history"/name,
+        "slots": base/"slots"/name,
+        "slot_ownership": base/"slot-ownership"/name,
+    }
 
 
 def plan(home: Path, name: str) -> tuple[Path, bytes]:
@@ -145,7 +151,7 @@ def finish(home: Path, name: str, claim: Path) -> None:
     dfd = os.open(staging,os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     try:
         mount = _mount(dfd)
-        order = [k for k in ("homes","history","ownership") if k in raw["roots"]]
+        order = [k for k in ("homes", "history", "ownership", "slots", "slot_ownership") if k in raw["roots"]]
         if raw["phase"] == "prepared" and "homes" in order:
             from .agent_env import MARKER, _bytes, _ownership, _state, managed_home
             live = roots["homes"]
@@ -190,4 +196,11 @@ def finish(home: Path, name: str, claim: Path) -> None:
     finally:
         os.close(dfd)
     staging.rmdir()
+    from . import profile_slots
+    try:
+        _swept, trash_errors = profile_slots.sweep_slot_trash(home, dry_run=False)
+    except (profile_slots.ProfileSlotError, OSError) as exc:
+        raise ProfileError(CODE) from exc
+    if trash_errors:
+        raise ProfileError(CODE)
     claim.unlink()

@@ -51,6 +51,7 @@ from csk import (
     station_runtime,
     station_store,
 )
+from process_state_support import interpreter_images
 
 
 def _write_exec(directory: Path, name: str, body: str) -> Path:
@@ -578,7 +579,7 @@ def test_fix46_clean_exit_relaunch_and_stop_timeout_revoke_sidecar(
             time.sleep(0.1)
         """,
     )
-    resolved_py = str(Path(sys.executable).resolve())
+    resolved_py = interpreter_images()
     obs_base: type[Any] = (
         station_gui_observer.DarwinObserver
         if sys.platform == "darwin"
@@ -590,7 +591,7 @@ def test_fix46_clean_exit_relaunch_and_stop_timeout_revoke_sidecar(
             ident = super().identity(pid)
             if ident is None:
                 return None
-            if str(Path(ident[5]).resolve()) == resolved_py and self.has_argv_flag(pid, str(fake_app)):
+            if str(Path(ident[5]).resolve()) in resolved_py and self.has_argv_flag(pid, str(fake_app)):
                 return (ident[0], ident[1], ident[2], ident[3], ident[4], str(fake_app))
             return ident
 

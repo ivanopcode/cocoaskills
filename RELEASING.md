@@ -132,11 +132,14 @@ When updating `Formula/cocoaskills.rb` in `ivanopcode/homebrew-csk` for a releas
 that adds or updates runtime dependencies, regenerate the Homebrew `resource`
 stanzas (including transitive dependencies such as `anyio`, `certifi`, `idna`,
 `attrs`, `jsonschema-specifications`, and `rpds-py`) pinned to verified SHA-256
-digests matching the constraints above. Note that
-`.github/scripts/bump_homebrew_formula.py` currently expects a single `url` and
-a single `sha256` line in the formula file; when adding `resource` blocks, scope
-its regex replacement to the top-level formula stanza so automated bumps update
-only the package sdist entry and leave vendored resource digests intact.
+digests matching the constraints above. The release workflow bumps the formula
+with `.github/scripts/bump_homebrew_formula.py`. That script rewrites only the
+formula's own `url` and `sha256` rows, which sit at the class-body indentation.
+Rows inside `resource` blocks and platform blocks are nested deeper and keep
+their digests. The script refuses a formula that has zero or several top-level
+rows of either kind, wherever they appear in the class body. It also refuses a
+formula that does not declare exactly one indented `Formula` class. A rerun on
+a formula that already names the release changes nothing.
 
 ## Publish only the mirror later
 

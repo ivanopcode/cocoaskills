@@ -14,6 +14,8 @@ import sys
 
 import pytest
 
+from platform_paths_support import absolute
+
 from csk import agent_config, catalog, cli, config, config_cmd, gateway_config, model_fetchers
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -537,7 +539,7 @@ def test_fix20_locked_set_leaves_preserve_user_narrowing(home: Path) -> None:
                 "allowed_gateway_origins": [GW_ORIGIN, "https://lab.corp.example"],
                 "allowed_model_hosts": ["*.corp.example", "huggingface.co"],
                 "allowed_model_fetchers": ["https", "huggingface"],
-                "local_file_allowed_roots": ["/srv/models"],
+                "local_file_allowed_roots": [absolute("/srv/models")],
             },
         },
     )
@@ -550,22 +552,22 @@ def test_fix20_locked_set_leaves_preserve_user_narrowing(home: Path) -> None:
             "allowed_gateway_origins": ["HTTPS://Gateway.Corp.Example:443"],
             "allowed_model_hosts": ["models.corp.example", "*.eu.corp.example"],
             "allowed_model_fetchers": ["HTTPS"],
-            "local_file_allowed_roots": ["/srv/models/team"],
+            "local_file_allowed_roots": [absolute("/srv/models/team")],
         },
     )
     narrowed = _load(home)
     assert narrowed.network.allowed_gateway_origins == ("HTTPS://Gateway.Corp.Example:443",)
     assert narrowed.network.allowed_model_hosts == ("models.corp.example", "*.eu.corp.example")
     assert narrowed.network.allowed_model_fetchers == ("HTTPS",)
-    assert narrowed.network.local_file_allowed_roots == ("/srv/models/team",)
+    assert narrowed.network.local_file_allowed_roots == (absolute("/srv/models/team"),)
     for widening in (
         {"allowed_gateway_origins": ["https://rogue.example"]},
         {"allowed_model_hosts": ["corp.example"]},
         {"allowed_model_hosts": ["*.example"]},
         {"allowed_model_hosts": None},
         {"allowed_model_fetchers": ["bittorrent"]},
-        {"local_file_allowed_roots": ["/srv"]},
-        {"local_file_allowed_roots": ["/srv/models/../other"]},
+        {"local_file_allowed_roots": [absolute("/srv")]},
+        {"local_file_allowed_roots": [absolute("/srv/models/../other")]},
     ):
         _write_user(home, network=widening)
         with pytest.raises(config.ConfigError, match="^policy_widening_forbidden"):

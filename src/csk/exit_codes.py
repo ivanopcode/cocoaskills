@@ -259,6 +259,7 @@ _IO_CODES = frozenset(
         "gateway_health_probe_failed",
         "gateway_keychain_unavailable",
         "gateway_keychain_locked",
+        "gateway_ledger_io_error",
         "catalog_source_unavailable",
         "model_fetcher_io_error",
         "model_fetcher_network_error",
@@ -327,6 +328,9 @@ _USAGE_CODES = frozenset(
         "project_unknown",
         "gateway_unknown",
         "gateway_alias_invalid",
+        "gateway_ledger_invalid_query",
+        "slot_tag_invalid",
+        "slot_ref_invalid",
         "catalog_unknown",
         "catalog_entry_unknown",
         "local_model_unknown",
@@ -446,6 +450,7 @@ def classify_exception(exc: BaseException) -> tuple[int, str]:
     from .gateway_proxy import GatewayProxyError
     from .gateway_sidecar import GatewaySidecarError
     from .locking import LockError
+    from .sandbox_runtime import SandboxRuntimeError
     from .sources import transport as source_transport
     from .transactions import TransactionError
 
@@ -453,6 +458,14 @@ def classify_exception(exc: BaseException) -> tuple[int, str]:
         return EXIT_LOCK, "lock_conflict"
 
     code = extract_error_code(exc)
+
+    if isinstance(exc, SandboxRuntimeError):
+        typed_sb_code = exc.code if isinstance(exc.code, str) and exc.code else code
+        if typed_sb_code is not None:
+            mapped = classify_code(typed_sb_code)
+            if mapped is not None:
+                return mapped, typed_sb_code
+        return EXIT_POLICY, typed_sb_code or "containment_unavailable"
 
     if isinstance(exc, GatewaySidecarError):
         if code is not None:

@@ -188,13 +188,17 @@ class SandboxProfileConfig:
     enabled: bool = False
     workspace_isolation: WorkspaceIsolationMode = "ro_git_hooks"
     allow_destructive_bypass_in_sandbox: bool = False
+    explicit_fields: frozenset[str] | None = field(default=None, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "enabled": self.enabled,
             "workspace_isolation": self.workspace_isolation,
             "allow_destructive_bypass_in_sandbox": self.allow_destructive_bypass_in_sandbox,
         }
+        if self.explicit_fields is not None:
+            return {k: v for k, v in data.items() if k in self.explicit_fields}
+        return data
 
 
 @dataclass(frozen=True)
@@ -1176,6 +1180,24 @@ def _config_schema(data: dict[str, Any], path: Path) -> int:
                 f"Global config {path} field 'permissions.allow_destructive_bypass_in_sandbox' requires configuration schema 11 or later "
                 f"(got schema_version {schema})."
             )
+        envs_pre_11 = data.get("environments")
+        if isinstance(envs_pre_11, dict):
+            if "sandbox" in envs_pre_11:
+                raise ConfigError(
+                    f"Global config {path} field 'environments.sandbox' requires configuration schema 11 or later "
+                    f"(got schema_version {schema})."
+                )
+            if "allow_slot_cloning" in envs_pre_11:
+                raise ConfigError(
+                    f"Global config {path} field 'environments.allow_slot_cloning' requires configuration schema 11 or later "
+                    f"(got schema_version {schema})."
+                )
+            env_perms_pre_11 = envs_pre_11.get("permissions")
+            if isinstance(env_perms_pre_11, dict) and "sandboxed_bypass" in env_perms_pre_11.values():
+                raise ConfigError(
+                    f"Global config {path} field 'environments.permissions' value 'sandboxed_bypass' requires configuration schema 11 or later "
+                    f"(got schema_version {schema})."
+                )
         projects_pre_11 = data.get("projects")
         if isinstance(projects_pre_11, dict):
             for alias, raw_proj in projects_pre_11.items():
@@ -1230,6 +1252,33 @@ def parse_config(
             wire_net.pop("system_route_floor", None)
             wire_net.pop("system_sensitive_egress_floor", None)
             wire_payload["network"] = wire_net
+        if schema >= 11 and data.get("security_posture") == "hardened":
+            raw_perms = data.get("permissions")
+            if isinstance(raw_perms, dict) and raw_perms.get("allow_destructive_bypass_in_sandbox") is True:
+                raise ConfigError(
+                    "destructive_bypass_forbidden_in_hardened: permissions.allow_destructive_bypass_in_sandbox=true "
+                    "is forbidden in hardened posture"
+                )
+            raw_envs = data.get("environments")
+            if isinstance(raw_envs, dict) and isinstance(raw_envs.get("sandbox"), dict):
+                for prof_name, sb_entry in raw_envs["sandbox"].items():
+                    if isinstance(sb_entry, dict) and sb_entry.get("allow_destructive_bypass_in_sandbox") is True:
+                        raise ConfigError(
+                            f"destructive_bypass_forbidden_in_hardened: environments.sandbox.{prof_name}."
+                            "allow_destructive_bypass_in_sandbox=true is forbidden in hardened posture"
+                        )
+            raw_projs = data.get("projects")
+            if isinstance(raw_projs, dict):
+                for alias, proj_entry in raw_projs.items():
+                    if (
+                        isinstance(proj_entry, dict)
+                        and isinstance(proj_entry.get("sandbox"), dict)
+                        and proj_entry["sandbox"].get("allow_destructive_bypass_in_sandbox") is True
+                    ):
+                        raise ConfigError(
+                            f"destructive_bypass_forbidden_in_hardened: projects.{alias}.sandbox."
+                            "allow_destructive_bypass_in_sandbox=true is forbidden in hardened posture"
+                        )
         validate_wire(f"manager-config-v{schema}", wire_payload)
     skills_root_raw = data.get("skills_root")
     if not isinstance(skills_root_raw, str) or not skills_root_raw or len(skills_root_raw) > 4096:
@@ -1445,6 +1494,28 @@ def parse_config(
     if "security_posture" in data:
         posture_sources["security_posture"] = "lock" if "security_posture" in locked_keys else "explicit"
     environments = data.get("environments", {})
+    if isinstance(environments, dict):
+        for env_map_key, env_err_code in (
+            ("permissions", "environment_config_invalid"),
+            ("sandbox", "sandbox_config_invalid"),
+            ("isolation", "environment_config_invalid"),
+            ("credential_store", "environment_config_invalid"),
+            ("credential_source", "environment_config_invalid"),
+        ):
+            sub_map = environments.get(env_map_key)
+            if isinstance(sub_map, dict):
+                seen_folded: dict[str, str] = {}
+                for k_name in sub_map:
+                    if not isinstance(k_name, str):
+                        continue
+                    fk = k_name.casefold()
+                    prev_k = seen_folded.get(fk)
+                    if prev_k is not None and prev_k != k_name:
+                        raise ConfigError(
+                            f"{env_err_code}: environments.{env_map_key} has case-colliding profile keys "
+                            f"{prev_k!r} and {k_name!r}"
+                        )
+                    seen_folded[fk] = k_name
     environments_sandbox = (
         _parse_environments_sandbox(environments.get("sandbox"), posture=posture)
         if schema >= 11 and isinstance(environments, dict)
@@ -1779,15 +1850,34 @@ def effective_allow_destructive_bypass_in_sandbox(
         return False
     if cfg.permissions.allow_destructive_bypass_in_sandbox is not True:
         return False
+    from . import agent_config as _agent_config
+
+    sandbox_globally_locked = "environments.sandbox" in _agent_config.system_locks()
     if profile is not None:
         root_profile = profile.split("@", 1)[0]
         sb_prof = cfg.environments_sandbox.get(root_profile)
-        if sb_prof is not None and sb_prof.allow_destructive_bypass_in_sandbox is not True:
+        if sb_prof is None:
+            folded = root_profile.casefold()
+            for prof_key, prof_val in cfg.environments_sandbox.items():
+                if prof_key.casefold() == folded:
+                    sb_prof = prof_val
+                    break
+        if sb_prof is None:
+            if sandbox_globally_locked:
+                return False
+        elif sb_prof.allow_destructive_bypass_in_sandbox is not True:
             return False
+    elif sandbox_globally_locked:
+        return False
     if project_id is not None and project_id in cfg.projects:
         sb_proj = cfg.projects[project_id].sandbox
-        if sb_proj is not None and sb_proj.allow_destructive_bypass_in_sandbox is not True:
-            return False
+        if sb_proj is not None:
+            proj_explicit = (
+                sb_proj.explicit_fields is None
+                or "allow_destructive_bypass_in_sandbox" in sb_proj.explicit_fields
+            )
+            if proj_explicit and sb_proj.allow_destructive_bypass_in_sandbox is not True:
+                return False
     return True
 
 
@@ -1947,6 +2037,16 @@ def _parse_network_config(raw: Any, *, schema: int = 10) -> NetworkConfig:
     bindings_raw = raw.get("gateway_bindings", {})
     if not isinstance(bindings_raw, dict):
         raise ConfigError("network_config_invalid: network.gateway_bindings must be an object")
+    seen_bindings_folded: dict[str, str] = {}
+    for bind_k in bindings_raw:
+        if isinstance(bind_k, str):
+            fb = bind_k.casefold()
+            prev_b = seen_bindings_folded.get(fb)
+            if prev_b is not None and prev_b != bind_k:
+                raise ConfigError(
+                    f"network_config_invalid: network.gateway_bindings has case-colliding keys {prev_b!r} and {bind_k!r}"
+                )
+            seen_bindings_folded[fb] = bind_k
     internal_no_proxy_suffixes = _parse_unique_nonempty_str_list(
         raw.get("internal_no_proxy_suffixes"),
         "network.internal_no_proxy_suffixes",
@@ -2140,6 +2240,7 @@ def _parse_sandbox_profile_config(
         enabled=enabled,
         workspace_isolation=ws_iso,
         allow_destructive_bypass_in_sandbox=False if posture == "hardened" else adb_sandbox,
+        explicit_fields=frozenset(raw.keys()),
     )
 
 

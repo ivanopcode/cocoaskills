@@ -1015,6 +1015,13 @@ class ExecutableClosure:
 
 DepCmdRunner = Callable[[Sequence[str], float], tuple[int, str, str]]
 
+# Hang guard for otool, readelf and ldd while csk walks an engine's shared
+# library closure. They answer in milliseconds on an idle machine, but a
+# timeout fails closed as ``local_model_executable_untrusted``, so the guard
+# has to outlast a heavily loaded machine (a running model, a build) instead
+# of measuring speed.
+_DEP_TOOL_TIMEOUT_SECONDS = 60.0
+
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _MAX_CLOSURE_LIBS = 512
 _ELF_MAGIC = b"\x7fELF"
@@ -2153,7 +2160,7 @@ def _discover_linux_shared_libs(
         is_static = False
 
         if injected_runner and readelf_bin:
-            rc, out, err = run_cmd([readelf_bin, "-W", "-d", str(cur)], 10.0)
+            rc, out, err = run_cmd([readelf_bin, "-W", "-d", str(cur)], _DEP_TOOL_TIMEOUT_SECONDS)
             if rc == 0:
                 used_dynamic = True
                 if out.strip().lower() == "there is no dynamic section in this file.":
@@ -2240,7 +2247,7 @@ def _discover_linux_shared_libs(
                     "local_model_executable_untrusted",
                     f"cannot resolve Linux shared libraries for {cur}: ldd is not available",
                 )
-            rc_ldd, out_ldd, err_ldd = run_cmd([ldd_bin, str(cur)], 10.0)
+            rc_ldd, out_ldd, err_ldd = run_cmd([ldd_bin, str(cur)], _DEP_TOOL_TIMEOUT_SECONDS)
             ldd_map, ldd_extra, ldd_static = _parse_ldd_output(out_ldd, err_ldd, binary_path=cur)
             if ldd_static and not needed:
                 continue
@@ -2726,7 +2733,7 @@ def _discover_darwin_dylibs(
             continue
         visited.add(cur_real)
 
-        rc_l, out_l, err_l = run_cmd([otool_bin, "-l", str(cur)], 10.0)
+        rc_l, out_l, err_l = run_cmd([otool_bin, "-l", str(cur)], _DEP_TOOL_TIMEOUT_SECONDS)
         if rc_l != 0:
             raise ModelEngineError(
                 "local_model_executable_untrusted",
@@ -2750,13 +2757,13 @@ def _discover_darwin_dylibs(
 
         self_id: str | None = None
         if cur_real != root_real:
-            rc_d, out_d, _err_d = run_cmd([otool_bin, "-D", str(cur)], 10.0)
+            rc_d, out_d, _err_d = run_cmd([otool_bin, "-D", str(cur)], _DEP_TOOL_TIMEOUT_SECONDS)
             if rc_d == 0:
                 d_lines = [ln.strip() for ln in out_d.splitlines() if ln.strip()]
                 if len(d_lines) >= 2:
                     self_id = d_lines[1]
 
-        rc_L, out_L, err_L = run_cmd([otool_bin, "-L", str(cur)], 10.0)
+        rc_L, out_L, err_L = run_cmd([otool_bin, "-L", str(cur)], _DEP_TOOL_TIMEOUT_SECONDS)
         if rc_L != 0:
             raise ModelEngineError(
                 "local_model_executable_untrusted",

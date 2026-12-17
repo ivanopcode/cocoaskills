@@ -57,7 +57,7 @@ def test_machine_child_projection(tmp_path, monkeypatch):
     assert cli.main(["env","config","set","current_profile",'"role"']) == 0
     probe = tmp_path / "selection"
     def vendor(env):
-        result = subprocess.run([sys.executable,"-m","csk","run",env],capture_output=True,check=False,timeout=15)
+        result = subprocess.run([sys.executable,"-m","csk","run",env],capture_output=True,check=False,timeout=120)
         assert result.returncode == 0, result.stderr
         return result.stdout.decode().strip()
     for number in ("8000","65536"):

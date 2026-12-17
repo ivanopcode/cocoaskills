@@ -15,12 +15,13 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 import contextlib
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
+import hashlib
 import hmac
 import json
 import math
@@ -34,12 +35,12 @@ import stat
 import struct
 import sys
 import time
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 import urllib.parse
-from zoneinfo import ZoneInfo
 
-import h11
-import httpx
+if TYPE_CHECKING:
+    import h11
+    import httpx
 
 from . import gateway_auth, gateway_config, gateway_keychain, gateway_ledger
 
@@ -49,6 +50,7 @@ DEFAULT_AUTH_INJECT_HEADER = "x-gateway-token"
 DEFAULT_AUTH_INJECT_PREFIX = "Bearer "
 MAX_REQUEST_HEADER_BYTES = 65_536
 MAX_EPOCH_FILE_BYTES = 65_536
+MAX_UDS_SOCKET_PATH_BYTES = 96
 DEFAULT_MAX_HEADER_COUNT = 200
 DEFAULT_CONNECT_TIMEOUT = 15.0
 DEFAULT_WRITE_TIMEOUT = 60.0
@@ -72,7 +74,7 @@ CLIENT_PROVIDER_AUTH_HEADERS: frozenset[bytes] = frozenset(
 # Native vendor auth headers unconditionally stripped in brokered_placeholder mode
 # BEFORE injecting ONLY the real credential bound to the exact matched provider prefix.
 BROKERED_STRIP_AUTH_HEADERS: frozenset[bytes] = frozenset(
-    {b"authorization", b"x-api-key", b"chatgpt-account-id", b"x-goog-api-key"}
+    {b"authorization", b"x-api-key", b"chatgpt-account-id", b"x-goog-api-key", b"api-key"}
 )
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _FIXED_HOP_BY_HOP_HEADERS: frozenset[bytes] = frozenset(
@@ -134,6 +136,7 @@ def build_upstream_async_client(
     - ``https://`` upstream proxies keep the gateway ``ssl_context`` (truststore +
       ``ca_bundle_path``) for the proxy TLS handshake as well.
     """
+    import httpx
     if transport is not None:
         return httpx.AsyncClient(
             trust_env=False,
@@ -273,12 +276,25 @@ def _read_epoch_document(epoch_file: Path) -> Any:
     if len(raw) > MAX_EPOCH_FILE_BYTES:
         return _EPOCH_INVALID
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("invalid json constant")),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return _EPOCH_INVALID
     if not isinstance(data, dict):
         return _EPOCH_INVALID
     return data
+
+
+def _epoch_flag_revoked(data: dict[str, Any]) -> bool:
+    """Return True if ``revoked`` is True or non-boolean (fail closed)."""
+    if "revoked" not in data:
+        return False
+    raw = data["revoked"]
+    if not isinstance(raw, bool):
+        return True
+    return raw
 
 
 def read_epoch_revoked(epoch_file: Path) -> bool:
@@ -296,7 +312,7 @@ def read_epoch_revoked(epoch_file: Path) -> bool:
         return False
     if data is _EPOCH_INVALID:
         return True
-    return bool(data.get("revoked", False))
+    return _epoch_flag_revoked(data)
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -363,7 +379,7 @@ class EpochPin:
             if self._seen:
                 self._latched = True
             return self._latched, False
-        if data is _EPOCH_INVALID or bool(data.get("revoked", False)):
+        if data is _EPOCH_INVALID or _epoch_flag_revoked(data):
             self._latched = True
             return True, False
         curr_epoch = data.get("epoch")
@@ -371,7 +387,12 @@ class EpochPin:
         curr_acct = data.get("bound_account_id")
         if (
             isinstance(curr_epoch, bool)
-            or isinstance(curr_gen, bool)
+            or not isinstance(curr_epoch, int)
+            or curr_epoch < 0
+            or (
+                curr_gen is not None
+                and (isinstance(curr_gen, bool) or not isinstance(curr_gen, int) or curr_gen < 0)
+            )
             or (curr_acct is not None and (not isinstance(curr_acct, str) or not curr_acct))
         ):
             self._latched = True
@@ -390,6 +411,7 @@ class EpochPin:
             _is_strict_int(pin_epoch)
             and _is_strict_int(pin_gen)
             and _is_strict_int(curr_epoch)
+            and curr_gen is not None
             and _is_strict_int(curr_gen)
         ):
             if (
@@ -504,12 +526,18 @@ class StaticTokenProvider:
             return self._initial_epoch is not None
         if data is _EPOCH_INVALID:
             return True
-        if bool(data.get("revoked", False)):
+        if _epoch_flag_revoked(data):
             return True
-        if self._initial_epoch is not None:
-            epoch_val = data.get("epoch")
-            if not isinstance(epoch_val, int) or epoch_val != self._initial_epoch:
-                return True
+        epoch_val = data.get("epoch")
+        if isinstance(epoch_val, bool) or not isinstance(epoch_val, int) or epoch_val < 0:
+            return True
+        login_gen = data.get("login_generation")
+        if login_gen is not None and (
+            isinstance(login_gen, bool) or not isinstance(login_gen, int) or login_gen < 0
+        ):
+            return True
+        if self._initial_epoch is not None and epoch_val != self._initial_epoch:
+            return True
         return False
 
     def is_revoked(self) -> bool:
@@ -711,6 +739,127 @@ class StreamingKMPRedactor:
 
 
 _PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+_MAX_VARIANTS_PER_SECRET = 128
+_MAX_TOTAL_SECRET_VARIANTS = 512
+_MAX_NON_PRIORITY_BYTES = 131072
+
+
+def _json_encoder_forms(base: str, *, primary: bool) -> Iterator[str]:
+    """Generate one encoder at a time so a budget stop avoids building the remaining matrix."""
+    lower = base.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
+    if primary:
+        yield lower
+    upper = base.replace("&", r"\u0026").replace("<", r"\u003C").replace(">", r"\u003E")
+    if primary:
+        # Go, System.Text.Json, Gson and PHP with all four JSON_HEX flags.
+        yield (upper.replace("+", r"\u002B").replace("'", r"\u0027")
+               .replace(r"\"", r"\u0022").replace("`", r"\u0060"))
+        yield lower.replace("=", r"\u003d").replace("'", r"\u0027")
+        yield upper.replace("'", r"\u0027").replace(r"\"", r"\u0022")
+        return
+
+    yield lower.replace("'", r"\u0027").replace(r"\"", r"\u0022")
+    yield upper
+    yield upper.replace("+", r"\u002B").replace("'", r"\u0027")
+    yield lower.replace("+", r"\u002b").replace("'", r"\u0027")
+    yield (lower.replace("+", r"\u002b").replace("'", r"\u0027")
+           .replace(r"\"", r"\u0022").replace("`", r"\u0060"))
+    yield upper.replace("=", r"\u003D").replace("'", r"\u0027")
+    if "&" in base and ("<" in base or ">" in base):
+        yield base.replace("<", r"\u003c").replace(">", r"\u003e")
+        yield base.replace("<", r"\u003C").replace(">", r"\u003E")
+        yield base.replace("&", r"\u0026")
+    for special, eq, plus in ((lower, r"\u003d", r"\u002b"), (upper, r"\u003D", r"\u002B")):
+        yield (special.replace("=", eq).replace("+", plus).replace("'", r"\u0027")
+               .replace(r"\"", r"\u0022").replace("`", r"\u0060"))
+
+
+def _iter_entry_tier1_variants(bases: list[tuple[str, str]], *, primary: bool) -> Iterator[bytes]:
+    """Process UTF-8 before ASCII escapes, keeping each slash pair together."""
+    for base_str, encoding in bases:
+        for form in _json_encoder_forms(base_str, primary=primary):
+            if form == base_str:
+                continue  # Both base slash forms are already priority variants.
+            yield form.encode(encoding)
+            if "/" in form:
+                yield form.replace("/", r"\/").encode(encoding)
+
+
+def _iter_entry_tier2_variants(bases: list[tuple[str, str]]) -> Iterator[bytes]:
+    """Yield secondary \\u002f/\\u002F slash escapes and single-char partials for <=256B secrets."""
+    for base_str, encoding in bases:
+        if "/" in base_str:
+            yield base_str.replace("/", r"\u002f").encode(encoding)
+            yield base_str.replace("/", r"\u002F").encode(encoding)
+    for base_str, encoding in bases:
+        if "/" not in base_str:
+            continue
+        for primary in (True, False):
+            for cand in _json_encoder_forms(base_str, primary=primary):
+                if "/" in cand:
+                    yield cand.replace("/", r"\u002f").encode(encoding)
+                    yield cand.replace("/", r"\u002F").encode(encoding)
+    if not bases:
+        return
+    base_str, encoding = bases[0]
+    if not (any(ch in base_str for ch in ("=", "+", "'", "`")) or r"\"" in base_str):
+        return
+    special_lower = (
+        base_str.replace("&", r"\u0026")
+        .replace("<", r"\u003c")
+        .replace(">", r"\u003e")
+    )
+    special_upper = (
+        base_str.replace("&", r"\u0026")
+        .replace("<", r"\u003C")
+        .replace(">", r"\u003E")
+    )
+
+    def _yield_slashes(cand: str) -> Iterator[bytes]:
+        yield cand.encode(encoding)
+        if "/" in cand:
+            yield cand.replace("/", r"\/").encode(encoding)
+            yield cand.replace("/", r"\u002f").encode(encoding)
+            yield cand.replace("/", r"\u002F").encode(encoding)
+
+    eq_lower = (
+        base_str.replace("=", r"\u003d")
+        .replace("+", r"\u002b")
+        .replace("'", r"\u0027")
+        .replace(r"\"", r"\u0022")
+        .replace("`", r"\u0060")
+    )
+    eq_upper = (
+        base_str.replace("=", r"\u003D")
+        .replace("+", r"\u002B")
+        .replace("'", r"\u0027")
+        .replace(r"\"", r"\u0022")
+        .replace("`", r"\u0060")
+    )
+    yield from _yield_slashes(eq_lower)
+    if eq_upper != eq_lower:
+        yield from _yield_slashes(eq_upper)
+    for ch, lo, hi in (
+        ("=", r"\u003d", r"\u003D"),
+        ("+", r"\u002b", r"\u002B"),
+        ("'", r"\u0027", r"\u0027"),
+        (r"\"", r"\u0022", r"\u0022"),
+        ("`", r"\u0060", r"\u0060"),
+    ):
+        if ch in base_str:
+            for base_variant in (base_str, special_lower, special_upper):
+                v_lo = base_variant.replace(ch, lo)
+                v_hi = base_variant.replace(ch, hi)
+                yield from _yield_slashes(v_lo)
+                if v_hi != v_lo:
+                    yield from _yield_slashes(v_hi)
+
+
+@dataclass
+class _VariantStream:
+    minimum: int
+    values: Iterator[bytes]
+    deferred: bytes | None = None
 
 
 def expand_secret_variants(secret_values: Iterable[str | bytes]) -> tuple[bytes, ...]:
@@ -720,70 +869,311 @@ def expand_secret_variants(secret_values: Iterable[str | bytes]) -> tuple[bytes,
       - raw UTF-8 bytes;
       - bearer-stripped token bytes if prefixed with ``Bearer `` (case-insensitive);
       - URL-encoded forms (``quote(..., safe="")``, ``quote_plus``, and lowercase hex);
-      - base64 and URL-safe base64 encodings.
+      - base64 and URL-safe base64 encodings;
+      - fair round-robin bounded JSON-escaped forms (standard, Go/Gson/System.Text.Json/PHP).
     """
     seen: set[bytes] = set()
     ordered: list[bytes] = []
-
-    def _add(item: bytes) -> None:
-        if item and item not in seen:
-            seen.add(item)
-            ordered.append(item)
-
-    def _add_all_encodings(raw: bytes, text: str | None) -> None:
-        _add(raw)
-        if text is not None:
-            q_strict = urllib.parse.quote(text, safe="")
-            _add(q_strict.encode("ascii"))
-            q_strict_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_strict)
-            _add(q_strict_lower.encode("ascii"))
-            q_plus = urllib.parse.quote_plus(text)
-            _add(q_plus.encode("ascii"))
-            q_plus_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_plus)
-            _add(q_plus_lower.encode("ascii"))
-        else:
-            q_bytes = urllib.parse.quote_from_bytes(raw, safe=b"")
-            _add(q_bytes.encode("ascii"))
-            q_bytes_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_bytes)
-            _add(q_bytes_lower.encode("ascii"))
-        _add(base64.b64encode(raw))
-        _add(base64.urlsafe_b64encode(raw))
-
+    # Only the scheme is case-insensitive. Keep all original bytes (including
+    # prefixed encodings), but charge them to the same underlying token.
+    grouped: dict[bytes, dict[bytes, None]] = {}
     for secret in secret_values:
-        if isinstance(secret, str):
-            if not secret:
-                continue
-            raw = secret.encode("utf-8")
-            _add_all_encodings(raw, secret)
-            if len(secret) > 7 and secret[:7].lower() == "bearer ":
-                stripped = secret[7:]
-                if stripped:
-                    _add_all_encodings(stripped.encode("utf-8"), stripped)
-        else:
-            raw = bytes(secret)
-            if not raw:
-                continue
+        raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        if not raw:
+            continue
+        token = raw[7:] if len(raw) > 7 and raw[:7].lower() == b"bearer " else raw
+        grouped.setdefault(token, {token: None})[raw] = None
+    groups = list(grouped.values())
+
+    group_counts: list[int] = [0] * len(groups)
+    group_bytes: list[int] = [0] * len(groups)
+    non_priority_bytes = 0
+
+    def _add_priority(g_idx: int, item: bytes) -> None:
+        if not item or item in seen:
+            return
+        if len(ordered) >= _MAX_TOTAL_SECRET_VARIANTS or group_counts[g_idx] >= _MAX_VARIANTS_PER_SECRET:
+            raise GatewayProxyError("gateway_redaction_capacity_exceeded")
+        seen.add(item)
+        ordered.append(item)
+        group_counts[g_idx] += 1
+
+    # Reserve canonical UTF-8 output for short tokens. Optional variants share
+    # the remaining budget without favoring the first input in a chain.
+    group_canonical: list[list[_VariantStream]] = [[] for _ in groups]
+    group_alternates: list[list[_VariantStream]] = [[] for _ in groups]
+    group_tier1_gens: list[list[_VariantStream]] = [[] for _ in groups]
+    group_tier2_gens: list[list[_VariantStream]] = [[] for _ in groups]
+
+    # Tier 0 (priority=True, never dropped): raw, base64, URL, and base JSON across ALL secrets.
+    for g_idx, entries in enumerate(groups):
+        for index, raw in enumerate(entries):
             try:
-                decoded: str | None = raw.decode("utf-8")
+                text: str | None = raw.decode("utf-8")
             except UnicodeDecodeError:
-                decoded = None
-            _add_all_encodings(raw, decoded)
-            if len(raw) > 7 and raw[:7].lower() == b"bearer ":
-                stripped_raw = raw[7:]
-                if stripped_raw:
-                    try:
-                        stripped_dec: str | None = stripped_raw.decode("utf-8")
-                    except UnicodeDecodeError:
-                        stripped_dec = None
-                    _add_all_encodings(stripped_raw, stripped_dec)
+                text = None
+            _add_priority(g_idx, raw)
+            b64 = base64.b64encode(raw)
+            _add_priority(g_idx, b64)
+            _add_priority(g_idx, b64.rstrip(b"="))
+            b64u = base64.urlsafe_b64encode(raw)
+            _add_priority(g_idx, b64u)
+            _add_priority(g_idx, b64u.rstrip(b"="))
+
+            if text is not None:
+                q_strict = urllib.parse.quote(text, safe="")
+                _add_priority(g_idx, q_strict.encode("ascii"))
+                q_strict_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_strict)
+                _add_priority(g_idx, q_strict_lower.encode("ascii"))
+                q_slash = urllib.parse.quote(text, safe="/")
+                _add_priority(g_idx, q_slash.encode("ascii"))
+                q_slash_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_slash)
+                _add_priority(g_idx, q_slash_lower.encode("ascii"))
+                q_plus = urllib.parse.quote_plus(text)
+                _add_priority(g_idx, q_plus.encode("ascii"))
+                q_plus_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_plus)
+                _add_priority(g_idx, q_plus_lower.encode("ascii"))
+
+                json_escaped_str = json.dumps(text, ensure_ascii=False)[1:-1]
+                json_escaped_ascii_str = json.dumps(text, ensure_ascii=True)[1:-1]
+                json_escaped_ascii_upper = re.sub(
+                    r"\\u[0-9a-f]{4}",
+                    lambda m: r"\u" + m.group(0)[2:].upper(),
+                    json_escaped_ascii_str,
+                )
+                bases: list[tuple[str, str]] = [(json_escaped_str, "utf-8")]
+                if json_escaped_ascii_str != json_escaped_str:
+                    bases.append((json_escaped_ascii_str, "ascii"))
+                if (
+                    json_escaped_ascii_upper != json_escaped_ascii_str
+                    and json_escaped_ascii_upper != json_escaped_str
+                ):
+                    bases.append((json_escaped_ascii_upper, "ascii"))
+                for j_str, j_enc in bases:
+                    j_bytes = j_str.encode(j_enc)
+                    _add_priority(g_idx, j_bytes)
+                    if "/" in j_str:
+                        _add_priority(g_idx, j_str.replace("/", r"\/").encode(j_enc))
+
+                raw_len = len(raw)
+                base_min = min(len(j_str.encode(j_enc)) for j_str, j_enc in bases)
+                # Finish the bare UTF-8 encoders of every group before redundant
+                # prefixed or alternate-case encodings can consume their share.
+                pending = bases
+                if index == 0:
+                    canonical = _iter_entry_tier1_variants(bases[:1], primary=True)
+                    if raw_len <= 256:
+                        for item in canonical:
+                            if item in seen:
+                                continue
+                            if non_priority_bytes + len(item) > _MAX_NON_PRIORITY_BYTES:
+                                raise GatewayProxyError("gateway_redaction_capacity_exceeded")
+                            _add_priority(g_idx, item)
+                            group_bytes[g_idx] += len(item)
+                            non_priority_bytes += len(item)
+                    else:
+                        group_canonical[g_idx].append(_VariantStream(base_min, canonical))
+                    # Alternate UTF-8 spellings share a round with ASCII forms.
+                    group_alternates[g_idx].append(
+                        _VariantStream(base_min, _iter_entry_tier1_variants(bases[:1], primary=False))
+                    )
+                    pending = bases[1:]
+                if pending:
+                    group_alternates[g_idx].append(
+                        _VariantStream(base_min, _iter_entry_tier1_variants(pending, primary=True))
+                    )
+                    group_tier1_gens[g_idx].append(
+                        _VariantStream(base_min, _iter_entry_tier1_variants(pending, primary=False))
+                    )
+                if raw_len <= 256:
+                    group_tier2_gens[g_idx].append(_VariantStream(base_min, _iter_entry_tier2_variants(bases)))
+            else:
+                q_bytes = urllib.parse.quote_from_bytes(raw, safe=b"")
+                _add_priority(g_idx, q_bytes.encode("ascii"))
+                q_bytes_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_bytes)
+                _add_priority(g_idx, q_bytes_lower.encode("ascii"))
+                q_bytes_slash = urllib.parse.quote_from_bytes(raw, safe=b"/")
+                _add_priority(g_idx, q_bytes_slash.encode("ascii"))
+                q_bytes_slash_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_bytes_slash)
+                _add_priority(g_idx, q_bytes_slash_lower.encode("ascii"))
+
+    fair_group_byte_budget = max(1, _MAX_NON_PRIORITY_BYTES // max(1, len(groups)))
+
+    def _drain_round_robin(
+        tier_gens: list[list[_VariantStream]],
+        *,
+        per_group_byte_cap: int | None,
+    ) -> None:
+        nonlocal non_priority_bytes
+        if len(ordered) >= _MAX_TOTAL_SECRET_VARIANTS:
+            return
+        cursors: list[int] = [0] * len(tier_gens)
+        while len(ordered) < _MAX_TOTAL_SECRET_VARIANTS:
+            progress = False
+            # Reclaim unused capacity in order of bytes already charged.
+            for g_idx in sorted(range(len(tier_gens)), key=group_bytes.__getitem__):
+                entry_gens = tier_gens[g_idx]
+                if len(ordered) >= _MAX_TOTAL_SECRET_VARIANTS:
+                    return
+                if not entry_gens or group_counts[g_idx] >= _MAX_VARIANTS_PER_SECRET:
+                    entry_gens.clear()
+                    continue
+                if per_group_byte_cap is not None and group_bytes[g_idx] >= per_group_byte_cap:
+                    continue
+                emitted = False
+                tried_entries = 0
+                while entry_gens and not emitted and tried_entries < len(entry_gens):
+                    c_idx = cursors[g_idx] % len(entry_gens)
+                    slot = entry_gens[c_idx]
+                    min_len = slot.minimum
+                    if non_priority_bytes + min_len > _MAX_NON_PRIORITY_BYTES:
+                        entry_gens.pop(c_idx)
+                        continue
+                    if per_group_byte_cap is not None and group_bytes[g_idx] + min_len > per_group_byte_cap:
+                        cursors[g_idx] = (c_idx + 1) % len(entry_gens)
+                        tried_entries += 1
+                        continue
+                    oversized_skips = 0
+                    while True:
+                        if slot.deferred is not None:
+                            cand = slot.deferred
+                            slot.deferred = None
+                        else:
+                            try:
+                                cand = next(slot.values)
+                            except StopIteration:
+                                entry_gens.pop(c_idx)
+                                break
+                        if not cand or cand in seen:
+                            continue
+                        if non_priority_bytes + len(cand) > _MAX_NON_PRIORITY_BYTES:
+                            oversized_skips += 1
+                            if oversized_skips >= 2:
+                                entry_gens.pop(c_idx)
+                                break
+                            continue
+                        if per_group_byte_cap is not None and group_bytes[g_idx] + len(cand) > per_group_byte_cap:
+                            # Defer oversized candidate for the reclaim pass without burning other groups' fair budget.
+                            slot.deferred = cand
+                            cursors[g_idx] = (c_idx + 1) % len(entry_gens)
+                            tried_entries += 1
+                            break
+                        seen.add(cand)
+                        ordered.append(cand)
+                        group_counts[g_idx] += 1
+                        group_bytes[g_idx] += len(cand)
+                        non_priority_bytes += len(cand)
+                        cursors[g_idx] = (c_idx + 1) % len(entry_gens)
+                        emitted = True
+                        progress = True
+                        break
+            if not progress:
+                break
+
+    for tier in (group_canonical, group_alternates, group_tier1_gens, group_tier2_gens):
+        _drain_round_robin(tier, per_group_byte_cap=fair_group_byte_budget)
+        _drain_round_robin(tier, per_group_byte_cap=None)
     return tuple(ordered)
+
+
+@dataclass(frozen=True)
+class _CompiledMultiSecretAutomaton:
+    needle_count: int
+    max_needle_len: int
+    transitions: tuple[dict[int, int], ...]
+    fail: tuple[int, ...]
+    depths: tuple[int, ...]
+    extensible_depths: tuple[int, ...]
+    match_lens: tuple[int, ...]
+    single_first_byte: bytes | None
+    first_byte_re: re.Pattern[bytes] | None
+
+
+def _digest_needles(needles: tuple[bytes, ...]) -> bytes:
+    h = hashlib.sha256()
+    for n in needles:
+        h.update(f"{len(n)}:".encode("ascii"))
+        h.update(n)
+        h.update(b"\x00")
+    return h.digest()
+
+
+def _compile_multi_secret_automaton(needles: tuple[bytes, ...]) -> _CompiledMultiSecretAutomaton:
+    max_needle_len = max(len(n) for n in needles)
+    transitions: list[dict[int, int]] = [{}]
+    depths: list[int] = [0]
+    match_lens: list[int] = [0]
+
+    for needle in needles:
+        state = 0
+        for byte_val in needle:
+            nxt = transitions[state].get(byte_val)
+            if nxt is None:
+                nxt = len(transitions)
+                transitions[state][byte_val] = nxt
+                transitions.append({})
+                depths.append(depths[state] + 1)
+                match_lens.append(0)
+            state = nxt
+        if len(needle) > match_lens[state]:
+            match_lens[state] = len(needle)
+
+    fail: list[int] = [0] * len(transitions)
+    bfs_order: list[int] = [0]
+    queue: deque[int] = deque()
+    for nxt in transitions[0].values():
+        fail[nxt] = 0
+        queue.append(nxt)
+
+    while queue:
+        u = queue.popleft()
+        bfs_order.append(u)
+        for byte_val, v in transitions[u].items():
+            queue.append(v)
+            f = fail[u]
+            while f != 0 and byte_val not in transitions[f]:
+                f = fail[f]
+            fail[v] = transitions[f].get(byte_val, 0)
+            if match_lens[fail[v]] > match_lens[v]:
+                match_lens[v] = match_lens[fail[v]]
+
+    # Longest suffix at each state that can still extend to a longer needle in the trie.
+    # Strictly <= max_needle_len - 1 because any state at depth == max_needle_len is a leaf.
+    extensible_depths: list[int] = [0] * len(transitions)
+    for u in bfs_order:
+        if u == 0:
+            extensible_depths[u] = 0
+        elif transitions[u]:
+            extensible_depths[u] = depths[u]
+        else:
+            extensible_depths[u] = extensible_depths[fail[u]]
+
+    first_bytes = bytes(sorted(transitions[0].keys()))
+    single_first_byte: bytes | None = first_bytes if len(first_bytes) == 1 else None
+    first_byte_re: re.Pattern[bytes] | None = (
+        None
+        if single_first_byte is not None
+        else re.compile(b"[" + re.escape(first_bytes) + b"]")
+    )
+    return _CompiledMultiSecretAutomaton(
+        needle_count=len(needles),
+        max_needle_len=max_needle_len,
+        transitions=tuple(transitions),
+        fail=tuple(fail),
+        depths=tuple(depths),
+        extensible_depths=tuple(extensible_depths),
+        match_lens=tuple(match_lens),
+        single_first_byte=single_first_byte,
+        first_byte_re=first_byte_re,
+    )
 
 
 class MultiSecretStreamingRedactor:
     """Multi-pattern streaming failure-automaton (Aho-Corasick / multi-KMP) redactor.
 
     Redacts every secret needle simultaneously across arbitrary response chunk
-    boundaries with mathematically bounded holdback:
+    boundaries without leaking suffixes on prefix-sharing, nested, or overlapping
+    secrets, while maintaining mathematically bounded holdback:
 
         ``0 <= holdback_len <= max(len(needle) for needle in needles) - 1``
 
@@ -795,6 +1185,7 @@ class MultiSecretStreamingRedactor:
         needles: Iterable[bytes | str],
         *,
         replacement: bytes = b"[REDACTED]",
+        automaton_cache: dict[bytes, _CompiledMultiSecretAutomaton] | None = None,
     ) -> None:
         deduped: list[bytes] = []
         seen: set[bytes] = set()
@@ -806,59 +1197,34 @@ class MultiSecretStreamingRedactor:
         if not deduped:
             raise ValueError("redactor requires at least one non-empty secret needle")
 
-        self._needles: tuple[bytes, ...] = tuple(deduped)
-        self._max_needle_len: int = max(len(n) for n in deduped)
+        needles_key = tuple(sorted(deduped))
+        if automaton_cache is not None:
+            cache_digest = _digest_needles(needles_key)
+            compiled = automaton_cache.get(cache_digest)
+            if compiled is None:
+                compiled = _compile_multi_secret_automaton(needles_key)
+                automaton_cache.clear()
+                automaton_cache[cache_digest] = compiled
+        else:
+            compiled = _compile_multi_secret_automaton(needles_key)
+        self._compiled: _CompiledMultiSecretAutomaton = compiled
+        self._needle_count: int = compiled.needle_count
+        self._max_needle_len: int = compiled.max_needle_len
         self._replacement: bytes = replacement
+        self._transitions: tuple[dict[int, int], ...] = compiled.transitions
+        self._fail: tuple[int, ...] = compiled.fail
+        self._depths: tuple[int, ...] = compiled.depths
+        self._extensible_depths: tuple[int, ...] = compiled.extensible_depths
+        self._match_lens: tuple[int, ...] = compiled.match_lens
+        self._single_first_byte: bytes | None = compiled.single_first_byte
+        self._first_byte_re: re.Pattern[bytes] | None = compiled.first_byte_re
 
-        # Build Aho-Corasick trie + failure links + longest match length at each state.
-        transitions: list[dict[int, int]] = [{}]
-        depths: list[int] = [0]
-        match_lens: list[int] = [0]
-
-        for needle in deduped:
-            state = 0
-            for byte_val in needle:
-                nxt = transitions[state].get(byte_val)
-                if nxt is None:
-                    nxt = len(transitions)
-                    transitions[state][byte_val] = nxt
-                    transitions.append({})
-                    depths.append(depths[state] + 1)
-                    match_lens.append(0)
-                state = nxt
-            if len(needle) > match_lens[state]:
-                match_lens[state] = len(needle)
-
-        fail: list[int] = [0] * len(transitions)
-        queue: deque[int] = deque()
-        for nxt in transitions[0].values():
-            fail[nxt] = 0
-            queue.append(nxt)
-
-        while queue:
-            u = queue.popleft()
-            for byte_val, v in transitions[u].items():
-                queue.append(v)
-                f = fail[u]
-                while f != 0 and byte_val not in transitions[f]:
-                    f = fail[f]
-                fail[v] = transitions[f].get(byte_val, 0)
-                if match_lens[fail[v]] > match_lens[v]:
-                    match_lens[v] = match_lens[fail[v]]
-
-        self._transitions: tuple[dict[int, int], ...] = tuple(transitions)
-        self._fail: tuple[int, ...] = tuple(fail)
-        self._depths: tuple[int, ...] = tuple(depths)
-        self._match_lens: tuple[int, ...] = tuple(match_lens)
-        first_bytes = bytes(sorted(transitions[0].keys()))
-        self._single_first_byte: bytes | None = first_bytes if len(first_bytes) == 1 else None
-        self._first_byte_re: re.Pattern[bytes] | None = (
-            None
-            if self._single_first_byte is not None
-            else re.compile(b"[" + re.escape(first_bytes) + b"]")
-        )
         self._state: int = 0
         self._pending: bytearray = bytearray()
+        self._buf_start: int = 0
+        self._pos: int = 0
+        self._intervals: list[list[int]] = []
+        self._active_redaction_end: int = 0
 
     @classmethod
     def from_secrets(
@@ -867,19 +1233,27 @@ class MultiSecretStreamingRedactor:
         *,
         replacement: bytes = b"[REDACTED]",
         expand_variants: bool = True,
+        extra_needles: Iterable[bytes] = (),
+        automaton_cache: dict[bytes, _CompiledMultiSecretAutomaton] | None = None,
     ) -> MultiSecretStreamingRedactor | None:
         """Build a redactor for all provided secrets (expanding variants when requested)."""
         if expand_variants:
-            needles = expand_secret_variants(secret_values)
+            needles_list = list(expand_secret_variants(secret_values))
         else:
-            needles = tuple(
+            needles_list = [
                 s.encode("utf-8") if isinstance(s, str) else bytes(s)
                 for s in secret_values
                 if s
-            )
-        if not needles:
+            ]
+        if extra_needles:
+            seen_needles = set(needles_list)
+            for pat in extra_needles:
+                if pat and pat not in seen_needles:
+                    seen_needles.add(pat)
+                    needles_list.append(pat)
+        if not needles_list:
             return None
-        return cls(needles, replacement=replacement)
+        return cls(tuple(needles_list), replacement=replacement, automaton_cache=automaton_cache)
 
     @property
     def max_needle_len(self) -> int:
@@ -887,103 +1261,201 @@ class MultiSecretStreamingRedactor:
 
     @property
     def needle_count(self) -> int:
-        return len(self._needles)
+        return self._needle_count
 
     @property
     def holdback_len(self) -> int:
         """Current number of held-back bytes (strictly <= max_needle_len - 1)."""
         return len(self._pending)
 
-    def _run_chunk(
+    @staticmethod
+    def _record_interval(
+        intervals: list[list[int]],
+        active_redaction_end: int,
+        start: int,
+        end: int,
+    ) -> int:
+        if end <= active_redaction_end:
+            return active_redaction_end
+        if start < active_redaction_end:
+            active_redaction_end = end
+            while intervals and intervals[0][0] < active_redaction_end:
+                if intervals[0][1] > active_redaction_end:
+                    active_redaction_end = intervals[0][1]
+                intervals.pop(0)
+            return active_redaction_end
+        while intervals and intervals[-1][1] > start:
+            prev_s, prev_e = intervals.pop()
+            if prev_s < start:
+                start = prev_s
+            if prev_e > end:
+                end = prev_e
+        if start < active_redaction_end:
+            if end > active_redaction_end:
+                active_redaction_end = end
+            return active_redaction_end
+        intervals.append([start, end])
+        return active_redaction_end
+
+    def _flush_up_to(
+        self,
+        out: bytearray,
+        buf: bytearray,
+        buf_start: int,
+        intervals: list[list[int]],
+        active_redaction_end: int,
+        limit: int,
+    ) -> tuple[int, int]:
+        if limit <= buf_start:
+            return buf_start, active_redaction_end
+        cursor = buf_start
+        if cursor < active_redaction_end:
+            cursor = min(limit, active_redaction_end)
+        while intervals and intervals[0][0] < limit:
+            iv_s, iv_e = intervals[0]
+            if iv_e <= cursor:
+                intervals.pop(0)
+                continue
+            if iv_s > cursor:
+                out.extend(buf[cursor - buf_start : iv_s - buf_start])
+                cursor = iv_s
+            out.extend(self._replacement)
+            intervals.pop(0)
+            if iv_e > active_redaction_end:
+                active_redaction_end = iv_e
+            cursor = min(limit, active_redaction_end)
+        if cursor < limit:
+            out.extend(buf[cursor - buf_start : limit - buf_start])
+        drop = limit - buf_start
+        del buf[:drop]
+        return limit, active_redaction_end
+
+    def _process_stream(
         self,
         chunk: bytes,
         state: int,
-        pending: bytearray,
-    ) -> tuple[bytes, int]:
+        buf: bytearray,
+        buf_start: int,
+        stream_pos: int,
+        intervals: list[list[int]],
+        active_redaction_end: int,
+    ) -> tuple[bytes, int, int, int, int]:
         if not chunk:
-            return b"", state
+            return b"", state, buf_start, stream_pos, active_redaction_end
         transitions = self._transitions
         fail = self._fail
-        depths = self._depths
+        extensible = self._extensible_depths
         match_lens = self._match_lens
-        replacement = self._replacement
         single_first = self._single_first_byte
         first_re = self._first_byte_re
         out = bytearray()
 
-        pos = 0
+        idx_in_chunk = 0
         chunk_len = len(chunk)
-        while pos < chunk_len:
-            if state == 0:
+        while idx_in_chunk < chunk_len:
+            if state == 0 and not buf and not intervals and stream_pos >= active_redaction_end:
                 if single_first is not None:
-                    idx = chunk.find(single_first, pos)
+                    found = chunk.find(single_first, idx_in_chunk)
                 else:
                     assert first_re is not None
-                    m = first_re.search(chunk, pos)
-                    idx = m.start() if m is not None else -1
-                if idx == -1:
-                    out.extend(chunk[pos:])
+                    m = first_re.search(chunk, idx_in_chunk)
+                    found = m.start() if m is not None else -1
+                if found == -1:
+                    span = chunk_len - idx_in_chunk
+                    out.extend(chunk[idx_in_chunk:])
+                    stream_pos += span
+                    buf_start = stream_pos
                     break
-                if idx > pos:
-                    out.extend(chunk[pos:idx])
-                pos = idx
+                if found > idx_in_chunk:
+                    span = found - idx_in_chunk
+                    out.extend(chunk[idx_in_chunk:found])
+                    stream_pos += span
+                    buf_start = stream_pos
+                idx_in_chunk = found
 
-            b = chunk[pos]
-            pos += 1
+            b = chunk[idx_in_chunk]
+            idx_in_chunk += 1
+            buf.append(b)
+            stream_pos += 1
+
             while state != 0 and b not in transitions[state]:
-                next_state = fail[state]
-                drop = len(pending) - depths[next_state]
-                if drop > 0:
-                    out.extend(pending[:drop])
-                    del pending[:drop]
-                state = next_state
-
+                state = fail[state]
             nxt = transitions[state].get(b)
             if nxt is not None:
                 state = nxt
-                pending.append(b)
                 mlen = match_lens[state]
                 if mlen > 0:
-                    safe_prefix = len(pending) - mlen
-                    if safe_prefix > 0:
-                        out.extend(pending[:safe_prefix])
-                    out.extend(replacement)
-                    pending.clear()
-                    state = 0
-            else:
-                out.append(b)
+                    active_redaction_end = self._record_interval(
+                        intervals,
+                        active_redaction_end,
+                        stream_pos - mlen,
+                        stream_pos,
+                    )
 
-        return bytes(out), state
+            safe_end = stream_pos - extensible[state]
+            if safe_end > buf_start:
+                buf_start, active_redaction_end = self._flush_up_to(
+                    out, buf, buf_start, intervals, active_redaction_end, safe_end
+                )
+
+        return bytes(out), state, buf_start, stream_pos, active_redaction_end
 
     def feed(self, chunk: bytes) -> bytes:
         """Process ``chunk`` and emit all bytes guaranteed not to complete a match."""
-        emitted, self._state = self._run_chunk(chunk, self._state, self._pending)
+        (
+            emitted,
+            self._state,
+            self._buf_start,
+            self._pos,
+            self._active_redaction_end,
+        ) = self._process_stream(
+            chunk,
+            self._state,
+            self._pending,
+            self._buf_start,
+            self._pos,
+            self._intervals,
+            self._active_redaction_end,
+        )
         return emitted
 
     def finalize(self) -> bytes:
         """Flush any remaining held-back partial prefix bytes on clean EOF and reset."""
-        if not self._pending:
-            self._state = 0
-            return b""
-        tail = bytes(self._pending)
-        self._pending.clear()
-        self._state = 0
-        return tail
+        out = bytearray()
+        if self._pending or self._intervals:
+            self._flush_up_to(
+                out,
+                self._pending,
+                self._buf_start,
+                self._intervals,
+                self._active_redaction_end,
+                self._pos,
+            )
+        self.reset()
+        return bytes(out)
 
     def reset(self) -> None:
         """Discard any held-back partial match (e.g. on aborted/revoked stream)."""
         self._pending.clear()
+        self._intervals.clear()
         self._state = 0
+        self._buf_start = 0
+        self._pos = 0
+        self._active_redaction_end = 0
 
     def redact_bytes(self, data: bytes) -> bytes:
         """Stateless one-shot redaction of ``data`` without mutating stream state."""
         if not data:
             return b""
-        local_pending = bytearray()
-        head, _ = self._run_chunk(data, 0, local_pending)
-        if local_pending:
-            return head + bytes(local_pending)
-        return head
+        local_buf = bytearray()
+        local_intervals: list[list[int]] = []
+        head, _, buf_start, stream_pos, active_end = self._process_stream(
+            data, 0, local_buf, 0, 0, local_intervals, 0
+        )
+        tail = bytearray()
+        if local_buf or local_intervals:
+            self._flush_up_to(tail, local_buf, buf_start, local_intervals, active_end, stream_pos)
+        return head + bytes(tail) if tail else head
 
 
 def build_ssl_context(*, ca_bundle_path: str | Path | None = None) -> ssl.SSLContext:
@@ -1240,12 +1712,12 @@ def mint_brokered_placeholder() -> str:
 
 
 def _verify_uds_peer_uid(writer: asyncio.StreamWriter) -> bool:
-    """Verify same-UID peer ownership on a POSIX AF_UNIX connection (fail closed on mismatch)."""
+    """Verify same-UID peer ownership on a POSIX AF_UNIX connection (fail closed)."""
     if sys.platform == "win32":
         return True
     geteuid = getattr(os, "geteuid", None)
     if not callable(geteuid):
-        return True
+        return False
     expected_uid = int(geteuid())
     sock = writer.get_extra_info("socket")
     if sock is None:
@@ -1254,20 +1726,20 @@ def _verify_uds_peer_uid(writer: asyncio.StreamWriter) -> bool:
         if sys.platform.startswith("linux"):
             so_peercred = getattr(socket, "SO_PEERCRED", None)
             if so_peercred is None:
-                return True
-            raw = sock.getsockopt(socket.SOL_SOCKET, int(so_peercred), struct.calcsize("3i"))
-            _, peer_uid, _ = struct.unpack("3i", raw)
+                return False
+            raw = sock.getsockopt(socket.SOL_SOCKET, int(so_peercred), struct.calcsize("iII"))
+            _, peer_uid, _ = struct.unpack("iII", raw)
             return int(peer_uid) == expected_uid
         if sys.platform == "darwin":
             # SOL_LOCAL (0) / LOCAL_PEERCRED (0x001): struct xucred { u_int cr_version; uid_t cr_uid; ... }
             raw = sock.getsockopt(0, 0x001, 76)
             if len(raw) < 8:
                 return False
-            _, peer_uid = struct.unpack("II", raw[:8])
-            return int(peer_uid) == expected_uid
+            cr_version, peer_uid = struct.unpack("II", raw[:8])
+            return int(cr_version) == 0 and int(peer_uid) == expected_uid
     except OSError:
         return False
-    return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1280,10 +1752,12 @@ class RpmAcquireResult:
     bucket_key: str = "__global__"
     waited_ms: int = 0
     reason: str | None = None
+    acquired_keys: tuple[str, ...] = ()
 
 
 @dataclass
 class _RpmWaiter:
+    seq: int = 0
     turn_event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -1315,11 +1789,14 @@ class GatewayRpmLimiter:
         monotonic_clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         burst_capacity: int | None = None,
+        max_queue_depth: int = 256,
     ) -> None:
         if burst_capacity is not None and (isinstance(burst_capacity, bool) or burst_capacity < 1):
             raise ValueError("burst_capacity must be a positive integer")
+        if isinstance(max_queue_depth, bool) or not isinstance(max_queue_depth, int) or max_queue_depth < 1:
+            raise ValueError("max_queue_depth must be a positive integer")
         self._policy = policy
-        self._tz = ZoneInfo(policy.tz)
+        self._tz = gateway_config.resolve_iana_timezone(policy.tz)
         self._wall_clock: Callable[[], datetime] = (
             wall_clock if wall_clock is not None else (lambda: datetime.now(timezone.utc))
         )
@@ -1328,9 +1805,33 @@ class GatewayRpmLimiter:
         )
         self._sleep = sleep
         self._burst_capacity = burst_capacity
+        self._max_queue_depth = max_queue_depth
         self._buckets: dict[str, _RpmBucket] = {}
+        self._fallback_waiters: deque[_RpmWaiter] = deque()
+        self._next_seq: int = 0
         self._closed = False
         self._closed_event = asyncio.Event()
+
+    def refund_acquired(self, result: RpmAcquireResult) -> None:
+        """Refund 1 token per acquired bucket when a subsequent limiter refuses or cancels."""
+        if not result.allowed:
+            return
+        keys = result.acquired_keys or (result.bucket_key,)
+        global_rpm = self._current_global_rpm()
+        for bkey in keys:
+            bucket = self._buckets.get(bkey)
+            if bucket is None:
+                continue
+            if bkey.startswith("model:"):
+                brpm = self._policy.per_model_rpm.get(bkey.removeprefix("model:"), global_rpm)
+            else:
+                brpm = global_rpm
+            cap = self._capacity_for_rpm(brpm)
+            bucket.tokens = min(cap, bucket.tokens + 1.0)
+            if bucket.waiters:
+                bucket.waiters[0].turn_event.set()
+        if self._fallback_waiters:
+            self._fallback_waiters[0].turn_event.set()
 
     @property
     def policy(self) -> gateway_config.GatewayRpmPolicy:
@@ -1349,20 +1850,70 @@ class GatewayRpmLimiter:
         for bucket in list(self._buckets.values()):
             for waiter in list(bucket.waiters):
                 waiter.turn_event.set()
+        for waiter in list(self._fallback_waiters):
+            waiter.turn_event.set()
 
-    def resolve_limit(self, *, model: str | None = None) -> tuple[str, int]:
-        """Return ``(bucket_key, effective_rpm)`` for ``model`` at current wall clock."""
-        if model is not None and model in self._policy.per_model_rpm:
-            return f"model:{model}", self._policy.per_model_rpm[model]
+    def _current_global_rpm(self) -> int:
         now_wall = self._wall_clock()
         if now_wall.tzinfo is None:
             now_wall = now_wall.replace(tzinfo=timezone.utc)
         local_dt = now_wall.astimezone(self._tz)
         minute_of_day = local_dt.hour * 60 + local_dt.minute
+        global_rpm = self._policy.default_rpm
         for win in self._policy.windows:
             if win.matches_minute(minute_of_day):
-                return "__global__", win.rpm
-        return "__global__", self._policy.default_rpm
+                global_rpm = win.rpm
+                break
+        return global_rpm
+
+    def _fallback_target_buckets(self) -> list[tuple[str, int]]:
+        global_rpm = self._current_global_rpm()
+        targets: list[tuple[str, int]] = [("__global__", global_rpm)]
+        for cand_model, cand_rpm in sorted(self._policy.per_model_rpm.items()):
+            targets.append((f"model:{cand_model}", cand_rpm))
+        return targets
+
+    def resolve_limit(
+        self,
+        *,
+        model: str | None = None,
+        fallback_strictest_per_model: bool = False,
+    ) -> tuple[str, int]:
+        """Return ``(bucket_key, effective_rpm)`` for ``model`` at current wall clock."""
+        if model is not None and model in self._policy.per_model_rpm:
+            return f"model:{model}", self._policy.per_model_rpm[model]
+        global_rpm = self._current_global_rpm()
+        if model is None and fallback_strictest_per_model and self._policy.per_model_rpm:
+            targets = self._fallback_target_buckets()
+            now_mono = self._monotonic_clock()
+            strictest_key, strictest_rpm = min(targets, key=lambda item: item[1])
+            chosen_key = strictest_key
+            chosen_rpm = strictest_rpm
+            chosen_tokens: float | None = None
+            for bkey, brpm in targets:
+                bucket = self._buckets.get(bkey)
+                if bucket is None:
+                    avail = self._capacity_for_rpm(brpm)
+                else:
+                    cap = self._capacity_for_rpm(brpm)
+                    elapsed = max(0.0, now_mono - bucket.last_refill)
+                    avail = min(cap, bucket.tokens + (elapsed * (brpm / 60.0)))
+                if avail < 1.0 and (chosen_tokens is None or avail < chosen_tokens):
+                    chosen_key = bkey
+                    chosen_rpm = brpm
+                    chosen_tokens = avail
+            return chosen_key, chosen_rpm
+        return "__global__", global_rpm
+
+    def _seconds_until_next_window_boundary(self) -> float | None:
+        if not self._policy.windows:
+            return None
+        now_wall = self._wall_clock()
+        if now_wall.tzinfo is None:
+            now_wall = now_wall.replace(tzinfo=timezone.utc)
+        local_dt = now_wall.astimezone(self._tz)
+        rem = 60.0 - (local_dt.second + (local_dt.microsecond / 1_000_000.0))
+        return max(0.05, rem)
 
     def effective_rpm(self, *, model: str | None = None) -> int:
         """Return the effective RPM limit for ``model`` at current wall clock."""
@@ -1445,14 +1996,215 @@ class GatewayRpmLimiter:
                         await t
             raise
 
+    async def _acquire_all_buckets_atomic(
+        self,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> RpmAcquireResult:
+        """Atomically require and debit 1 token across __global__ and all per_model_rpm buckets."""
+        start_mono = self._monotonic_clock()
+
+        def _evaluate(
+            now_mono: float,
+            *,
+            extra_fallback_ahead: int = 0,
+            waiter_seq: int | None = None,
+        ) -> tuple[bool, list[tuple[str, int, _RpmBucket]], str, int, float]:
+            targets = self._fallback_target_buckets()
+            resolved: list[tuple[str, int, _RpmBucket]] = []
+            strictest_key, strictest_rpm = min(targets, key=lambda item: item[1])
+            all_ready = True
+            max_wait = 0.0
+            bottleneck_key = strictest_key
+            bottleneck_rpm = strictest_rpm
+            for bkey, brpm in targets:
+                bucket = self._buckets.get(bkey)
+                if bucket is None:
+                    bucket = _RpmBucket(tokens=self._capacity_for_rpm(brpm), last_refill=now_mono)
+                    self._buckets[bkey] = bucket
+                rate = self._refill_bucket(bucket, now_mono=now_mono, rpm=brpm)
+                resolved.append((bkey, brpm, bucket))
+                ahead_in_bucket = (
+                    len(bucket.waiters)
+                    if waiter_seq is None
+                    else sum(1 for w in bucket.waiters if w.seq < waiter_seq)
+                )
+                if ahead_in_bucket > 0 or bucket.tokens + 1e-9 < 1.0:
+                    all_ready = False
+                    needed_tokens = max(
+                        0.0,
+                        1.0 + float(ahead_in_bucket + extra_fallback_ahead) - bucket.tokens,
+                    )
+                    wait_s = max(needed_tokens / rate, 0.01 if ahead_in_bucket > 0 else 0.0)
+                    if wait_s > max_wait:
+                        max_wait = wait_s
+                        bottleneck_key = bkey
+                        bottleneck_rpm = brpm
+            return all_ready, resolved, bottleneck_key, bottleneck_rpm, max_wait
+
+        if self._closed or (cancel_event is not None and cancel_event.is_set()):
+            bkey, brpm = self.resolve_limit(model=None, fallback_strictest_per_model=True)
+            return RpmAcquireResult(
+                allowed=False,
+                retry_after_seconds=max(1, math.ceil(60.0 / brpm)),
+                effective_rpm=brpm,
+                bucket_key=bkey,
+                waited_ms=0,
+                reason="rpm_closed",
+            )
+
+        all_ready, resolved, bottleneck_key, bottleneck_rpm, max_wait = _evaluate(start_mono)
+        if not self._fallback_waiters and all_ready:
+            acquired: list[str] = []
+            for bkey_i, _brpm, bucket in resolved:
+                bucket.tokens = max(0.0, bucket.tokens - 1.0)
+                acquired.append(bkey_i)
+            return RpmAcquireResult(
+                allowed=True,
+                retry_after_seconds=0,
+                effective_rpm=bottleneck_rpm,
+                bucket_key=bottleneck_key,
+                waited_ms=0,
+                acquired_keys=tuple(acquired),
+            )
+
+        if self._policy.on_limit == "refuse_429" or self._policy.max_queue_wait_ms == 0:
+            _, _, bottleneck_key, bottleneck_rpm, max_wait = _evaluate(
+                start_mono, extra_fallback_ahead=len(self._fallback_waiters)
+            )
+            return RpmAcquireResult(
+                allowed=False,
+                retry_after_seconds=max(1, math.ceil(max_wait)),
+                effective_rpm=bottleneck_rpm,
+                bucket_key=bottleneck_key,
+                waited_ms=0,
+                reason="rpm_refused",
+            )
+
+        if len(self._fallback_waiters) >= self._max_queue_depth:
+            _, _, bottleneck_key, bottleneck_rpm, max_wait = _evaluate(
+                start_mono, extra_fallback_ahead=len(self._fallback_waiters)
+            )
+            return RpmAcquireResult(
+                allowed=False,
+                retry_after_seconds=max(1, math.ceil(max_wait)),
+                effective_rpm=bottleneck_rpm,
+                bucket_key=bottleneck_key,
+                waited_ms=0,
+                reason="rpm_queue_full",
+            )
+
+        deadline = start_mono + (self._policy.max_queue_wait_ms / 1000.0)
+        self._next_seq += 1
+        waiter = _RpmWaiter(seq=self._next_seq)
+        self._fallback_waiters.append(waiter)
+        try:
+            while True:
+                now_mono = self._monotonic_clock()
+                if self._closed or (cancel_event is not None and cancel_event.is_set()):
+                    _, _, bottleneck_key, bottleneck_rpm, max_wait = _evaluate(now_mono, waiter_seq=waiter.seq)
+                    return RpmAcquireResult(
+                        allowed=False,
+                        retry_after_seconds=max(1, math.ceil(max(max_wait, 60.0 / bottleneck_rpm))),
+                        effective_rpm=bottleneck_rpm,
+                        bucket_key=bottleneck_key,
+                        waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                        reason="rpm_closed",
+                    )
+
+                if self._fallback_waiters[0] is not waiter:
+                    remaining = deadline - now_mono
+                    if remaining <= 1e-9:
+                        ahead = 0
+                        for w in self._fallback_waiters:
+                            if w is waiter:
+                                break
+                            ahead += 1
+                        _, _, bottleneck_key, bottleneck_rpm, max_wait = _evaluate(
+                            now_mono, extra_fallback_ahead=ahead, waiter_seq=waiter.seq
+                        )
+                        return RpmAcquireResult(
+                            allowed=False,
+                            retry_after_seconds=max(1, math.ceil(max_wait)),
+                            effective_rpm=bottleneck_rpm,
+                            bucket_key=bottleneck_key,
+                            waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                            reason="rpm_queue_timeout",
+                        )
+                    outcome = await self._sleep_or_interrupt(
+                        remaining,
+                        turn_event=waiter.turn_event,
+                        cancel_event=cancel_event,
+                    )
+                    if outcome == "cancelled":
+                        continue
+                    waiter.turn_event.clear()
+                    continue
+
+                all_ready, resolved, bottleneck_key, bottleneck_rpm, max_wait = _evaluate(
+                    now_mono, waiter_seq=waiter.seq
+                )
+                if all_ready:
+                    acquired = []
+                    for bkey_i, _brpm, bucket in resolved:
+                        bucket.tokens = max(0.0, bucket.tokens - 1.0)
+                        acquired.append(bkey_i)
+                    return RpmAcquireResult(
+                        allowed=True,
+                        retry_after_seconds=0,
+                        effective_rpm=bottleneck_rpm,
+                        bucket_key=bottleneck_key,
+                        waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                        acquired_keys=tuple(acquired),
+                    )
+
+                remaining = deadline - now_mono
+                if remaining <= 1e-9:
+                    return RpmAcquireResult(
+                        allowed=False,
+                        retry_after_seconds=max(1, math.ceil(max_wait)),
+                        effective_rpm=bottleneck_rpm,
+                        bucket_key=bottleneck_key,
+                        waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                        reason="rpm_queue_timeout",
+                    )
+                sleep_duration = min(max(0.01, max_wait), remaining)
+                win_cap = self._seconds_until_next_window_boundary()
+                if win_cap is not None:
+                    sleep_duration = min(sleep_duration, win_cap)
+                waiter.turn_event.clear()
+                outcome = await self._sleep_or_interrupt(
+                    sleep_duration,
+                    turn_event=waiter.turn_event,
+                    cancel_event=cancel_event,
+                )
+                waiter.turn_event.clear()
+                if outcome == "cancelled":
+                    continue
+        finally:
+            was_head = bool(self._fallback_waiters) and self._fallback_waiters[0] is waiter
+            with contextlib.suppress(ValueError):
+                self._fallback_waiters.remove(waiter)
+            if was_head and self._fallback_waiters:
+                self._fallback_waiters[0].turn_event.set()
+            for bucket_w in self._buckets.values():
+                if bucket_w.waiters:
+                    bucket_w.waiters[0].turn_event.set()
+
     async def acquire(
         self,
         *,
         model: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        fallback_strictest_per_model: bool = False,
     ) -> RpmAcquireResult:
         """Acquire one request token according to ``policy`` (refuse or FIFO queue)."""
-        key, rpm = self.resolve_limit(model=model)
+        if model is None and fallback_strictest_per_model and self._policy.per_model_rpm:
+            return await self._acquire_all_buckets_atomic(cancel_event=cancel_event)
+        key, rpm = self.resolve_limit(
+            model=model,
+            fallback_strictest_per_model=fallback_strictest_per_model,
+        )
         rate = rpm / 60.0
         if self._closed or (cancel_event is not None and cancel_event.is_set()):
             return RpmAcquireResult(
@@ -1471,7 +2223,7 @@ class GatewayRpmLimiter:
             self._buckets[key] = bucket
 
         rate = self._refill_bucket(bucket, now_mono=start_mono, rpm=rpm)
-        if not bucket.waiters and bucket.tokens + 1e-9 >= 1.0:
+        if not bucket.waiters and not self._fallback_waiters and bucket.tokens + 1e-9 >= 1.0:
             bucket.tokens = max(0.0, bucket.tokens - 1.0)
             return RpmAcquireResult(
                 allowed=True,
@@ -1479,10 +2231,11 @@ class GatewayRpmLimiter:
                 effective_rpm=rpm,
                 bucket_key=key,
                 waited_ms=0,
+                acquired_keys=(key,),
             )
 
         if self._policy.on_limit == "refuse_429" or self._policy.max_queue_wait_ms == 0:
-            needed_tokens = max(0.0, 1.0 - bucket.tokens) + float(len(bucket.waiters))
+            needed_tokens = max(0.0, 1.0 + float(len(bucket.waiters) + len(self._fallback_waiters)) - bucket.tokens)
             retry_after = max(1, math.ceil(needed_tokens / rate))
             return RpmAcquireResult(
                 allowed=False,
@@ -1493,14 +2246,30 @@ class GatewayRpmLimiter:
                 reason="rpm_refused",
             )
 
+        if len(bucket.waiters) >= self._max_queue_depth:
+            needed_tokens = max(0.0, 1.0 + float(len(bucket.waiters) + len(self._fallback_waiters)) - bucket.tokens)
+            retry_after = max(1, math.ceil(needed_tokens / rate))
+            return RpmAcquireResult(
+                allowed=False,
+                retry_after_seconds=retry_after,
+                effective_rpm=rpm,
+                bucket_key=key,
+                waited_ms=0,
+                reason="rpm_queue_full",
+            )
+
         deadline = start_mono + (self._policy.max_queue_wait_ms / 1000.0)
-        waiter = _RpmWaiter()
+        self._next_seq += 1
+        waiter = _RpmWaiter(seq=self._next_seq)
         bucket.waiters.append(waiter)
         try:
             while True:
                 if self._closed or (cancel_event is not None and cancel_event.is_set()):
                     now_mono = self._monotonic_clock()
-                    _, cur_rpm = self.resolve_limit(model=model)
+                    _, cur_rpm = self.resolve_limit(
+                        model=model,
+                        fallback_strictest_per_model=fallback_strictest_per_model,
+                    )
                     cur_rate = self._refill_bucket(bucket, now_mono=now_mono, rpm=cur_rpm)
                     retry_after = max(1, math.ceil(max(1.0 - bucket.tokens, 1.0) / cur_rate))
                     return RpmAcquireResult(
@@ -1516,14 +2285,17 @@ class GatewayRpmLimiter:
                     now_mono = self._monotonic_clock()
                     remaining = deadline - now_mono
                     if remaining <= 1e-9:
-                        _, cur_rpm = self.resolve_limit(model=model)
+                        _, cur_rpm = self.resolve_limit(
+                            model=model,
+                            fallback_strictest_per_model=fallback_strictest_per_model,
+                        )
                         cur_rate = self._refill_bucket(bucket, now_mono=now_mono, rpm=cur_rpm)
                         ahead = 0
                         for w in bucket.waiters:
                             if w is waiter:
                                 break
                             ahead += 1
-                        needed_tokens = max(0.0, 1.0 - bucket.tokens) + float(ahead)
+                        needed_tokens = max(0.0, 1.0 + float(ahead) - bucket.tokens)
                         return RpmAcquireResult(
                             allowed=False,
                             retry_after_seconds=max(1, math.ceil(needed_tokens / cur_rate)),
@@ -1542,11 +2314,15 @@ class GatewayRpmLimiter:
                     waiter.turn_event.clear()
                     continue
 
-                # FIFO head: attempt to refill and claim one token.
+                # FIFO head: yield only to earlier-arrived fallback waiters, then claim one token.
                 now_mono = self._monotonic_clock()
-                _, cur_rpm = self.resolve_limit(model=model)
+                _, cur_rpm = self.resolve_limit(
+                    model=model,
+                    fallback_strictest_per_model=fallback_strictest_per_model,
+                )
                 cur_rate = self._refill_bucket(bucket, now_mono=now_mono, rpm=cur_rpm)
-                if bucket.tokens + 1e-9 >= 1.0:
+                fallback_ahead = sum(1 for fw in self._fallback_waiters if fw.seq < waiter.seq)
+                if fallback_ahead == 0 and bucket.tokens + 1e-9 >= 1.0:
                     bucket.tokens = max(0.0, bucket.tokens - 1.0)
                     return RpmAcquireResult(
                         allowed=True,
@@ -1554,9 +2330,15 @@ class GatewayRpmLimiter:
                         effective_rpm=cur_rpm,
                         bucket_key=key,
                         waited_ms=max(0, int(round((now_mono - start_mono) * 1000.0))),
+                        acquired_keys=(key,),
                     )
 
-                needed_wait = max(0.0, (1.0 - bucket.tokens) / cur_rate)
+                needed_wait = max(
+                    0.0,
+                    (1.0 + float(fallback_ahead) - bucket.tokens) / cur_rate,
+                )
+                if fallback_ahead > 0 and needed_wait < 0.01:
+                    needed_wait = 0.01
                 remaining = deadline - now_mono
                 if remaining <= 1e-9:
                     return RpmAcquireResult(
@@ -1568,10 +2350,19 @@ class GatewayRpmLimiter:
                         reason="rpm_queue_timeout",
                     )
 
+                sleep_duration = min(needed_wait, remaining)
+                if key == "__global__":
+                    win_cap = self._seconds_until_next_window_boundary()
+                    if win_cap is not None:
+                        sleep_duration = min(sleep_duration, win_cap)
+
+                waiter.turn_event.clear()
                 outcome = await self._sleep_or_interrupt(
-                    min(needed_wait, remaining),
+                    sleep_duration,
+                    turn_event=waiter.turn_event,
                     cancel_event=cancel_event,
                 )
+                waiter.turn_event.clear()
                 if outcome == "cancelled":
                     continue
         finally:
@@ -1580,6 +2371,8 @@ class GatewayRpmLimiter:
                 bucket.waiters.remove(waiter)
             if was_head and bucket.waiters:
                 bucket.waiters[0].turn_event.set()
+            if self._fallback_waiters:
+                self._fallback_waiters[0].turn_event.set()
 
 
 @dataclass(frozen=True)
@@ -1622,7 +2415,7 @@ class UpstreamOverride:
             raise ValueError("gateway_config_invalid: invalid upstream_override.cap_header_name")
         if self.cap_secret is not None:
             if not isinstance(self.cap_secret, str) or not self.cap_secret or any(
-                ord(c) < 0x20 or ord(c) == 0x7F for c in self.cap_secret
+                ord(c) < 0x20 or ord(c) >= 0x7F for c in self.cap_secret
             ):
                 raise ValueError("gateway_config_invalid: invalid upstream_override.cap_secret")
 
@@ -1657,6 +2450,7 @@ class ReverseProxyConfig:
     epoch_poll_interval: float = DEFAULT_EPOCH_POLL_INTERVAL
     upstream_override: UpstreamOverride | None = None
     listen_uds_path: Path | None = None
+    uds_only: bool = False
     uds_expected_host: str = "localhost"
     capability_token: str | None = field(default=None, repr=False)
     httpx_transport: httpx.AsyncBaseTransport | None = field(default=None, compare=False, repr=False)
@@ -1705,6 +2499,8 @@ class ReverseProxyConfig:
             _normalize_prefix(pfx)
             if not _TCHAR_RE.fullmatch(inj_hdr.encode("ascii")):
                 raise ValueError(f"gateway_config_invalid: invalid prefix_inject_header {inj_hdr!r}")
+        if self.uds_only and self.listen_uds_path is None:
+            raise ValueError("gateway_config_invalid: uds_only requires listen_uds_path")
         if (
             not isinstance(self.uds_expected_host, str)
             or not self.uds_expected_host
@@ -1713,7 +2509,7 @@ class ReverseProxyConfig:
             raise ValueError("gateway_config_invalid: invalid uds_expected_host")
         if self.capability_token is not None:
             if not isinstance(self.capability_token, str) or not self.capability_token or any(
-                ord(c) < 0x20 or ord(c) == 0x7F for c in self.capability_token
+                ord(c) < 0x20 or ord(c) >= 0x7F for c in self.capability_token
             ):
                 raise ValueError("gateway_config_invalid: invalid capability_token")
 
@@ -1728,6 +2524,7 @@ class ReverseProxyConfig:
         httpx_transport: httpx.AsyncBaseTransport | None = None,
         upstream_override: UpstreamOverride | None = None,
         listen_uds_path: Path | None = None,
+        uds_only: bool = False,
         swap_mode: SwapMode | None = None,
         prefix_wire_headers: Mapping[str, str] | None = None,
         prefix_inject_headers: Mapping[str, tuple[str, str]] | None = None,
@@ -1811,6 +2608,7 @@ class ReverseProxyConfig:
             epoch_file=epoch_file,
             upstream_override=upstream_override,
             listen_uds_path=listen_uds_path,
+            uds_only=uds_only,
             capability_token=capability_token,
             httpx_transport=httpx_transport,
             driver=profile.driver,
@@ -1846,6 +2644,7 @@ class ReverseProxyConfig:
         epoch_file: Path | None = None,
         upstream_override: UpstreamOverride | None = None,
         listen_uds_path: Path | None = None,
+        uds_only: bool = False,
         capability_token: str | None = None,
         httpx_transport: httpx.AsyncBaseTransport | None = None,
         driver: gateway_config.GatewayDriver = "managed-gateway",
@@ -1890,6 +2689,7 @@ class ReverseProxyConfig:
             epoch_file=epoch_file,
             upstream_override=upstream_override,
             listen_uds_path=listen_uds_path,
+            uds_only=uds_only,
             capability_token=capability_token,
             httpx_transport=httpx_transport,
             driver=driver,
@@ -1925,11 +2725,15 @@ class SessionCapEntry:
     active_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.cap, str) or not self.cap or any(
+            ord(c) < 0x20 or ord(c) >= 0x7F for c in self.cap
+        ):
+            raise ValueError("gateway_config_invalid: invalid session cap")
         if isinstance(self.hop_index, bool) or not isinstance(self.hop_index, int) or self.hop_index < 0:
             raise ValueError("gateway_config_invalid: hop_index must be a non-negative integer")
         if self.upstream_cap_secret is not None:
             if not isinstance(self.upstream_cap_secret, str) or not self.upstream_cap_secret or any(
-                ord(c) < 0x20 or ord(c) == 0x7F for c in self.upstream_cap_secret
+                ord(c) < 0x20 or ord(c) >= 0x7F for c in self.upstream_cap_secret
             ):
                 raise ValueError("gateway_config_invalid: invalid session upstream_cap_secret")
 
@@ -2005,6 +2809,10 @@ class ReverseProxyServer:
         self._configured_inject_headers: dict[str, tuple[str, str]] = {
             _normalize_prefix(p): (h, pfx) for p, h, pfx in config.prefix_inject_headers
         }
+        self._all_configured_inject_headers_lower: frozenset[bytes] = frozenset(
+            {self._auth_header_lower}
+            | {h.lower().encode("ascii") for h, _ in self._configured_inject_headers.values()}
+        )
 
         if config.upstream_override is not None:
             override = config.upstream_override
@@ -2033,6 +2841,7 @@ class ReverseProxyServer:
         self._server: asyncio.AbstractServer | None = None
         self._uds_server: asyncio.AbstractServer | None = None
         self._uds_path: Path | None = config.listen_uds_path
+        self._uds_inode: tuple[int, int] | None = None
         self._expected_uds_host_bytes: bytes = config.uds_expected_host.encode("ascii")
         self._client: httpx.AsyncClient | None = None
         self._port: int = 0
@@ -2045,6 +2854,7 @@ class ReverseProxyServer:
             EpochPin(config.epoch_file) if config.epoch_file is not None else None
         )
         self._unsubscribe_revocation: Callable[[], None] | None = None
+        self._automaton_cache: dict[bytes, _CompiledMultiSecretAutomaton] = {}
         self._closed = False
 
     def _effective_route_prefixes(self) -> tuple[str, ...]:
@@ -2138,11 +2948,14 @@ class ReverseProxyServer:
             old_limiter.close()
         if rpm_policy is not None:
             self._session_rpm_limiters[session_id] = GatewayRpmLimiter(rpm_policy)
+        if session_id in self._sessions:
+            self._automaton_cache.clear()
         self._sessions[session_id] = entry
         return entry
 
     def revoke_session(self, session_id: str) -> bool:
         """Revoke one session capability and cancel only its in-flight streams."""
+        self._automaton_cache.clear()
         entry = self._sessions.pop(session_id, None)
         sess_limiter = self._session_rpm_limiters.pop(session_id, None)
         if sess_limiter is not None:
@@ -2158,6 +2971,7 @@ class ReverseProxyServer:
 
     def revoke_all_sessions(self) -> int:
         """Revoke all registered session capabilities and abort all their streams."""
+        self._automaton_cache.clear()
         entries = list(self._sessions.values())
         self._sessions.clear()
         for sess_limiter in list(self._session_rpm_limiters.values()):
@@ -2181,13 +2995,17 @@ class ReverseProxyServer:
 
     @property
     def port(self) -> int:
-        if self._port <= 0:
+        if self._server is None and self._uds_server is None:
             raise RuntimeError("reverse proxy server is not started")
         return self._port
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
+        if self._server is None and self._uds_server is None:
+            raise RuntimeError("reverse proxy server is not started")
+        if self._config.uds_only and self._port == 0:
+            return f"http://{self._config.uds_expected_host}"
+        return f"http://127.0.0.1:{self._port}"
 
     @property
     def uds_path(self) -> Path | None:
@@ -2221,6 +3039,7 @@ class ReverseProxyServer:
 
     def revoke(self) -> None:
         """Immediately signal server-wide revocation, aborting all in-flight streams."""
+        self._automaton_cache.clear()
         if not self._revoked_event.is_set():
             self._revoked_event.set()
         if self._rpm_limiter is not None:
@@ -2238,7 +3057,9 @@ class ReverseProxyServer:
                 task.cancel()
 
     async def start(self) -> None:
-        if self._server is not None:
+        import httpx
+
+        if self._server is not None or self._uds_server is not None:
             return
         timeout = httpx.Timeout(
             connect=self._config.connect_timeout,
@@ -2286,17 +3107,18 @@ class ReverseProxyServer:
             if await asyncio.to_thread(pin.prime):
                 self._revoked_event.set()
 
-        self._server = await asyncio.start_server(
-            self._on_client_connected,
-            host="127.0.0.1",
-            port=0,
-        )
-        sockets = self._server.sockets
-        if not sockets:
-            await self.stop()
-            raise RuntimeError("failed to bind loopback reverse-proxy socket")
-        self._port = int(sockets[0].getsockname()[1])
-        self._expected_host_bytes = f"127.0.0.1:{self._port}".encode("ascii")
+        if not self._config.uds_only:
+            self._server = await asyncio.start_server(
+                self._on_client_connected,
+                host="127.0.0.1",
+                port=0,
+            )
+            sockets = self._server.sockets
+            if not sockets:
+                await self.stop()
+                raise RuntimeError("failed to bind loopback reverse-proxy socket")
+            self._port = int(sockets[0].getsockname()[1])
+            self._expected_host_bytes = f"127.0.0.1:{self._port}".encode("ascii")
 
         if self._config.listen_uds_path is not None:
             await self._start_uds_listener(self._config.listen_uds_path)
@@ -2310,18 +3132,27 @@ class ReverseProxyServer:
         if sys.platform == "win32" or not hasattr(socket, "AF_UNIX") or not hasattr(asyncio, "start_unix_server"):
             await self.stop()
             raise GatewayProxyError("gateway_uds_unsupported", status=500)
-        gateway_keychain._ensure_private_dir(uds_path.parent, create=True, strict_0700=True)
-        if os.path.lexists(uds_path):
-            st = uds_path.lstat()
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
-                await self.stop()
-                raise GatewayProxyError("gateway_uds_path_unsafe", status=500)
-            uds_path.unlink()
+        uds_path_bytes = str(uds_path).encode("utf-8")
+        if len(uds_path_bytes) > MAX_UDS_SOCKET_PATH_BYTES:
+            await self.stop()
+            raise GatewayProxyError("gateway_uds_path_too_long", status=500)
+        try:
+            gateway_keychain._ensure_private_dir(uds_path.parent, create=True, strict_0700=True)
+            if os.path.lexists(uds_path):
+                st = uds_path.lstat()
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+                    raise GatewayProxyError("gateway_uds_path_unsafe", status=500)
+                uds_path.unlink()
+        except BaseException:
+            await self.stop()
+            raise
         af_unix = getattr(socket, "AF_UNIX")
         uds_sock = socket.socket(af_unix, socket.SOCK_STREAM)
         try:
             uds_sock.bind(str(uds_path))
             os.chmod(uds_path, 0o700)
+            bound_st = uds_path.lstat()
+            self._uds_inode = (int(bound_st.st_dev), int(bound_st.st_ino))
             uds_sock.listen(128)
             uds_sock.setblocking(False)
             start_unix: Any = getattr(asyncio, "start_unix_server")
@@ -2330,8 +3161,12 @@ class ReverseProxyServer:
         except BaseException:
             with contextlib.suppress(OSError):
                 uds_sock.close()
-            with contextlib.suppress(OSError):
-                uds_path.unlink(missing_ok=True)
+            if self._uds_inode is not None:
+                with contextlib.suppress(OSError):
+                    if os.path.lexists(uds_path):
+                        cur_st = uds_path.lstat()
+                        if stat.S_ISSOCK(cur_st.st_mode) and (int(cur_st.st_dev), int(cur_st.st_ino)) == self._uds_inode:
+                            uds_path.unlink(missing_ok=True)
             await self.stop()
             raise
 
@@ -2362,11 +3197,17 @@ class ReverseProxyServer:
             with contextlib.suppress(Exception):
                 await self._uds_server.wait_closed()
             self._uds_server = None
-        if self._uds_path is not None:
+        if self._uds_path is not None and self._uds_inode is not None:
             with contextlib.suppress(OSError):
-                if os.path.lexists(self._uds_path) and stat.S_ISSOCK(self._uds_path.lstat().st_mode):
-                    self._uds_path.unlink(missing_ok=True)
+                if os.path.lexists(self._uds_path):
+                    cur_st = self._uds_path.lstat()
+                    if (
+                        stat.S_ISSOCK(cur_st.st_mode)
+                        and (int(cur_st.st_dev), int(cur_st.st_ino)) == self._uds_inode
+                    ):
+                        self._uds_path.unlink(missing_ok=True)
 
+        self._automaton_cache.clear()
         if self._rpm_limiter is not None:
             self._rpm_limiter.close()
         self.revoke_all_sessions()
@@ -2395,7 +3236,11 @@ class ReverseProxyServer:
                 pin.confirm_observed()
             return True
         try:
-            await self._token_provider.get_access_token()
+            verify_live = getattr(self._token_provider, "verify_auth_live", None)
+            if callable(verify_live):
+                await verify_live()
+            else:
+                await self._token_provider.get_access_token()
         except GatewayRevokedError:
             return False
         except (gateway_auth.GatewayAuthError, gateway_keychain.GatewayKeychainError) as exc:
@@ -2409,6 +3254,7 @@ class ReverseProxyServer:
             return True
         if _provider_is_revoked(self._token_provider):
             return False
+        self._automaton_cache.clear()
         if pin is not None:
             pin.confirm_observed()
         return True
@@ -2531,12 +3377,17 @@ class ReverseProxyServer:
                 matched = entry
         return matched
 
-    def _match_provider_prefix(self, raw_path: str) -> str | None:
+    def _match_provider_prefix(
+        self,
+        raw_path: str,
+        *,
+        case_insensitive: bool = False,
+    ) -> str | None:
         """Return the longest full-segment matching provider prefix, or None."""
         routes = self._effective_route_prefixes()
         best: str | None = None
         for prefix in routes:
-            if _matches_segment_prefix(raw_path, prefix):
+            if _matches_segment_prefix(raw_path, prefix, case_insensitive=case_insensitive):
                 if best is None or len(prefix) > len(best):
                     best = prefix
         return best
@@ -2660,10 +3511,31 @@ class ReverseProxyServer:
                 raise GatewayProxyError("gateway_path_blocked", status=403)
 
         # Match provider_prefixes strictly against agent-facing raw_path on full
-        # segment boundaries (never widened by upstream_base_url's base_path).
+        # segment boundaries (never widened by upstream_base_url's base_path), and
+        # fail closed on percent-encoding or case-folding route confusion.
         matched_prefix = self._match_provider_prefix(raw_path)
+        matched_unquoted = self._match_provider_prefix(unquoted_path)
+        matched_unquoted_ci = self._match_provider_prefix(unquoted_path, case_insensitive=True)
+        matched_raw_ci = self._match_provider_prefix(raw_path, case_insensitive=True)
         if matched_prefix is None:
+            if (
+                matched_unquoted is not None
+                or matched_unquoted_ci is not None
+                or matched_raw_ci is not None
+            ):
+                raise GatewayProxyError("gateway_ambiguous_path", status=400)
             raise GatewayProxyError("gateway_path_not_allowed", status=404)
+        if (
+            matched_unquoted != matched_prefix
+            or matched_unquoted_ci != matched_prefix
+            or matched_raw_ci != matched_prefix
+        ):
+            raise GatewayProxyError("gateway_ambiguous_path", status=400)
+        if matched_prefix != "/":
+            prefix_seg_count = len(matched_prefix.strip("/").split("/"))
+            raw_prefix_segs = raw_path.lstrip("/").split("/")[:prefix_seg_count]
+            if any("%" in seg for seg in raw_prefix_segs):
+                raise GatewayProxyError("gateway_ambiguous_path", status=400)
 
         # Stage 3b: Prefix-bound brokered placeholder verification (constant-time, fail-closed 403).
         if self._config.swap_mode == "brokered_placeholder":
@@ -2737,7 +3609,9 @@ class ReverseProxyServer:
                 continue
             if lname == self._cap_header_lower:
                 continue
-            if not skip_auth_strip and (lname == self._auth_header_lower or lname == inject_header_lower):
+            if not skip_auth_strip and (
+                lname in self._all_configured_inject_headers_lower or lname == inject_header_lower
+            ):
                 continue
             if override_cap_lower is not None and lname == override_cap_lower:
                 continue
@@ -2778,6 +3652,7 @@ class ReverseProxyServer:
         conn: h11.Connection,
         reader: asyncio.StreamReader,
     ) -> AsyncIterator[bytes]:
+        import h11
         while True:
             event = conn.next_event()
             if isinstance(event, h11.Data):
@@ -2798,8 +3673,10 @@ class ReverseProxyServer:
         self,
         conn: h11.Connection,
         reader: asyncio.StreamReader,
-    ) -> tuple[bytes, bool, str | None]:
+    ) -> tuple[bytes, bool, str | None, bool]:
         """Read up to ``MAX_MODEL_EXTRACT_BYTES`` transiently to extract top-level ``model``."""
+        import h11
+
         buf = bytearray()
         max_bytes = gateway_ledger.MAX_MODEL_EXTRACT_BYTES
         while True:
@@ -2808,11 +3685,15 @@ class ReverseProxyServer:
                 if event.data:
                     buf.extend(event.data)
                     if len(buf) > max_bytes:
-                        return bytes(buf), False, None
+                        raw = bytes(buf)
+                        buf.clear()
+                        m, amb = gateway_ledger.extract_request_model_with_status(raw, allow_partial=True)
+                        return raw, False, m, amb
             elif isinstance(event, h11.EndOfMessage):
                 raw = bytes(buf)
                 buf.clear()
-                return raw, True, gateway_ledger.extract_request_model(raw)
+                m, amb = gateway_ledger.extract_request_model_with_status(raw)
+                return raw, True, m, amb
             elif event is h11.NEED_DATA:
                 chunk = await asyncio.wait_for(
                     reader.read(65_536),
@@ -2861,6 +3742,8 @@ class ReverseProxyServer:
                 continue
             if redactor is not None:
                 redacted_name = redactor.redact_bytes(raw_name)
+                if not _TCHAR_RE.fullmatch(redacted_name):
+                    raise GatewayProxyError("gateway_unreadable_response", status=502)
                 redacted_val = redactor.redact_bytes(raw_val)
             else:
                 redacted_name = raw_name
@@ -2937,8 +3820,10 @@ class ReverseProxyServer:
     async def _acquire_token_for_prefix(self, matched_prefix: str) -> str:
         prefix_getter = getattr(self._token_provider, "get_secret_for_prefix", None)
         if callable(prefix_getter):
-            return str(await prefix_getter(matched_prefix))
-        return await self._token_provider.get_access_token()
+            token = str(await prefix_getter(matched_prefix))
+        else:
+            token = await self._token_provider.get_access_token()
+        return token
 
     def _collect_redaction_secrets(
         self,
@@ -2947,44 +3832,89 @@ class ReverseProxyServer:
         extra_secrets: Iterable[str] = (),
     ) -> tuple[str, ...]:
         secrets_list: list[str] = []
+
+        def _append_secret(val: str) -> None:
+            if val and val not in secrets_list:
+                secrets_list.append(val)
+
         if request_token:
-            secrets_list.append(request_token)
+            _append_secret(request_token)
         all_getter = getattr(self._token_provider, "get_all_active_secrets", None)
         if callable(all_getter):
             with contextlib.suppress(Exception):
                 for item in all_getter():
-                    if isinstance(item, str) and item and item not in secrets_list:
-                        secrets_list.append(item)
+                    if isinstance(item, str) and item:
+                        _append_secret(item)
         if self._config.upstream_override is not None and self._config.upstream_override.cap_secret:
-            cap_sec = self._config.upstream_override.cap_secret
-            if cap_sec not in secrets_list:
-                secrets_list.append(cap_sec)
+            _append_secret(self._config.upstream_override.cap_secret)
+        current_upstream_cap = _REQUEST_UPSTREAM_CAP_CONTEXT.get()
+        if current_upstream_cap:
+            _append_secret(current_upstream_cap)
         for sec in extra_secrets:
-            if isinstance(sec, str) and sec and sec not in secrets_list:
-                secrets_list.append(sec)
-        for entry in list(self._sessions.values()):
-            if entry.upstream_cap_secret and entry.upstream_cap_secret not in secrets_list:
-                secrets_list.append(entry.upstream_cap_secret)
+            if isinstance(sec, str) and sec:
+                _append_secret(sec)
         return tuple(secrets_list)
 
+    def _collect_prefixed_encoded_needles(self, raw_secrets: Iterable[str]) -> tuple[bytes, ...]:
+        """Single-encode ``inject_prefix + secret`` without adding the raw literal or double-encoding."""
+        inject_prefixes: set[str] = set()
+        if self._config.auth_inject_prefix:
+            inject_prefixes.add(self._config.auth_inject_prefix)
+        for _hdr, pfx in self._configured_inject_headers.values():
+            if pfx:
+                inject_prefixes.add(pfx)
+        if not inject_prefixes or not raw_secrets:
+            return ()
+        needles: list[bytes] = []
+        seen: set[bytes] = set()
+
+        def _add(b: bytes) -> None:
+            if b and b not in seen:
+                seen.add(b)
+                needles.append(b)
+
+        for base_sec in raw_secrets:
+            for pfx in inject_prefixes:
+                combined = f"{pfx}{base_sec}"
+                combined_raw = combined.encode("utf-8")
+                _add(base64.b64encode(combined_raw))
+                _add(base64.b64encode(combined_raw).rstrip(b"="))
+                _add(base64.urlsafe_b64encode(combined_raw))
+                _add(base64.urlsafe_b64encode(combined_raw).rstrip(b"="))
+                q_all = urllib.parse.quote(combined, safe="")
+                _add(q_all.encode("ascii"))
+                _add(_PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_all).encode("ascii"))
+                q_plus = urllib.parse.quote_plus(combined)
+                _add(q_plus.encode("ascii"))
+                _add(_PCT_HEX_RE.sub(lambda m: m.group(0).lower(), q_plus).encode("ascii"))
+        return tuple(needles)
+
     @staticmethod
-    def _should_peek_json_body(raw_headers: list[tuple[bytes, bytes]], cl_header: bytes | None) -> bool:
+    def _should_peek_json_body(
+        raw_headers: list[tuple[bytes, bytes]],
+        cl_header: bytes | None,
+        *,
+        force_for_per_model: bool = False,
+    ) -> bool:
         if cl_header is not None:
             try:
                 cl_len = int(cl_header)
             except ValueError:
                 return False
-            if cl_len <= 0 or cl_len > gateway_ledger.MAX_MODEL_EXTRACT_BYTES:
+            if cl_len <= 0:
                 return False
-        ct_val = next(
-            (v.decode("latin-1").split(";", 1)[0].strip().lower() for k, v in raw_headers if k.lower() == b"content-type"),
-            "",
-        )
-        if not ct_val:
+            if not force_for_per_model and cl_len > gateway_ledger.MAX_MODEL_EXTRACT_BYTES:
+                return False
+        if force_for_per_model:
             return True
-        if ct_val == "application/json" or ct_val.endswith("+json") or ct_val == "text/plain":
+        ct_vals = [
+            v.decode("latin-1").split(";", 1)[0].strip().lower()
+            for k, v in raw_headers
+            if k.lower() == b"content-type"
+        ]
+        if not ct_vals:
             return True
-        return False
+        return any(ct == "application/json" or ct.endswith("+json") or ct == "text/plain" for ct in ct_vals)
 
     async def _handle_connection(
         self,
@@ -2993,12 +3923,16 @@ class ReverseProxyServer:
         *,
         via_uds: bool = False,
     ) -> None:
+        import h11
+        import httpx
+
         req_start = time.monotonic()
         matched_session: SessionCapEntry | None = None
         current_task = asyncio.current_task()
         expected_host = self._expected_uds_host_bytes if via_uds else self._expected_host_bytes
         request_model: str | None = None
         ledger_emitted = False
+        response_headers_sent = False
 
         async def _emit_usage_record(
             *,
@@ -3139,34 +4073,90 @@ class ReverseProxyServer:
             if session_limiter is not None and session_limiter is not self._rpm_limiter:
                 active_limiters.append(session_limiter)
 
+            has_per_model_rpm = any(bool(lim.policy.per_model_rpm) for lim in active_limiters)
             prefetched_body: bytes | None = None
             prefetched_eof = False
+            body_model: str | None = None
+            body_model_ambiguous = False
             if (
                 has_req_body
                 and (active_ledger is not None or active_limiters)
-                and self._should_peek_json_body(raw_req_headers, cl_header)
+                and self._should_peek_json_body(
+                    raw_req_headers,
+                    cl_header,
+                    force_for_per_model=has_per_model_rpm,
+                )
             ):
-                prefetched_body, prefetched_eof, request_model = await self._peek_request_body_for_model(
+                (
+                    prefetched_body,
+                    prefetched_eof,
+                    body_model,
+                    body_model_ambiguous,
+                ) = await self._peek_request_body_for_model(
                     conn,
                     reader,
                 )
+            if active_ledger is not None or active_limiters:
+                path_model, path_model_ambiguous = (
+                    gateway_ledger.extract_model_from_path_with_status(raw_path)
+                )
+            else:
+                path_model, path_model_ambiguous = None, False
+            if path_model_ambiguous:
+                raise GatewayProxyError("gateway_ambiguous_model", status=400)
+            norm_body_model = (
+                body_model.removeprefix("models/")
+                if (path_model is not None and body_model is not None and body_model.startswith("models/"))
+                else body_model
+            )
+            if path_model is not None and body_model_ambiguous:
+                raise GatewayProxyError("gateway_ambiguous_model", status=400)
+            if path_model is not None and norm_body_model is not None and path_model != norm_body_model:
+                raise GatewayProxyError("gateway_ambiguous_model", status=400)
+            body_truncated = prefetched_body is not None and not prefetched_eof
+            if body_truncated:
+                # A >1 MiB body may carry a trailing duplicate "model" key; never trust a prefix decoy
+                # for either RPM enforcement or usage ledger attribution.
+                body_model = None
+                norm_body_model = None
+            request_model = path_model if path_model is not None else body_model
+            body_truncated_under_per_model = body_truncated and has_per_model_rpm
+            rpm_model: str | None = None if body_truncated_under_per_model else request_model
 
             # Stage 5b: Declarative RPM token bucket (before token acquisition or upstream dial).
             if active_limiters:
                 if current_task is not None:
                     self._rpm_queued_tasks.add(current_task)
+                acquired_limiters: list[tuple[GatewayRpmLimiter, RpmAcquireResult]] = []
                 try:
                     for limiter in active_limiters:
                         rpm_res = await limiter.acquire(
-                            model=request_model,
+                            model=rpm_model,
                             cancel_event=matched_session.revoked_event,
+                            fallback_strictest_per_model=(
+                                (has_req_body or body_truncated_under_per_model)
+                                and bool(limiter.policy.per_model_rpm)
+                            ),
                         )
                         if not rpm_res.allowed:
+                            if (
+                                rpm_res.reason == "rpm_closed"
+                                or self.revoked
+                                or matched_session.revoked_event.is_set()
+                            ):
+                                raise GatewayRevokedError("gateway_session_revoked")
                             raise GatewayProxyError(
                                 "gateway_rpm_limited",
                                 status=429,
                                 retry_after=max(1, rpm_res.retry_after_seconds),
                             )
+                        acquired_limiters.append((limiter, rpm_res))
+                except BaseException:
+                    while acquired_limiters:
+                        prev_lim, prev_res = acquired_limiters.pop()
+                        with contextlib.suppress(Exception):
+                            prev_lim.refund_acquired(prev_res)
+                    raise
                 finally:
                     if current_task is not None:
                         self._rpm_queued_tasks.discard(current_task)
@@ -3232,12 +4222,19 @@ class ReverseProxyServer:
                 if matched_session.upstream_cap_secret
                 else ()
             )
+            raw_redaction_secrets = self._collect_redaction_secrets(
+                request_token, extra_secrets=extra_redaction
+            )
             redactor: _ByteRedactor | None = MultiSecretStreamingRedactor.from_secrets(
-                self._collect_redaction_secrets(request_token, extra_secrets=extra_redaction),
+                raw_redaction_secrets,
                 expand_variants=True,
+                extra_needles=self._collect_prefixed_encoded_needles(raw_redaction_secrets),
+                automaton_cache=self._automaton_cache,
             )
             response_headers_sent = False
 
+            usage_inspector: gateway_ledger.UsageStreamInspector | None = None
+            upstream_status: int | None = None
             try:
                 async with self._client.stream(
                     event.method.decode("ascii"),
@@ -3246,6 +4243,7 @@ class ReverseProxyServer:
                     content=req_content,
                 ) as upstream_resp:
                     status = upstream_resp.status_code
+                    upstream_status = status
                     # Downstream provider 401 MUST NEVER revoke the corporate grant.
                     report_status = getattr(self._token_provider, "report_upstream_status", None)
                     if callable(report_status):
@@ -3263,9 +4261,13 @@ class ReverseProxyServer:
                         await self._send_error_and_close(writer, 502, "gateway_redirect_refused")
                         return
 
-                    # Refuse encoded upstream responses (Content-Encoding != absent/'identity').
+                    # Refuse encoded upstream responses (Content-Encoding != absent/'identity',
+                    # or non-chunked Transfer-Encoding).
                     upstream_ce = [
                         v for k, v in upstream_resp.headers.raw if k.lower() == b"content-encoding"
+                    ]
+                    upstream_te = [
+                        v for k, v in upstream_resp.headers.raw if k.lower() == b"transfer-encoding"
                     ]
                     try:
                         _validate_content_encoding(
@@ -3273,6 +4275,10 @@ class ReverseProxyServer:
                             error_code="gateway_unreadable_response",
                             status=502,
                         )
+                        if upstream_te:
+                            te_tokens = _split_csv_tokens(upstream_te)
+                            if te_tokens != ["chunked"]:
+                                raise GatewayProxyError("gateway_unreadable_response", status=502)
                     except GatewayProxyError as exc:
                         await _emit_usage_record(
                             http_status=exc.status,
@@ -3411,11 +4417,14 @@ class ReverseProxyServer:
             except httpx.HTTPError:
                 if redactor is not None:
                     redactor.reset()
+                snap = usage_inspector.finalize() if usage_inspector is not None else None
+                await _emit_usage_record(
+                    http_status=upstream_status if (response_headers_sent and upstream_status is not None) else 502,
+                    usage=snap,
+                    refusal_code="gateway_upstream_error",
+                    sync=response_headers_sent,
+                )
                 if not response_headers_sent:
-                    await _emit_usage_record(
-                        http_status=502,
-                        refusal_code="gateway_upstream_error",
-                    )
                     await self._send_error_and_close(writer, 502, "gateway_upstream_error")
                 return
 
@@ -3441,12 +4450,13 @@ class ReverseProxyServer:
         except asyncio.CancelledError:
             raise
         except (OSError, ConnectionError, h11.LocalProtocolError, h11.RemoteProtocolError):
-            await _emit_usage_record(
-                http_status=400,
-                refusal_code="gateway_malformed_request",
-            )
-            with contextlib.suppress(Exception):
-                await self._send_error_and_close(writer, 400, "gateway_malformed_request")
+            if not response_headers_sent:
+                await _emit_usage_record(
+                    http_status=400,
+                    refusal_code="gateway_malformed_request",
+                )
+                with contextlib.suppress(Exception):
+                    await self._send_error_and_close(writer, 400, "gateway_malformed_request")
         finally:
             if current_task is not None:
                 self._rpm_queued_tasks.discard(current_task)

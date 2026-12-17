@@ -47,7 +47,7 @@ def validate(args: argparse.Namespace) -> int:
         raise ValueError("environment_document_invalid")
     try:
         _semantic(args.schema, value)
-    except (KeyError, TypeError, ValueError, IndexError) as exc:
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
         raise ValueError("environment_document_invalid") from exc
     return 0
 
@@ -158,8 +158,33 @@ def _semantic(schema: str, doc: Any) -> None:
     elif key.startswith("manager-config-"):
         _require(type(doc["schema_version"]) is int)
         knobs = doc.get("environments", {})
-        for profile, selectors in knobs.get("credential_source", {}).items():
+        raw_cred_store = knobs.get("credential_store") if isinstance(knobs, dict) else None
+        raw_iso = knobs.get("isolation") if isinstance(knobs, dict) else None
+        raw_cred_source = knobs.get("credential_source") if isinstance(knobs, dict) else None
+        cred_store_map = raw_cred_store if isinstance(raw_cred_store, dict) else {}
+        iso_map = raw_iso if isinstance(raw_iso, dict) else {}
+        cred_source_map = raw_cred_source if isinstance(raw_cred_source, dict) else {}
+        store_by_fold: dict[str, dict[str, Any]] = {}
+        for k, v in cred_store_map.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                folded_k = k.casefold()
+                _require(folded_k not in store_by_fold)
+                store_by_fold[folded_k] = v
+        iso_by_fold: dict[str, dict[str, Any]] = {}
+        for k, v in iso_map.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                folded_k = k.casefold()
+                _require(folded_k not in iso_by_fold)
+                iso_by_fold[folded_k] = v
+        seen_source_folds: set[str] = set()
+        for profile, selectors in cred_source_map.items():
+            folded = profile.casefold() if isinstance(profile, str) else ""
+            if isinstance(profile, str):
+                _require(folded not in seen_source_folds)
+                seen_source_folds.add(folded)
+            if not isinstance(selectors, dict):
+                continue
             for env, selector in selectors.items():
-                if selector.startswith("node:"):
-                    _require(knobs.get("credential_store", {}).get(profile, {}).get(env, "native") == "native")
-                    _require(knobs.get("isolation", {}).get(profile, {}).get(env, "isolated") != "shared")
+                if isinstance(selector, str) and selector.startswith("node:"):
+                    _require(store_by_fold.get(folded, {}).get(env, "native") == "native")
+                    _require(iso_by_fold.get(folded, {}).get(env, "isolated") != "shared")

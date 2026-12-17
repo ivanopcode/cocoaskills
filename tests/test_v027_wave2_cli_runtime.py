@@ -41,11 +41,17 @@ def _make_role_package(
     model: str | None = None,
     root_content: str | None = None,
 ) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(path, 0o700)
     if root_content is not None:
         ctx = path / "context"
-        ctx.mkdir(parents=True, exist_ok=True)
-        (ctx / "root.md").write_text(root_content, encoding="utf-8")
+        ctx.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root_md = ctx / "root.md"
+        root_md.write_text(root_content, encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(ctx, 0o700)
+            os.chmod(root_md, 0o600)
         pkg: dict[str, Any] = {
             "schema_version": 2,
             "name": name,
@@ -54,12 +60,18 @@ def _make_role_package(
         }
     else:
         pkg = {"schema_version": 1, "name": name, "version": "1.0.0"}
-    (path / "agent-context.json").write_text(json.dumps(pkg), encoding="utf-8")
+    ctx_json = path / "agent-context.json"
+    ctx_json.write_text(json.dumps(pkg), encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(ctx_json, 0o600)
     if model is not None:
-        (path / "agent-models.json").write_text(
+        models_json = path / "agent-models.json"
+        models_json.write_text(
             json.dumps({"schema_version": 1, "models": {"claude_code": {"model": model}}}),
             encoding="utf-8",
         )
+        if os.name == "posix":
+            os.chmod(models_json, 0o600)
     return path
 
 
@@ -89,6 +101,8 @@ def _setup_env(
     user_home.mkdir(mode=0o700, exist_ok=True)
     mgr = tmp_path / "manager"
     mgr.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(mgr, 0o700)
     tools = tmp_path / "tools"
     tools.mkdir(mode=0o700, exist_ok=True)
 
@@ -232,7 +246,7 @@ def test_cli_profile_fork_slots_prune_slots_end_to_end(
 
     rc_bad_tag = cli.main(["profile", "fork", "dev", "--tag", "bad@tag"])
     err_tag = capsys.readouterr().err
-    assert rc_bad_tag == exit_codes.EXIT_POLICY
+    assert rc_bad_tag == exit_codes.EXIT_USAGE
     assert "slot_tag_invalid" in err_tag
 
     # Listing shows all 3 slots in JSON and text.
@@ -351,7 +365,7 @@ Path({str(out_file)!r}).write_text(json.dumps({{"home": os.environ["CLAUDE_CONFI
     ):
         rc_bad = cli.main(["run", "--harness", "claude", "--profile", bad_ref, "--check"])
         err_bad = capsys.readouterr().err
-        assert rc_bad == exit_codes.EXIT_POLICY, (bad_ref, rc_bad, err_bad)
+        assert rc_bad == exit_codes.EXIT_USAGE, (bad_ref, rc_bad, err_bad)
         assert expected_code in err_bad
 
 

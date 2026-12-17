@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping
+import contextlib
 import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -497,12 +498,12 @@ class GatewaySessionSecret:
 def _validate_static_secret_value(value: Any, *, field_name: str) -> str:
     if not isinstance(value, str) or not value or not value.strip():
         raise GatewayKeychainError("gateway_keychain_corrupt", f"{field_name} must be a non-empty string")
-    if len(value) > 65_536:
+    if len(value) > 65_536 or len(value.encode("utf-8")) > 65_536:
         raise GatewayKeychainError("gateway_keychain_corrupt", f"{field_name} exceeds maximum length")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+    if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in value):
         raise GatewayKeychainError(
             "gateway_keychain_corrupt",
-            f"{field_name} must not contain control characters or newlines",
+            f"{field_name} must contain only single-line printable ASCII characters",
         )
     return value
 
@@ -1651,26 +1652,190 @@ class LinuxSecretToolBackend:
 
 
 def _ensure_private_dir(path: Path, *, create: bool, strict_0700: bool = True) -> bool:
-    """Verify (and optionally create) a real non-symlink private directory via ``lstat``."""
-    if not os.path.lexists(path):
-        if not create:
-            return False
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if os.name == "posix":
-            os.chmod(path, 0o700)
-    info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise GatewayKeychainError("gateway_custody_mismatch", f"private state directory must not be a symlink: {path}")
+    """Verify (and optionally create) a real non-symlink private directory without symlink races.
+
+    Walks every ancestor component with ``O_NOFOLLOW`` on POSIX (allowing only
+    root-owned top-level OS symlinks ``/tmp``, ``/var``, ``/etc``) and refuses
+    symlinks/junctions on Windows so neither existing nor newly created
+    directories can traverse an untrusted symlink ancestor.
+    """
+    abs_path = Path(os.path.abspath(os.fspath(path)))
     if sys.platform != "win32" and os.name == "posix":
-        if info.st_uid != os.geteuid():
-            raise GatewayKeychainError("gateway_custody_mismatch", f"private state directory owner mismatch: {path}")
-        forbidden_bits = 0o077 if strict_0700 else 0o022
-        if info.st_mode & forbidden_bits:
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        parts = abs_path.parts
+        if not parts:
+            raise GatewayKeychainError("gateway_custody_mismatch", f"invalid private state directory: {path}")
+        cur_path = Path(parts[0])
+        try:
+            cur_fd = os.open(os.fspath(cur_path), open_flags)
+        except OSError as exc:
             raise GatewayKeychainError(
                 "gateway_custody_mismatch",
-                f"private state directory permissions too permissive ({oct(stat.S_IMODE(info.st_mode))}): {path}",
-            )
+                f"private state root directory cannot be opened safely: {cur_path}",
+            ) from exc
+        created_leaf = False
+        try:
+            for idx, part in enumerate(parts[1:]):
+                is_last = idx == len(parts) - 2
+                cur_path = cur_path / part
+                created_this = False
+                try:
+                    next_fd = os.open(part, open_flags, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    if not create:
+                        return False
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=cur_fd)
+                        created_this = True
+                    except FileExistsError:
+                        created_this = False
+                    except OSError as exc:
+                        raise GatewayKeychainError(
+                            "gateway_custody_mismatch",
+                            f"failed to create private state directory {cur_path}: {exc.strerror or exc}",
+                        ) from exc
+                    try:
+                        next_fd = os.open(part, open_flags, dir_fd=cur_fd)
+                    except OSError as exc:
+                        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                            raise GatewayKeychainError(
+                                "gateway_custody_mismatch",
+                                f"private state directory component must not be a symlink: {cur_path}",
+                            ) from exc
+                        raise GatewayKeychainError(
+                            "gateway_custody_mismatch",
+                            f"private state directory cannot be opened safely: {cur_path}",
+                        ) from exc
+                    if created_this:
+                        with contextlib.suppress(OSError):
+                            os.fchmod(next_fd, 0o700)
+                        if is_last:
+                            created_leaf = True
+                except OSError as exc:
+                    if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                        # Permit only root-owned top-level OS symlinks (e.g. macOS /tmp, /var, /etc).
+                        try:
+                            link_st = cur_path.lstat()
+                        except OSError as st_exc:
+                            raise GatewayKeychainError(
+                                "gateway_custody_mismatch",
+                                f"private state directory component must not be a symlink: {cur_path}",
+                            ) from st_exc
+                        if (
+                            not is_last
+                            and stat.S_ISLNK(link_st.st_mode)
+                            and link_st.st_uid == 0
+                            and len(cur_path.parts) == 2
+                            and part in {"tmp", "var", "etc"}
+                        ):
+                            resolved_dir = Path(os.path.realpath(cur_path))
+                            try:
+                                next_fd = os.open(os.fspath(resolved_dir), open_flags)
+                            except OSError as res_exc:
+                                raise GatewayKeychainError(
+                                    "gateway_custody_mismatch",
+                                    f"private state directory cannot be opened safely: {cur_path}",
+                                ) from res_exc
+                        else:
+                            raise GatewayKeychainError(
+                                "gateway_custody_mismatch",
+                                f"private state directory component must not be a symlink: {cur_path}",
+                            ) from exc
+                    else:
+                        raise GatewayKeychainError(
+                            "gateway_custody_mismatch",
+                            f"private state directory cannot be opened safely: {cur_path}",
+                        ) from exc
+                os.close(cur_fd)
+                cur_fd = next_fd
+
+            info = os.fstat(cur_fd)
+            if not stat.S_ISDIR(info.st_mode):
+                raise GatewayKeychainError(
+                    "gateway_custody_mismatch",
+                    f"private state directory must be a directory: {path}",
+                )
+            if info.st_uid != os.geteuid():
+                raise GatewayKeychainError("gateway_custody_mismatch", f"private state directory owner mismatch: {path}")
+            if created_leaf and (info.st_mode & 0o077):
+                os.fchmod(cur_fd, 0o700)
+                info = os.fstat(cur_fd)
+            forbidden_bits = 0o077 if strict_0700 else 0o022
+            if info.st_mode & forbidden_bits:
+                raise GatewayKeychainError(
+                    "gateway_custody_mismatch",
+                    f"private state directory permissions too permissive ({oct(stat.S_IMODE(info.st_mode))}): {path}",
+                )
+            return True
+        finally:
+            os.close(cur_fd)
+
+    # Windows: walk ancestors checking for symlinks/junctions before creating missing dirs.
+    is_junc = getattr(os.path, "isjunction", None)
+    cur_w = Path(abs_path.anchor) if abs_path.anchor else Path(".")
+    for part in abs_path.parts[1:]:
+        cur_w = cur_w / part
+        if os.path.lexists(cur_w):
+            st_w = cur_w.lstat()
+            if stat.S_ISLNK(st_w.st_mode) or (callable(is_junc) and is_junc(cur_w)) or not stat.S_ISDIR(st_w.st_mode):
+                raise GatewayKeychainError(
+                    "gateway_custody_mismatch",
+                    f"private state directory component must not be a symlink: {cur_w}",
+                )
+        else:
+            if not create:
+                return False
+            try:
+                os.mkdir(cur_w, 0o700)
+            except FileExistsError:
+                st_w = cur_w.lstat()
+                if stat.S_ISLNK(st_w.st_mode) or (callable(is_junc) and is_junc(cur_w)) or not stat.S_ISDIR(st_w.st_mode):
+                    raise GatewayKeychainError(
+                        "gateway_custody_mismatch",
+                        f"private state directory component must not be a symlink: {cur_w}",
+                    )
+    info = abs_path.lstat()
+    if stat.S_ISLNK(info.st_mode) or (callable(is_junc) and is_junc(abs_path)) or not stat.S_ISDIR(info.st_mode):
+        raise GatewayKeychainError("gateway_custody_mismatch", f"private state directory must not be a symlink: {path}")
     return True
+
+
+# Windows refuses to replace a file while another handle holds it open without
+# FILE_SHARE_DELETE, and every Python reader opens files that way. A running
+# gateway relay reads its ``.epoch`` file every poll interval in a worker
+# thread, so ``csk gateway login`` can land inside such a read; antivirus
+# scanners and the search indexer hold fresh files the same way. Each of these
+# holders closes its handle within milliseconds, so the replace is retried for
+# a bounded time and then fails as before.
+_IS_WINDOWS = sys.platform == "win32"
+_WINDOWS_REPLACE_RETRY_WINERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_WINDOWS_REPLACE_RETRY_SECONDS = 2.0
+_WINDOWS_REPLACE_RETRY_MAX_DELAY = 0.05
+
+
+def _replace_waiting_for_windows_readers(source: Path, target: Path) -> None:
+    """``os.replace`` that waits out a transient Windows holder of ``target``."""
+    if not _IS_WINDOWS:
+        os.replace(source, target)
+        return
+    deadline = time.monotonic() + _WINDOWS_REPLACE_RETRY_SECONDS
+    delay = 0.005
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _WINDOWS_REPLACE_RETRY_WINERRORS:
+                raise
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(delay)
+        delay = min(delay * 2, _WINDOWS_REPLACE_RETRY_MAX_DELAY)
 
 
 def _write_file_0600_atomic(path: Path, data: bytes) -> None:
@@ -1687,7 +1852,7 @@ def _write_file_0600_atomic(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        _replace_waiting_for_windows_readers(tmp_path, path)
     finally:
         if fd >= 0:
             os.close(fd)
@@ -2206,20 +2371,30 @@ class GatewayCredentialStore:
         now = self._clock()
         now_iso = _utc_now_iso(now)
 
-        # Validate secret inputs BEFORE modifying any custody state.
+        # Validate secret inputs AND serialized 256 KiB payload ceiling BEFORE modifying any custody state.
         prefix_map = dict(prefix_secrets) if prefix_secrets is not None else {}
-        GatewayStaticSecret(
+        prev = self.read_epoch(gateway.id)
+        if prev is not None and not prev.revoked:
+            new_epoch = prev.epoch + 2
+            new_gen = prev.login_generation + 1
+        else:
+            prev_epoch = prev.epoch if prev is not None else 0
+            prev_gen = prev.login_generation if prev is not None else 0
+            new_epoch = prev_epoch + 1
+            new_gen = prev_gen + 1
+
+        record = GatewayStaticSecret(
             slot_key=expected_slot,
             gateway_id=gateway.id,
-            epoch=1,
-            login_generation=1,
+            epoch=new_epoch,
+            login_generation=new_gen,
             secret=secret,
             prefix_secrets=prefix_map,
             updated_at=int(now),
             custody_tier=CUSTODY_TIER_TIER1_SAME_UID,
         )
+        payload_bytes = record.to_payload_bytes()
 
-        prev = self.read_epoch(gateway.id)
         if prev is not None and not prev.revoked:
             # Bump .epoch tombstone BEFORE rotating so active streams terminate immediately
             # AND cumulative revocation count (epoch - login_generation) increases by 1.
@@ -2240,25 +2415,8 @@ class GatewayCredentialStore:
                     self.backend.delete(service, keychain_account_for_slot(prev.slot_key))
                 except GatewayKeychainError:
                     pass
-            new_epoch = prev.epoch + 2
-            new_gen = prev.login_generation + 1
-        else:
-            prev_epoch = prev.epoch if prev is not None else 0
-            prev_gen = prev.login_generation if prev is not None else 0
-            new_epoch = prev_epoch + 1
-            new_gen = prev_gen + 1
 
-        record = GatewayStaticSecret(
-            slot_key=expected_slot,
-            gateway_id=gateway.id,
-            epoch=new_epoch,
-            login_generation=new_gen,
-            secret=secret,
-            prefix_secrets=prefix_map,
-            updated_at=int(now),
-            custody_tier=CUSTODY_TIER_TIER1_SAME_UID,
-        )
-        self.backend.set(service, account, record.to_payload_bytes())
+        self.backend.set(service, account, payload_bytes)
         published = GatewayEpochState(
             gateway_id=gateway.id,
             slot_key=expected_slot,

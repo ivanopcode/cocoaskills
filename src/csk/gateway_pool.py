@@ -9,7 +9,7 @@ Security and lifecycle invariants:
   - Private ``0700`` control UDS at ``<csk_home>/run/gateway-pools/<id>.sock``
     (with short-path <= 96B fallback if ``csk_home`` is deeply nested); every
     connection verifies peer UID via ``SO_PEERCRED`` (Linux) or ``LOCAL_PEERCRED``
-    (macOS). On Windows, uses an owner-only DACL named pipe (``D:P(A;;GA;;;OW)``).
+    (macOS). On Windows, uses an owner-only named pipe with explicit TokenUser SID DACL.
   - Supports pooling either a single ``shared_pool`` gateway OR a ``shared_pool``
     chain (all hops managed inside the fenced pool process, with multi-session
     capability isolation on ``hop_0`` and across hops).
@@ -53,12 +53,14 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 import uuid
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from . import (
+    agent_config,
     config,
     gateway_chain,
     gateway_config,
@@ -120,6 +122,8 @@ DEFAULT_POOL_LIVENESS_INTERVAL = 0.2
 DEFAULT_POOL_WATCHDOG_INTERVAL = 0.1
 _MAX_SCM_FDS = 8
 _MAX_STATE_BYTES = 262_144
+_MAX_SESSION_METADATA_BYTES = 4_096
+_MAX_CONCURRENT_CONTROL_CONNS = 64
 
 
 class GatewayPoolError(GatewayConfigError):
@@ -184,12 +188,86 @@ def pool_windows_pipe_name(csk_home: Path, pool_id: str) -> str:
     return f"\\\\.\\pipe\\csk-gwpool-{key}"
 
 
+def _validated_xdg_runtime_dir() -> Path | None:
+    if sys.platform == "win32":
+        return None
+    raw = os.environ.get("XDG_RUNTIME_DIR")
+    if not raw or not os.path.isabs(raw):
+        return None
+    candidate = Path(raw)
+    try:
+        info = candidate.lstat()
+    except OSError:
+        return None
+    geteuid = getattr(os, "geteuid", None)
+    if not callable(geteuid):
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return None
+    if info.st_uid != int(geteuid()) or (info.st_mode & 0o077):
+        return None
+    return candidate
+
+
+def _is_trusted_pool_socket_path(csk_home: Path, pool_id: str, candidate: Path) -> bool:
+    """Return True only when ``candidate`` lies in a trusted pool runtime directory."""
+    if sys.platform == "win32":
+        return False
+    if candidate.suffix != ".sock":
+        return False
+    pref_dir = pool_preferred_socket_path(csk_home, pool_id).parent
+    if not candidate.parent.is_symlink():
+        try:
+            if Path(os.path.realpath(candidate.parent)) == Path(os.path.realpath(pref_dir)):
+                return True
+        except OSError:
+            pass
+    geteuid = getattr(os, "geteuid", None)
+    if not callable(geteuid):
+        return False
+    euid = int(geteuid())
+    parent = candidate.parent
+    if not parent.name.startswith(f"csk-gp-{euid}-"):
+        return False
+    try:
+        pinfo = parent.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(pinfo.st_mode) or not stat.S_ISDIR(pinfo.st_mode):
+        return False
+    if pinfo.st_uid != euid or (pinfo.st_mode & 0o077):
+        return False
+    allowed_roots: list[Path] = []
+    xdg = _validated_xdg_runtime_dir()
+    if xdg is not None:
+        allowed_roots.append(xdg)
+        try:
+            allowed_roots.append(Path(os.path.realpath(xdg)))
+        except OSError:
+            pass
+    if Path("/tmp").is_dir():
+        allowed_roots.append(Path(os.path.realpath("/tmp")))
+    allowed_roots.append(Path(os.path.realpath(tempfile.gettempdir())))
+    try:
+        grand_st = parent.parent.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(grand_st.st_mode) and grand_st.st_uid != 0:
+        return False
+    try:
+        parent_grand = Path(os.path.realpath(parent.parent))
+    except OSError:
+        return False
+    return parent_grand in allowed_roots
+
+
 def pool_control_socket_path(csk_home: Path, pool_id: str, *, create_dir: bool = False) -> Path:
     """Return a private ``0700`` POSIX UDS path <= 96 UTF-8 bytes for ``pool_id``.
 
     Uses ``<csk_home>/run/gateway-pools/<id>.sock`` whenever it fits within
-    ``MAX_UDS_PATH_BYTES``, falling back to a deterministic private ``0700`` short
-    path under ``/tmp`` when ``csk_home`` is deeply nested.
+    ``MAX_UDS_PATH_BYTES``, falling back to ``$XDG_RUNTIME_DIR`` or an
+    unpredictable ``mkdtemp(prefix=f"csk-gp-{euid}-")`` directory when
+    ``csk_home`` is deeply nested.
     """
     preferred = pool_preferred_socket_path(csk_home, pool_id)
     if len(str(preferred).encode("utf-8")) <= MAX_UDS_PATH_BYTES:
@@ -198,10 +276,52 @@ def pool_control_socket_path(csk_home: Path, pool_id: str, *, create_dir: bool =
             _ensure_private_dir(preferred.parent, create=True, strict_0700=True)
         return preferred
 
-    home_hash = hashlib.sha256(os.path.abspath(str(csk_home)).encode("utf-8")).hexdigest()[:12]
+    geteuid = getattr(os, "geteuid", None)
+    euid = int(geteuid()) if callable(geteuid) else 0
+    home_hash = hashlib.sha256(os.path.abspath(str(csk_home)).encode("utf-8")).hexdigest()[:10]
     id_hash = hashlib.sha256(pool_id.encode("utf-8")).hexdigest()[:12]
+
+    xdg = _validated_xdg_runtime_dir()
+    if xdg is not None:
+        xdg_dir = xdg / f"csk-gp-{euid}-{home_hash}"
+        xdg_sock = xdg_dir / f"{id_hash}.sock"
+        if len(str(xdg_sock).encode("utf-8")) <= MAX_UDS_PATH_BYTES:
+            if create_dir:
+                _ensure_private_dir(xdg_dir, create=True, strict_0700=True)
+            return xdg_sock
+
     tmp_root = Path(os.path.realpath("/tmp")) if Path("/tmp").is_dir() else Path(os.path.realpath(tempfile.gettempdir()))
-    short_dir = tmp_root / f"csk-gp-{home_hash}"
+    if create_dir:
+        prefix = f"csk-gp-{euid}-"
+        probe_sock = tmp_root / f"{prefix}xxxxxxxx" / f"{id_hash}.sock"
+        if len(str(probe_sock).encode("utf-8")) > MAX_UDS_PATH_BYTES:
+            raise GatewayPoolError(
+                "gateway_config_invalid",
+                f"pool control socket path exceeds {MAX_UDS_PATH_BYTES} UTF-8 bytes",
+                reason_code="gateway_config_invalid",
+            )
+        created_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=str(tmp_root)))
+        if sys.platform != "win32":
+            os.chmod(created_dir, 0o700)
+        _ensure_private_dir(created_dir, create=False, strict_0700=True)
+        short_sock = created_dir / f"{id_hash}.sock"
+        if len(str(short_sock).encode("utf-8")) > MAX_UDS_PATH_BYTES:
+            with contextlib.suppress(OSError):
+                created_dir.rmdir()
+            raise GatewayPoolError(
+                "gateway_config_invalid",
+                f"pool control socket path exceeds {MAX_UDS_PATH_BYTES} UTF-8 bytes",
+                reason_code="gateway_config_invalid",
+            )
+        return short_sock
+
+    state_doc = _read_state_file_readonly(pool_state_path(csk_home, pool_id))
+    if state_doc is not None and isinstance(state_doc.get("control_endpoint"), str):
+        ep = Path(state_doc["control_endpoint"])
+        if _is_trusted_pool_socket_path(csk_home, pool_id, ep):
+            return ep
+
+    short_dir = tmp_root / f"csk-gp-{euid}-{home_hash}"
     short_sock = short_dir / f"{id_hash}.sock"
     if len(str(short_sock).encode("utf-8")) > MAX_UDS_PATH_BYTES:
         raise GatewayPoolError(
@@ -209,8 +329,6 @@ def pool_control_socket_path(csk_home: Path, pool_id: str, *, create_dir: bool =
             f"pool control socket path exceeds {MAX_UDS_PATH_BYTES} UTF-8 bytes",
             reason_code="gateway_config_invalid",
         )
-    if create_dir:
-        _ensure_private_dir(short_dir, create=True, strict_0700=True)
     return short_sock
 
 
@@ -290,23 +408,23 @@ def verify_control_peer_uid(sock: socket.socket) -> bool:
         return True
     geteuid = getattr(os, "geteuid", None)
     if not callable(geteuid):
-        return True
+        return False
     expected_uid = int(geteuid())
     try:
         if sys.platform.startswith("linux"):
             so_peercred = getattr(socket, "SO_PEERCRED", None)
             if so_peercred is None:
                 return False
-            raw = sock.getsockopt(socket.SOL_SOCKET, int(so_peercred), struct.calcsize("3i"))
-            _, peer_uid, _ = struct.unpack("3i", raw)
+            raw = sock.getsockopt(socket.SOL_SOCKET, int(so_peercred), struct.calcsize("iII"))
+            _, peer_uid, _ = struct.unpack("iII", raw)
             return int(peer_uid) == expected_uid
         if sys.platform == "darwin":
             # SOL_LOCAL (0) / LOCAL_PEERCRED (0x001): struct xucred { u_int cr_version; uid_t cr_uid; ... }
             raw = sock.getsockopt(0, 0x001, 76)
             if len(raw) < 8:
                 return False
-            _, peer_uid = struct.unpack("II", raw[:8])
-            return int(peer_uid) == expected_uid
+            cr_version, peer_uid = struct.unpack("II", raw[:8])
+            return int(cr_version) == 0 and int(peer_uid) == expected_uid
     except OSError:
         return False
     return False
@@ -521,7 +639,7 @@ def resolve_pool_target(
     *,
     cfg: config.GlobalConfig | None = None,
 ) -> ResolvedPoolTarget:
-    """Resolve ``target_id`` (gateway ID, alias, or chain ID) and enforce custody policy."""
+    """Resolve ``target_id`` (gateway ID, alias, or chain ID) and enforce custody & origin policy."""
     if cfg is None:
         cfg_path = config.config_path()
         target_cfg_path = (
@@ -537,14 +655,38 @@ def resolve_pool_target(
         aliases=aliases,
         require_hop_targets=True,
     )
+    locks = set(agent_config.system_locks())
+    if "network.route" in locks and cfg.network.route == "direct":
+        raise GatewayConfigError(
+            "policy_widening_forbidden",
+            "System Policy locks network.route='direct'; cannot start a gateway pool",
+        )
+    locked_target_id: str | None = None
+    if "network.gateway" in locks and cfg.network.gateway is not None:
+        if cfg.network.gateway in chains:
+            locked_target_id = chains[cfg.network.gateway].id
+        else:
+            locked_target_id = resolve_gateway_reference(cfg.network.gateway, profiles, aliases).id
+
     if target_id in chains:
         chain_cfg = chains[target_id]
+        if locked_target_id is not None and chain_cfg.id != locked_target_id:
+            raise GatewayConfigError(
+                "policy_widening_forbidden",
+                f"System Policy locks network.gateway to {locked_target_id!r}; cannot start pool {chain_cfg.id!r}",
+            )
         hops = validate_gateway_chain(
             chain_cfg,
             profiles,
             aliases,
             min_custody_tier=cfg.security_min_custody_tier,
         )
+        for hop in hops:
+            gateway_config.check_allowed_origins(
+                hop,
+                cfg.network.allowed_gateway_origins,
+                context=f"gateway chain {chain_cfg.id!r}",
+            )
         return ResolvedPoolTarget(
             pool_id=chain_cfg.id,
             is_chain=True,
@@ -555,6 +697,11 @@ def resolve_pool_target(
         )
 
     profile = resolve_gateway_reference(target_id, profiles, aliases)
+    if locked_target_id is not None and profile.id != locked_target_id:
+        raise GatewayConfigError(
+            "policy_widening_forbidden",
+            f"System Policy locks network.gateway to {locked_target_id!r}; cannot start pool {profile.id!r}",
+        )
     if profile.driver == "policy-proxy" or profile.url is None:
         raise GatewayChainError(
             "gateway_chain_invalid",
@@ -564,6 +711,11 @@ def resolve_pool_target(
     enforce_min_custody_tier(
         cfg.security_min_custody_tier,
         actual_tier=profile.custody_tier,
+        context=f"gateway {profile.id!r}",
+    )
+    gateway_config.check_allowed_origins(
+        profile,
+        cfg.network.allowed_gateway_origins,
         context=f"gateway {profile.id!r}",
     )
     hops = (profile,)
@@ -588,6 +740,8 @@ class _PoolHolder:
     idempotency_token: str = field(repr=False)
     fingerprint: str
     proxy_cap: str = field(repr=False)
+    connect_cap: str | None = field(default=None, repr=False)
+    connect_url: str | None = field(default=None, repr=False)
     placeholders: dict[str, str] = field(default_factory=dict, repr=False)
     placeholder_wire_headers: dict[str, str] = field(default_factory=dict)
     swap_mode: str = "passthrough"
@@ -635,8 +789,8 @@ class _PoolHolder:
             "format": SECRET_CHANNEL_FORMAT,
             "session_id": self.session_id,
             "proxy_cap": self.proxy_cap,
-            "connect_cap": base.connect_cap if base.connect_auth_mode == "capability" else None,
-            "connect_url": base.connect_url,
+            "connect_cap": self.connect_cap if base.connect_auth_mode == "capability" else None,
+            "connect_url": self.connect_url if base.connect_port is not None else None,
             "placeholders": dict(self.placeholders),
         }
         return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -692,6 +846,8 @@ class GatewayPoolServer:
         self._use_uds = use_uds
 
         self._control_socket_path: Path | None = control_socket_path
+        self._control_socket_inode: tuple[int, int] | None = None
+        self._owned_temp_socket_dir: Path | None = None
         self._windows_pipe_name: str | None = (
             pool_windows_pipe_name(csk_home, self._pool_id) if sys.platform == "win32" else None
         )
@@ -700,9 +856,13 @@ class GatewayPoolServer:
         self._control_sock: socket.socket | None = None
         self._accept_task: asyncio.Task[None] | None = None
         self._win_pipe_thread: threading.Thread | None = None
+        self._win_pipe_stop_event: Any = None
+        self._win_pipe_stop_lock: threading.Lock = threading.Lock()
         self._watcher_task: asyncio.Task[None] | None = None
         self._conn_tasks: set[asyncio.Task[Any]] = set()
+        self._conn_semaphore: asyncio.Semaphore = asyncio.Semaphore(_MAX_CONCURRENT_CONTROL_CONNS)
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_requested: bool = False
 
         self._holders: dict[str, _PoolHolder] = {}
         self._by_idempotency: dict[str, str] = {}
@@ -742,16 +902,34 @@ class GatewayPoolServer:
     def shutdown_event(self) -> asyncio.Event:
         return self._shutdown_event
 
+    async def _handle_chain_broken_locked(self) -> None:
+        async with self._lock:
+            self._revoked = True
+            for holder in list(self._holders.values()):
+                holder.state = "released"
+                if holder.rollback_task is not None and not holder.rollback_task.done():
+                    holder.rollback_task.cancel()
+            self._holders.clear()
+            self._by_idempotency.clear()
+            if not self._stop_requested:
+                self._shutdown_event.set()
+
     def _on_chain_broken(self, _reason: str) -> None:
         """Triggered immediately when ANY hop suffers .epoch revocation or breaks."""
         self._revoked = True
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(self._handle_chain_broken_locked())
+            )
+            return
         for holder in list(self._holders.values()):
             holder.state = "released"
             if holder.rollback_task is not None and not holder.rollback_task.done():
                 holder.rollback_task.cancel()
         self._holders.clear()
         self._by_idempotency.clear()
-        self._shutdown_event.set()
+        if not self._stop_requested:
+            self._shutdown_event.set()
 
     async def start(self) -> dict[str, Any]:
         """Start the underlying gateway/chain hops, private control socket, and watchdogs."""
@@ -780,19 +958,24 @@ class GatewayPoolServer:
         self._chain_supervisor = sup
         self._chain_session = chain_session
 
-        # Revoke unleased default capabilities across ALL hops so ONLY explicitly acquired
-        # per-session (cap_0_i -> ... -> cap_k_i) entries are admitted by the pool!
+        # Revoke unleased default capabilities across ALL hops (:p1 and :p2) so ONLY
+        # explicitly acquired per-session entries are admitted by the pool.
         for st in sup._acquired_by_idx.values():
             if st.proxy_server is not None:
                 st.proxy_server.revoke_session("default")
+            if st.connect_server is not None:
+                st.connect_server.revoke_session("default")
 
         try:
             if sys.platform != "win32":
+                explicit_sock = self._control_socket_path
                 sock_path = (
-                    self._control_socket_path
-                    if self._control_socket_path is not None
+                    explicit_sock
+                    if explicit_sock is not None
                     else pool_control_socket_path(self._csk_home, self._pool_id, create_dir=True)
                 )
+                if explicit_sock is None and sock_path.parent != pool_preferred_socket_path(self._csk_home, self._pool_id).parent:
+                    self._owned_temp_socket_dir = sock_path.parent
                 _ensure_private_dir(sock_path.parent, create=True, strict_0700=True)
                 if len(str(sock_path).encode("utf-8")) > MAX_UDS_PATH_BYTES:
                     raise GatewayPoolError(
@@ -814,13 +997,23 @@ class GatewayPoolServer:
                 try:
                     srv_sock.bind(str(sock_path))
                     os.chmod(sock_path, 0o700)
+                    bound_st = sock_path.lstat()
+                    self._control_socket_inode = (int(bound_st.st_dev), int(bound_st.st_ino))
                     srv_sock.listen(64)
                     srv_sock.setblocking(False)
                 except BaseException:
                     with contextlib.suppress(OSError):
                         srv_sock.close()
-                    with contextlib.suppress(OSError):
-                        sock_path.unlink(missing_ok=True)
+                    if self._control_socket_inode is not None:
+                        with contextlib.suppress(OSError):
+                            if os.path.lexists(sock_path):
+                                cur_st = sock_path.lstat()
+                                if (
+                                    stat.S_ISSOCK(cur_st.st_mode)
+                                    and (int(cur_st.st_dev), int(cur_st.st_ino))
+                                    == self._control_socket_inode
+                                ):
+                                    sock_path.unlink(missing_ok=True)
                     raise
                 self._control_socket_path = sock_path
                 self._control_sock = srv_sock
@@ -901,6 +1094,26 @@ class GatewayPoolServer:
         self._holders.clear()
         self._by_idempotency.clear()
 
+        if sys.platform == "win32":
+            from ctypes import wintypes
+
+            with self._win_pipe_stop_lock:
+                win_stop_ev = self._win_pipe_stop_event
+                if win_stop_ev is not None:
+                    try:
+                        win_dll: Any = getattr(ctypes, "WinDLL")
+                        kernel32: Any = win_dll("kernel32", use_last_error=True)
+                        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+                        kernel32.SetEvent.restype = wintypes.BOOL
+                        kernel32.SetEvent(win_stop_ev)
+                    except Exception:
+                        pass
+            win_thread = self._win_pipe_thread
+            if win_thread is not None and win_thread.is_alive():
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(win_thread.join, 5.0)
+            self._win_pipe_thread = None
+
         if self._chain_supervisor is not None:
             with contextlib.suppress(Exception):
                 await self._chain_supervisor.release()
@@ -908,10 +1121,17 @@ class GatewayPoolServer:
 
         if self._control_socket_path is not None and sys.platform != "win32":
             with contextlib.suppress(OSError):
-                if os.path.lexists(self._control_socket_path) and stat.S_ISSOCK(
-                    self._control_socket_path.lstat().st_mode
-                ):
-                    self._control_socket_path.unlink(missing_ok=True)
+                if os.path.lexists(self._control_socket_path):
+                    cur_st = self._control_socket_path.lstat()
+                    if stat.S_ISSOCK(cur_st.st_mode) and (
+                        self._control_socket_inode is not None
+                        and (int(cur_st.st_dev), int(cur_st.st_ino)) == self._control_socket_inode
+                    ):
+                        self._control_socket_path.unlink(missing_ok=True)
+        if self._owned_temp_socket_dir is not None and sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                self._owned_temp_socket_dir.rmdir()
+            self._owned_temp_socket_dir = None
 
         self._remove_state_file_if_owned()
 
@@ -991,7 +1211,7 @@ class GatewayPoolServer:
         active = [h for h in self._holders.values() if h.state != "released"]
         return {
             "ok": True,
-            "running": self._started and not self._closed and not self._revoked,
+            "running": self._started and not self._closed and not self._revoked and not self._stop_requested,
             "pool_id": self._pool_id,
             "pid": os.getpid(),
             "incarnation": self._self_incarnation,
@@ -1016,12 +1236,15 @@ class GatewayPoolServer:
             "chain_digest_sha256": self.chain_digest_sha256,
             "hops": [h.id for h in self._hops],
             "revoked": self._revoked
+            or self._stop_requested
             or (self._chain_supervisor.is_broken if self._chain_supervisor is not None else False),
         }
 
     async def handle_request_with_secrets(
         self,
         req: Mapping[str, Any],
+        *,
+        defer_shutdown: bool = False,
     ) -> tuple[dict[str, Any], bytes | None]:
         op = req.get("op")
         if not isinstance(op, str):
@@ -1038,7 +1261,7 @@ class GatewayPoolServer:
                     await self._prune_dead_holders_locked()
                     return self.status_payload(), None
             if op == "Stop":
-                return await self._op_stop(req), None
+                return await self._op_stop(req, defer_shutdown=defer_shutdown), None
             return {"ok": False, "error": "sidecar_unknown_op"}, None
         except GatewayPoolError as exc:
             err_doc: dict[str, Any] = {
@@ -1061,7 +1284,13 @@ class GatewayPoolServer:
             return {"ok": False, "error": "sidecar_invalid_request"}, None
 
     async def _op_acquire(self, req: Mapping[str, Any]) -> tuple[dict[str, Any], bytes]:
-        if self._revoked or self._shutdown_event.is_set() or self._chain_supervisor is None or self._chain_session is None:
+        if (
+            self._revoked
+            or self._stop_requested
+            or self._shutdown_event.is_set()
+            or self._chain_supervisor is None
+            or self._chain_session is None
+        ):
             raise GatewayPoolError(
                 "gateway_session_revoked",
                 f"gateway pool {self._pool_id!r} has been revoked or stopped",
@@ -1080,6 +1309,18 @@ class GatewayPoolServer:
         fingerprint = _pool_acquire_fingerprint(req)
 
         async with self._lock:
+            if (
+                self._revoked
+                or self._stop_requested
+                or self._shutdown_event.is_set()
+                or self._chain_supervisor is None
+                or self._chain_session is None
+            ):
+                raise GatewayPoolError(
+                    "gateway_session_revoked",
+                    f"gateway pool {self._pool_id!r} has been revoked or stopped",
+                    reason_code="gateway_session_revoked",
+                )
             existing_sid = self._by_idempotency.get(idem)
             if existing_sid is not None and existing_sid in self._holders:
                 existing = self._holders[existing_sid]
@@ -1131,12 +1372,43 @@ class GatewayPoolServer:
                 if isinstance(raw_meta, Mapping)
                 else {}
             )
+            try:
+                meta_encoded = json.dumps(session_metadata, separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise GatewayPoolError("sidecar_invalid_request", "invalid session_metadata") from exc
+            if len(meta_encoded) > _MAX_SESSION_METADATA_BYTES:
+                raise GatewayPoolError("sidecar_invalid_request", "session_metadata exceeds size limit")
             raw_wire = req.get("prefix_wire_headers")
             prefix_wire: dict[str, str] | None = (
                 {str(k): str(v) for k, v in raw_wire.items()}
                 if isinstance(raw_wire, Mapping)
                 else None
             )
+
+            state: Literal["acquired", "bound", "released"] = (
+                "bound" if (not require_bind and holder_inc is not None) else "acquired"
+            )
+            bind_timeout = _read_duration_seconds(
+                req,
+                "bind_timeout_ms",
+                "bind_timeout_seconds",
+                DEFAULT_BIND_TIMEOUT_SECONDS,
+                min_seconds=0.05,
+                max_seconds=300.0,
+            )
+
+            if (
+                self._revoked
+                or self._stop_requested
+                or self._shutdown_event.is_set()
+                or self._chain_supervisor is None
+                or self._chain_session is None
+            ):
+                raise GatewayPoolError(
+                    "gateway_session_revoked",
+                    f"gateway pool {self._pool_id!r} has been revoked or stopped",
+                    reason_code="gateway_session_revoked",
+                )
 
             session_id = "gw-pool-" + uuid.uuid4().hex
             meta_for_proxy = dict(session_metadata)
@@ -1146,15 +1418,21 @@ class GatewayPoolServer:
                 prefix_wire_headers=prefix_wire,
                 telemetry_metadata=meta_for_proxy,
             )
+            try:
+                connect_cap_i, connect_url_i = self._chain_supervisor.register_pool_connect_session(
+                    session_id
+                )
+            except BaseException:
+                self._chain_supervisor.revoke_pool_session(session_id)
+                raise
 
-            state: Literal["acquired", "bound", "released"] = (
-                "bound" if (not require_bind and holder_inc is not None) else "acquired"
-            )
             holder = _PoolHolder(
                 session_id=session_id,
                 idempotency_token=idem,
                 fingerprint=fingerprint,
                 proxy_cap=cap_i,
+                connect_cap=connect_cap_i,
+                connect_url=connect_url_i,
                 placeholders=placeholders,
                 placeholder_wire_headers=wire_hdrs,
                 swap_mode=swap_mode,
@@ -1164,16 +1442,9 @@ class GatewayPoolServer:
                 session_metadata=session_metadata,
             )
             if state == "acquired":
-                bind_timeout = _read_duration_seconds(
-                    req,
-                    "bind_timeout_ms",
-                    "bind_timeout_seconds",
-                    DEFAULT_BIND_TIMEOUT_SECONDS,
+                holder.rollback_task = asyncio.create_task(
+                    self._schedule_bind_rollback(session_id, bind_timeout)
                 )
-                if bind_timeout > 0:
-                    holder.rollback_task = asyncio.create_task(
-                        self._schedule_bind_rollback(session_id, bind_timeout)
-                    )
 
             self._holders[session_id] = holder
             self._by_idempotency[idem] = session_id
@@ -1199,11 +1470,40 @@ class GatewayPoolServer:
             raise GatewayPoolError("sidecar_invalid_request", "Bind requires session_id and holder_pid")
 
         async with self._lock:
+            if self._revoked or self._stop_requested or self._shutdown_event.is_set():
+                raise GatewayPoolError(
+                    "gateway_session_revoked",
+                    f"gateway pool {self._pool_id!r} has been revoked or stopped",
+                    reason_code="gateway_session_revoked",
+                )
             holder = self._holders.get(session_id)
             if holder is None or holder.state == "released":
                 raise GatewayPoolError("sidecar_session_unknown", f"unknown session {session_id!r}")
+            req_inc = req.get("incarnation")
             if holder.state == "bound":
                 if holder.holder_pid == holder_pid:
+                    if isinstance(req_inc, Mapping) and holder.holder_incarnation is not None:
+                        if dict(req_inc) != holder.holder_incarnation:
+                            raise GatewayPoolError("sidecar_holder_mismatch", "holder incarnation mismatch")
+                    if holder.holder_incarnation is not None:
+                        still_alive = await asyncio.to_thread(is_holder_alive, holder.holder_incarnation)
+                        if (
+                            self._revoked
+                            or self._stop_requested
+                            or self._shutdown_event.is_set()
+                            or self._holders.get(session_id) is not holder
+                            or holder.state != "bound"
+                        ):
+                            raise GatewayPoolError(
+                                "gateway_session_revoked",
+                                f"gateway pool {self._pool_id!r} session revoked during Bind",
+                                reason_code="gateway_session_revoked",
+                            )
+                        if not still_alive:
+                            self._holders.pop(session_id, None)
+                            self._by_idempotency.pop(holder.idempotency_token, None)
+                            self._revoke_holder_locked(holder)
+                            raise GatewayPoolError("sidecar_holder_dead", f"holder pid {holder_pid} is not alive")
                     return {
                         "ok": True,
                         "changed": False,
@@ -1215,13 +1515,24 @@ class GatewayPoolServer:
                 raise GatewayPoolError("sidecar_holder_mismatch", "session already bound to another holder")
 
             live_inc = await asyncio.to_thread(capture_holder_incarnation, holder_pid)
+            if (
+                self._revoked
+                or self._stop_requested
+                or self._shutdown_event.is_set()
+                or self._holders.get(session_id) is not holder
+                or holder.state != "acquired"
+            ):
+                raise GatewayPoolError(
+                    "gateway_session_revoked",
+                    f"gateway pool {self._pool_id!r} session revoked during Bind",
+                    reason_code="gateway_session_revoked",
+                )
             if live_inc is None:
                 self._holders.pop(session_id, None)
                 self._by_idempotency.pop(holder.idempotency_token, None)
                 self._revoke_holder_locked(holder)
                 raise GatewayPoolError("sidecar_holder_dead", f"holder pid {holder_pid} is not alive")
 
-            req_inc = req.get("incarnation")
             if isinstance(req_inc, Mapping) and dict(req_inc) != live_inc:
                 self._holders.pop(session_id, None)
                 self._by_idempotency.pop(holder.idempotency_token, None)
@@ -1230,9 +1541,15 @@ class GatewayPoolServer:
 
             raw_meta = req.get("session_metadata")
             if isinstance(raw_meta, Mapping):
-                holder.session_metadata.update(
-                    {str(k): v for k, v in raw_meta.items() if isinstance(k, str)}
-                )
+                merged_meta = dict(holder.session_metadata)
+                merged_meta.update({str(k): v for k, v in raw_meta.items() if isinstance(k, str)})
+                try:
+                    merged_bytes = json.dumps(merged_meta, separators=(",", ":")).encode("utf-8")
+                except (TypeError, ValueError) as exc:
+                    raise GatewayPoolError("sidecar_invalid_request", "invalid session_metadata") from exc
+                if len(merged_bytes) > _MAX_SESSION_METADATA_BYTES:
+                    raise GatewayPoolError("sidecar_invalid_request", "session_metadata exceeds size limit")
+                holder.session_metadata = merged_meta
                 if self._chain_supervisor is not None:
                     meta = holder.session_metadata
                     for st in self._chain_supervisor._acquired_by_idx.values():
@@ -1281,7 +1598,7 @@ class GatewayPoolServer:
             self._revoke_holder_locked(holder)
             return {"ok": True, "released": True, "already_released": False}
 
-    async def _op_stop(self, req: Mapping[str, Any]) -> dict[str, Any]:
+    async def _op_stop(self, req: Mapping[str, Any], *, defer_shutdown: bool = False) -> dict[str, Any]:
         force = bool(req.get("force", False))
         async with self._lock:
             await self._prune_dead_holders_locked()
@@ -1299,9 +1616,12 @@ class GatewayPoolServer:
                 self._holders.pop(sid, None)
                 self._by_idempotency.pop(holder.idempotency_token, None)
                 self._revoke_holder_locked(holder)
+            self._revoked = True
+            self._stop_requested = True
             if self._chain_supervisor is not None:
                 await self._chain_supervisor.revoke_all(reason="pool_stopped")
-            self._shutdown_event.set()
+            if not defer_shutdown:
+                self._shutdown_event.set()
             return {
                 "ok": True,
                 "stopped": True,
@@ -1315,30 +1635,38 @@ class GatewayPoolServer:
 
     async def _accept_unix_loop(self, srv_sock: socket.socket) -> None:
         loop = asyncio.get_running_loop()
-        while not self._shutdown_event.is_set():
+        while not self._shutdown_event.is_set() and not self._stop_requested:
+            try:
+                await self._conn_semaphore.acquire()
+            except asyncio.CancelledError:
+                return
             try:
                 client_sock, _ = await loop.sock_accept(srv_sock)
             except asyncio.CancelledError:
+                self._conn_semaphore.release()
                 return
             except OSError:
-                if self._shutdown_event.is_set():
+                self._conn_semaphore.release()
+                if self._shutdown_event.is_set() or self._stop_requested:
                     return
                 await asyncio.sleep(0.02)
                 continue
-            task = asyncio.create_task(self._handle_unix_client(client_sock))
+            try:
+                task = asyncio.create_task(self._handle_unix_client(client_sock))
+            except BaseException:
+                self._conn_semaphore.release()
+                with contextlib.suppress(OSError):
+                    client_sock.close()
+                raise
             self._conn_tasks.add(task)
             task.add_done_callback(self._conn_tasks.discard)
 
     async def _handle_unix_client(self, sock: socket.socket) -> None:
         sock.setblocking(False)
-        cmsg_space_fn: Any = getattr(socket, "CMSG_SPACE", None)
-        ancbufsize = (
-            int(cmsg_space_fn(array.array("i").itemsize * _MAX_SCM_FDS))
-            if callable(cmsg_space_fn)
-            else 0
-        )
-        pending_fds: list[int] = []
+        # Pool server never accepts incoming SCM_RIGHTS FDs from clients; pass ancbufsize=0
+        # so peer clients cannot exhaust daemon FD tables.
         buf = bytearray()
+        did_stop = False
         try:
             if not verify_control_peer_uid(sock):
                 out = (
@@ -1359,10 +1687,8 @@ class GatewayPoolServer:
                     if nl_idx != -1:
                         line = bytes(buf[: nl_idx + 1])
                         del buf[: nl_idx + 1]
-                        _close_fds(pending_fds)
                         break
                     if len(buf) > MAX_CONTROL_LINE_BYTES:
-                        _close_fds(pending_fds)
                         out = (
                             json.dumps(
                                 {"ok": False, "error": "sidecar_message_too_large"},
@@ -1373,29 +1699,40 @@ class GatewayPoolServer:
                         await _async_send_with_fds(sock, out, [])
                         return
                     try:
-                        chunk, new_fds = await _async_recvmsg(sock, 65_536, ancbufsize)
-                    except (OSError, ConnectionError):
+                        chunk, new_fds = await asyncio.wait_for(
+                            _async_recvmsg(sock, 65_536, 0),
+                            timeout=DEFAULT_POOL_RPC_TIMEOUT_SECONDS,
+                        )
+                    except (asyncio.TimeoutError, OSError, ConnectionError):
                         chunk, new_fds = b"", []
-                    if not chunk:
+                    if new_fds:
                         _close_fds(new_fds)
-                        _close_fds(pending_fds)
+                    if not chunk:
                         return
-                    pending_fds.extend(new_fds)
                     buf.extend(chunk)
 
                 secret_payload: bytes | None = None
-                if len(line) > MAX_CONTROL_LINE_BYTES:
+                oversized = len(line) > MAX_CONTROL_LINE_BYTES
+                if oversized:
                     resp: dict[str, Any] = {"ok": False, "error": "sidecar_message_too_large"}
                 else:
                     try:
-                        req = json.loads(line.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        req = json.loads(
+                            line.decode("utf-8"),
+                            parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("invalid json constant")),
+                        )
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                         resp = {"ok": False, "error": "sidecar_malformed_json"}
                     else:
                         if not isinstance(req, dict):
                             resp = {"ok": False, "error": "sidecar_malformed_json"}
                         else:
-                            resp, secret_payload = await self.handle_request_with_secrets(req)
+                            resp, secret_payload = await self.handle_request_with_secrets(
+                                req,
+                                defer_shutdown=True,
+                            )
+                            if req.get("op") == "Stop" and resp.get("ok") and resp.get("stopped"):
+                                did_stop = True
 
                 send_fds: list[int] = []
                 try:
@@ -1417,12 +1754,19 @@ class GatewayPoolServer:
                 finally:
                     _close_fds(send_fds)
 
+                if oversized:
+                    return
+                if did_stop:
+                    self._shutdown_event.set()
+                    return
                 if self._shutdown_event.is_set():
                     return
         finally:
-            _close_fds(pending_fds)
+            if did_stop:
+                self._shutdown_event.set()
             with contextlib.suppress(OSError):
                 sock.close()
+            self._conn_semaphore.release()
 
     # ------------------------------------------------------------------
     # Windows Owner-Only DACL Named Pipe Control Loop
@@ -1435,6 +1779,8 @@ class GatewayPoolServer:
         assert self._loop is not None
         pipe_name = self._windows_pipe_name
         loop = self._loop
+        ready_ev = threading.Event()
+        startup_error: list[str] = []
 
         def _serve_windows_pipes() -> None:
             from ctypes import wintypes
@@ -1448,6 +1794,15 @@ class GatewayPoolServer:
                     ("nLength", wintypes.DWORD),
                     ("lpSecurityDescriptor", ctypes.c_void_p),
                     ("bInheritHandle", wintypes.BOOL),
+                ]
+
+            class _Overlapped(ctypes.Structure):
+                _fields_ = [
+                    ("Internal", ctypes.c_size_t),
+                    ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", wintypes.DWORD),
+                    ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE),
                 ]
 
             advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
@@ -1470,14 +1825,38 @@ class GatewayPoolServer:
                 ctypes.POINTER(_SecurityAttributes),
             ]
             kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
-            kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateEventW.restype = wintypes.HANDLE
+            kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+            kernel32.ResetEvent.restype = wintypes.BOOL
+            kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+            kernel32.SetEvent.restype = wintypes.BOOL
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.WaitForMultipleObjects.argtypes = [
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.HANDLE),
+                wintypes.BOOL,
+                wintypes.DWORD,
+            ]
+            kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
+            kernel32.GetOverlappedResult.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_Overlapped),
+                ctypes.POINTER(wintypes.DWORD),
+                wintypes.BOOL,
+            ]
+            kernel32.GetOverlappedResult.restype = wintypes.BOOL
+            kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Overlapped)]
+            kernel32.CancelIoEx.restype = wintypes.BOOL
+            kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Overlapped)]
             kernel32.ConnectNamedPipe.restype = wintypes.BOOL
             kernel32.ReadFile.argtypes = [
                 wintypes.HANDLE,
                 ctypes.c_void_p,
                 wintypes.DWORD,
                 ctypes.POINTER(wintypes.DWORD),
-                ctypes.c_void_p,
+                ctypes.POINTER(_Overlapped),
             ]
             kernel32.ReadFile.restype = wintypes.BOOL
             kernel32.WriteFile.argtypes = [
@@ -1485,72 +1864,161 @@ class GatewayPoolServer:
                 ctypes.c_void_p,
                 wintypes.DWORD,
                 ctypes.POINTER(wintypes.DWORD),
-                ctypes.c_void_p,
+                ctypes.POINTER(_Overlapped),
             ]
             kernel32.WriteFile.restype = wintypes.BOOL
-            kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
-            kernel32.FlushFileBuffers.restype = wintypes.BOOL
+            kernel32.GetNamedPipeClientProcessId.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.ULONG),
+            ]
+            kernel32.GetNamedPipeClientProcessId.restype = wintypes.BOOL
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
             kernel32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
             kernel32.DisconnectNamedPipe.restype = wintypes.BOOL
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle.restype = wintypes.BOOL
 
+            try:
+                user_sid = gateway_sidecar._windows_current_user_sid_str()
+            except Exception:
+                startup_error.append("gateway_custody_mismatch")
+                ready_ev.set()
+                return
+            if not user_sid:
+                startup_error.append("gateway_custody_mismatch")
+                ready_ev.set()
+                return
+            # Pre-allocate a fixed bounded handle pool of size `pool_size` with
+            # nMaxInstances=pool_size under explicit TokenUser SID DACL (0x0012019F =
+            # FILE_GENERIC_READ | FILE_GENERIC_WRITE). Holding all `pool_size` handles
+            # permanently open from startup eliminates any free pipe-instance slots for
+            # squatters while permitting up to `pool_size` concurrent same-user clients.
+            sddl = f"D:P(A;;0x0012019F;;;{user_sid})"
             invalid_handle = ctypes.c_void_p(-1).value
-            while not self._shutdown_event.is_set() and not self._closed:
+            pipe_reject_remote = 0x00000008
+            first_pipe_instance_flag = 0x00080000
+            overlapped_flag = 0x40000000
+            pool_size = max(1, min(16, _MAX_CONCURRENT_CONTROL_CONNS))
+            rpc_timeout_s = max(1.0, float(DEFAULT_POOL_RPC_TIMEOUT_SECONDS))
+            stop_ev = kernel32.CreateEventW(None, True, False, None)
+            if not stop_ev:
+                startup_error.append("sidecar_bind_error")
+                ready_ev.set()
+                return
+            with self._win_pipe_stop_lock:
+                self._win_pipe_stop_event = stop_ev
+
+            def _create_instance(first: bool) -> Any:
                 sd_ptr = ctypes.c_void_p(0)
                 ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    "D:P(A;;GA;;;OW)", 1, ctypes.byref(sd_ptr), None
+                    sddl, 1, ctypes.byref(sd_ptr), None
                 )
                 if not ok or not sd_ptr.value:
-                    return
+                    return None
                 sa = _SecurityAttributes()
                 sa.nLength = ctypes.sizeof(_SecurityAttributes)
                 sa.lpSecurityDescriptor = sd_ptr.value
                 sa.bInheritHandle = False
+                open_mode = 0x00000003 | overlapped_flag | (first_pipe_instance_flag if first else 0)
                 try:
-                    # PIPE_ACCESS_DUPLEX (0x3), PIPE_TYPE_BYTE | PIPE_WAIT (0x0), PIPE_UNLIMITED_INSTANCES (255)
-                    handle = kernel32.CreateNamedPipeW(
-                        pipe_name, 0x00000003, 0x00000000, 255, 65_536, 65_536, 5000, ctypes.byref(sa)
+                    h = kernel32.CreateNamedPipeW(
+                        pipe_name, open_mode, pipe_reject_remote, pool_size, 65_536, 65_536, 5000, ctypes.byref(sa)
                     )
                 finally:
                     kernel32.LocalFree(sd_ptr)
-                if not handle or handle == invalid_handle:
-                    time.sleep(0.05)
-                    continue
+                if not h or h == invalid_handle:
+                    return None
+                return h
 
+            pipe_handles: list[Any] = []
+            for idx in range(pool_size):
+                h = _create_instance(first=(idx == 0))
+                if h is None:
+                    for existing_h in pipe_handles:
+                        kernel32.CloseHandle(existing_h)
+                    with self._win_pipe_stop_lock:
+                        self._win_pipe_stop_event = None
+                    kernel32.CloseHandle(stop_ev)
+                    startup_error.append("gateway_custody_mismatch" if idx == 0 else "sidecar_bind_error")
+                    ready_ev.set()
+                    loop.call_soon_threadsafe(self._shutdown_event.set)
+                    return
+                pipe_handles.append(h)
+
+            def _handle_connected_client(client_handle: Any, io_ev: Any) -> bool:
+                did_stop = False
+                deadline = time.monotonic() + rpc_timeout_s
+                io_wait_handles = (wintypes.HANDLE * 2)(io_ev, stop_ev)
                 try:
-                    connected = bool(kernel32.ConnectNamedPipe(handle, None))
-                    if not connected:
-                        err = int(getattr(ctypes, "get_last_error")())
-                        if err != 535:
-                            continue
+                    if not gateway_sidecar._windows_verify_pipe_peer_sid(
+                        kernel32, client_handle, is_server=True, expected_sid=user_sid
+                    ):
+                        return False
                     raw_buf = bytearray()
                     read_chunk = ctypes.create_string_buffer(65_536)
-                    bytes_read = wintypes.DWORD(0)
                     while b"\n" not in raw_buf and len(raw_buf) <= MAX_CONTROL_LINE_BYTES:
-                        if not kernel32.ReadFile(handle, read_chunk, 65_536, ctypes.byref(bytes_read), None):
+                        rem_ms = int((deadline - time.monotonic()) * 1000.0)
+                        if rem_ms <= 0:
+                            return False
+                        kernel32.ResetEvent(io_ev)
+                        bytes_read = wintypes.DWORD(0)
+                        r_ov = _Overlapped()
+                        r_ov.hEvent = io_ev
+                        r_ok = bool(
+                            kernel32.ReadFile(
+                                client_handle, read_chunk, 65_536, None, ctypes.byref(r_ov)
+                            )
+                        )
+                        if not r_ok:
+                            r_err = int(getattr(ctypes, "get_last_error")())
+                            if r_err == 997:
+                                wait_r = int(
+                                    kernel32.WaitForMultipleObjects(2, io_wait_handles, False, rem_ms)
+                                )
+                                if wait_r != 0:
+                                    kernel32.CancelIoEx(client_handle, ctypes.byref(r_ov))
+                                    drain = wintypes.DWORD(0)
+                                    kernel32.GetOverlappedResult(
+                                        client_handle, ctypes.byref(r_ov), ctypes.byref(drain), True
+                                    )
+                                    return False
+                            else:
+                                break
+                        if not kernel32.GetOverlappedResult(
+                            client_handle, ctypes.byref(r_ov), ctypes.byref(bytes_read), False
+                        ):
                             break
                         if bytes_read.value == 0:
                             break
                         raw_buf.extend(read_chunk.raw[: bytes_read.value])
                     if not raw_buf:
-                        continue
+                        return False
                     line = bytes(raw_buf.split(b"\n", 1)[0])
-                    try:
-                        req = json.loads(line.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        resp: dict[str, Any] = {"ok": False, "error": "sidecar_malformed_json"}
+                    if len(line) > MAX_CONTROL_LINE_BYTES:
+                        resp: dict[str, Any] = {"ok": False, "error": "sidecar_message_too_large"}
                         secret_payload: bytes | None = None
                     else:
-                        if not isinstance(req, dict):
+                        try:
+                            req = json.loads(
+                                line.decode("utf-8"),
+                                parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("invalid json constant")),
+                            )
+                        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                             resp = {"ok": False, "error": "sidecar_malformed_json"}
                             secret_payload = None
                         else:
-                            fut = asyncio.run_coroutine_threadsafe(
-                                self.handle_request_with_secrets(req),
-                                loop,
-                            )
-                            resp, secret_payload = fut.result(timeout=DEFAULT_POOL_RPC_TIMEOUT_SECONDS)
+                            if not isinstance(req, dict):
+                                resp = {"ok": False, "error": "sidecar_malformed_json"}
+                                secret_payload = None
+                            else:
+                                fut = asyncio.run_coroutine_threadsafe(
+                                    self.handle_request_with_secrets(req, defer_shutdown=True),
+                                    loop,
+                                )
+                                resp, secret_payload = fut.result(timeout=rpc_timeout_s)
+                                if req.get("op") == "Stop" and resp.get("ok") and resp.get("stopped"):
+                                    did_stop = True
                     if secret_payload is not None and resp.get("ok"):
                         sec_pipe = _create_windows_secret_pipe(secret_payload)
                         descriptors = [
@@ -1563,13 +2031,184 @@ class GatewayPoolServer:
                         ]
                         _attach_secret_descriptors(resp, descriptors)
                     out = (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
-                    written = wintypes.DWORD(0)
-                    wbuf = ctypes.create_string_buffer(out, len(out))
-                    kernel32.WriteFile(handle, wbuf, len(out), ctypes.byref(written), None)
-                    kernel32.FlushFileBuffers(handle)
-                    kernel32.DisconnectNamedPipe(handle)
+                    total_written = 0
+                    while total_written < len(out):
+                        rem_ms = int((deadline - time.monotonic()) * 1000.0)
+                        if rem_ms <= 0:
+                            break
+                        kernel32.ResetEvent(io_ev)
+                        chunk = out[total_written:]
+                        written = wintypes.DWORD(0)
+                        wbuf = ctypes.create_string_buffer(chunk, len(chunk))
+                        w_ov = _Overlapped()
+                        w_ov.hEvent = io_ev
+                        w_ok = bool(
+                            kernel32.WriteFile(
+                                client_handle, wbuf, len(chunk), None, ctypes.byref(w_ov)
+                            )
+                        )
+                        if not w_ok:
+                            w_err = int(getattr(ctypes, "get_last_error")())
+                            if w_err == 997:
+                                wait_w = int(
+                                    kernel32.WaitForMultipleObjects(2, io_wait_handles, False, rem_ms)
+                                )
+                                if wait_w != 0:
+                                    kernel32.CancelIoEx(client_handle, ctypes.byref(w_ov))
+                                    drain_w = wintypes.DWORD(0)
+                                    kernel32.GetOverlappedResult(
+                                        client_handle, ctypes.byref(w_ov), ctypes.byref(drain_w), True
+                                    )
+                                    break
+                            else:
+                                break
+                        if not kernel32.GetOverlappedResult(
+                            client_handle, ctypes.byref(w_ov), ctypes.byref(written), False
+                        ):
+                            break
+                        if written.value == 0:
+                            break
+                        total_written += int(written.value)
+                    if total_written > 0:
+                        # Bounded overlapped EOF drain (replaces unbounded synchronous FlushFileBuffers)
+                        # so a stalled client cannot block DisconnectNamedPipe or shutdown indefinitely.
+                        drain_ms = min(2000, max(100, int((deadline - time.monotonic()) * 1000.0)))
+                        kernel32.ResetEvent(io_ev)
+                        eof_buf = ctypes.create_string_buffer(1)
+                        eof_ov = _Overlapped()
+                        eof_ov.hEvent = io_ev
+                        eof_ok = bool(
+                            kernel32.ReadFile(client_handle, eof_buf, 1, None, ctypes.byref(eof_ov))
+                        )
+                        if not eof_ok:
+                            eof_err = int(getattr(ctypes, "get_last_error")())
+                            if eof_err == 997:
+                                wait_e = int(
+                                    kernel32.WaitForMultipleObjects(2, io_wait_handles, False, drain_ms)
+                                )
+                                if wait_e != 0:
+                                    kernel32.CancelIoEx(client_handle, ctypes.byref(eof_ov))
+                                eof_n = wintypes.DWORD(0)
+                                kernel32.GetOverlappedResult(
+                                    client_handle, ctypes.byref(eof_ov), ctypes.byref(eof_n), True
+                                )
+                except Exception:
+                    pass
+                return did_stop
+
+            def _win_pipe_worker(pipe_handle: Any) -> None:
+                connect_ev = kernel32.CreateEventW(None, True, False, None)
+                io_ev = kernel32.CreateEventW(None, True, False, None)
+                try:
+                    if not connect_ev or not io_ev:
+                        return
+                    wait_handles = (wintypes.HANDLE * 2)(connect_ev, stop_ev)
+                    while not self._shutdown_event.is_set() and not self._stop_requested and not self._closed:
+                        kernel32.ResetEvent(connect_ev)
+                        c_ov = _Overlapped()
+                        c_ov.hEvent = connect_ev
+                        connected = bool(kernel32.ConnectNamedPipe(pipe_handle, ctypes.byref(c_ov)))
+                        if not connected:
+                            err = int(getattr(ctypes, "get_last_error")())
+                            if err == 997:
+                                accept_ok = False
+                                should_exit = False
+                                while True:
+                                    wait_res = int(kernel32.WaitForMultipleObjects(2, wait_handles, False, 500))
+                                    if wait_res == 0:
+                                        dummy = wintypes.DWORD(0)
+                                        accept_ok = bool(
+                                            kernel32.GetOverlappedResult(
+                                                pipe_handle, ctypes.byref(c_ov), ctypes.byref(dummy), False
+                                            )
+                                        )
+                                        break
+                                    if wait_res == 258:  # WAIT_TIMEOUT
+                                        if (
+                                            not self._shutdown_event.is_set()
+                                            and not self._stop_requested
+                                            and not self._closed
+                                        ):
+                                            continue
+                                    kernel32.CancelIoEx(pipe_handle, ctypes.byref(c_ov))
+                                    drain_c = wintypes.DWORD(0)
+                                    if kernel32.GetOverlappedResult(
+                                        pipe_handle, ctypes.byref(c_ov), ctypes.byref(drain_c), True
+                                    ):
+                                        kernel32.DisconnectNamedPipe(pipe_handle)
+                                    should_exit = (
+                                        wait_res == 1
+                                        or self._shutdown_event.is_set()
+                                        or self._stop_requested
+                                        or self._closed
+                                    )
+                                    break
+                                if should_exit:
+                                    break
+                                if not accept_ok:
+                                    continue
+                            elif err != 535:
+                                kernel32.DisconnectNamedPipe(pipe_handle)
+                                time.sleep(0.02)
+                                continue
+                        did_stop = False
+                        try:
+                            did_stop = _handle_connected_client(pipe_handle, io_ev)
+                        finally:
+                            kernel32.DisconnectNamedPipe(pipe_handle)
+                        if did_stop:
+                            with self._win_pipe_stop_lock:
+                                if self._win_pipe_stop_event is not None:
+                                    kernel32.SetEvent(self._win_pipe_stop_event)
+                            loop.call_soon_threadsafe(self._shutdown_event.set)
+                            break
                 finally:
-                    kernel32.CloseHandle(handle)
+                    if connect_ev:
+                        kernel32.CloseHandle(connect_ev)
+                    if io_ev:
+                        kernel32.CloseHandle(io_ev)
+
+            worker_threads: list[threading.Thread] = []
+            started_handles: list[Any] = []
+            try:
+                for idx, h in enumerate(pipe_handles):
+                    wt = threading.Thread(
+                        target=_win_pipe_worker,
+                        args=(h,),
+                        name=f"csk-gwpool-pipe-{self._pool_id}-{idx}",
+                        daemon=True,
+                    )
+                    wt.start()
+                    started_handles.append(h)
+                    worker_threads.append(wt)
+                ready_ev.set()
+                while not self._shutdown_event.is_set() and not self._closed:
+                    if int(kernel32.WaitForSingleObject(stop_ev, 200)) == 0:
+                        break
+            except BaseException:
+                for unstarted_h in pipe_handles[len(started_handles) :]:
+                    kernel32.CloseHandle(unstarted_h)
+                raise
+            finally:
+                with self._win_pipe_stop_lock:
+                    if self._win_pipe_stop_event is not None:
+                        kernel32.SetEvent(self._win_pipe_stop_event)
+                # Pipe handle ownership stays in `_serve_windows_pipes` so every
+                # `h_active` is guaranteed open while `CancelIoEx` executes.
+                for h_active in started_handles:
+                    with contextlib.suppress(Exception):
+                        kernel32.CancelIoEx(h_active, None)
+                join_deadline = time.monotonic() + 5.0
+                for wt in worker_threads:
+                    wt.join(timeout=max(0.0, join_deadline - time.monotonic()))
+                for wt, h_active in zip(worker_threads, started_handles):
+                    if not wt.is_alive():
+                        with contextlib.suppress(Exception):
+                            kernel32.CloseHandle(h_active)
+                with self._win_pipe_stop_lock:
+                    self._win_pipe_stop_event = None
+                if all(not wt.is_alive() for wt in worker_threads):
+                    kernel32.CloseHandle(stop_ev)
 
         self._win_pipe_thread = threading.Thread(
             target=_serve_windows_pipes,
@@ -1577,6 +2216,14 @@ class GatewayPoolServer:
             daemon=True,
         )
         self._win_pipe_thread.start()
+        ready_ev.wait(timeout=5.0)
+        if startup_error or not ready_ev.is_set():
+            err_code = startup_error[0] if startup_error else "sidecar_bind_error"
+            raise GatewayPoolError(
+                err_code,
+                f"failed to bind exclusive Windows gateway pool named pipe {pipe_name!r}",
+                reason_code=err_code,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1612,6 +2259,12 @@ class GatewayPoolClient:
             try:
                 sock.settimeout(self._rpc_timeout)
                 sock.connect(str(sock_path))
+                if not verify_control_peer_uid(sock):
+                    raise GatewayPoolError(
+                        "gateway_custody_mismatch",
+                        f"pool control server peer UID mismatch: {sock_path}",
+                        reason_code="gateway_custody_mismatch",
+                    )
                 sock.sendall(raw_req)
                 recvmsg_fn: Any = getattr(sock, "recvmsg", None)
                 cmsg_space_fn: Any = getattr(socket, "CMSG_SPACE", None)
@@ -1621,6 +2274,7 @@ class GatewayPoolClient:
                     else 0
                 )
                 recv_flags = int(getattr(socket, "MSG_CMSG_CLOEXEC", 0))
+                msg_ctrunc = int(getattr(socket, "MSG_CTRUNC", 0))
                 buf = bytearray()
                 while True:
                     nl_idx = buf.find(b"\n")
@@ -1630,7 +2284,13 @@ class GatewayPoolClient:
                     if len(buf) > MAX_CONTROL_LINE_BYTES:
                         raise GatewayPoolError("sidecar_protocol_error", "oversized control response")
                     if recvmsg_fn is not None and ancbufsize > 0:
-                        chunk, ancdata, _msg_flags, _addr = recvmsg_fn(65_536, ancbufsize, recv_flags)
+                        chunk, ancdata, msg_flags, _addr = recvmsg_fn(65_536, ancbufsize, recv_flags)
+                        if msg_ctrunc and (int(msg_flags) & msg_ctrunc):
+                            _close_fds(_extract_scm_rights_fds(ancdata))
+                            raise GatewayPoolError(
+                                "sidecar_secret_channel_error",
+                                "truncated ancillary control message from gateway pool",
+                            )
                         received_fds.extend(_extract_scm_rights_fds(ancdata))
                     else:
                         chunk = sock.recv(65_536)
@@ -1638,9 +2298,6 @@ class GatewayPoolClient:
                         line = bytes(buf)
                         break
                     buf.extend(chunk)
-            except GatewayPoolError:
-                _close_fds(received_fds)
-                raise
             except OSError as exc:
                 _close_fds(received_fds)
                 raise GatewayPoolError(
@@ -1648,20 +2305,200 @@ class GatewayPoolClient:
                     f"failed to communicate with gateway pool socket: {exc}",
                     reason_code="gateway_unreachable",
                 ) from exc
+            except BaseException:
+                _close_fds(received_fds)
+                raise
             finally:
                 with contextlib.suppress(OSError):
                     sock.close()
         else:
-            try:
-                with open(self._endpoint, "r+b", buffering=0) as handle:
-                    handle.write(raw_req)
-                    line = handle.readline(MAX_CONTROL_LINE_BYTES + 1)
-            except OSError as exc:
+            from ctypes import wintypes
+
+            win_dll: Any = getattr(ctypes, "WinDLL")
+            kernel32: Any = win_dll("kernel32", use_last_error=True)
+
+            class _ClientOverlapped(ctypes.Structure):
+                _fields_ = [
+                    ("Internal", ctypes.c_size_t),
+                    ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", wintypes.DWORD),
+                    ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE),
+                ]
+
+            kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+            kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateEventW.restype = wintypes.HANDLE
+            kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+            kernel32.ResetEvent.restype = wintypes.BOOL
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.GetOverlappedResult.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_ClientOverlapped),
+                ctypes.POINTER(wintypes.DWORD),
+                wintypes.BOOL,
+            ]
+            kernel32.GetOverlappedResult.restype = wintypes.BOOL
+            kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ClientOverlapped)]
+            kernel32.CancelIoEx.restype = wintypes.BOOL
+            kernel32.ReadFile.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(_ClientOverlapped),
+            ]
+            kernel32.ReadFile.restype = wintypes.BOOL
+            kernel32.WriteFile.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(_ClientOverlapped),
+            ]
+            kernel32.WriteFile.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            expected_sid = gateway_sidecar._windows_current_user_sid_str()
+            if not expected_sid:
+                raise GatewayPoolError(
+                    "gateway_custody_mismatch",
+                    "unable to determine current Windows user SID for pool pipe verification",
+                    reason_code="gateway_custody_mismatch",
+                )
+            invalid_handle = ctypes.c_void_p(-1).value
+            generic_rw = 0x80000000 | 0x40000000
+            open_existing = 3
+            flags_attr = 0x40000000 | 0x00100000  # FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS
+            deadline = time.monotonic() + max(0.5, self._rpc_timeout)
+            h_pipe: Any = None
+            while True:
+                h_pipe = kernel32.CreateFileW(
+                    self._endpoint, generic_rw, 0, None, open_existing, flags_attr, None
+                )
+                if h_pipe and h_pipe != invalid_handle:
+                    break
+                winerr = int(getattr(ctypes, "get_last_error")())
+                remaining_ms = int((deadline - time.monotonic()) * 1000.0)
+                if winerr == 231 and remaining_ms > 0:  # ERROR_PIPE_BUSY
+                    kernel32.WaitNamedPipeW(self._endpoint, min(500, remaining_ms))
+                    continue
+                if winerr == 2 and remaining_ms > 0:  # transient ERROR_FILE_NOT_FOUND
+                    time.sleep(min(0.05, remaining_ms / 1000.0))
+                    continue
                 raise GatewayPoolError(
                     "gateway_unreachable",
-                    f"failed to communicate with gateway pool pipe: {exc}",
+                    f"failed to open gateway pool pipe (winerror={winerr})",
                     reason_code="gateway_unreachable",
-                ) from exc
+                )
+
+            io_ev = kernel32.CreateEventW(None, True, False, None)
+            line = b""
+            try:
+                if not io_ev:
+                    raise GatewayPoolError("gateway_unreachable", "failed to create overlapped event")
+                if not gateway_sidecar._windows_verify_pipe_peer_sid(
+                    kernel32,
+                    h_pipe,
+                    is_server=False,
+                    expected_sid=expected_sid,
+                ):
+                    raise GatewayPoolError(
+                        "gateway_custody_mismatch",
+                        "Windows gateway pool named pipe server SID mismatch",
+                        reason_code="gateway_custody_mismatch",
+                    )
+                total_written = 0
+                while total_written < len(raw_req):
+                    rem_ms = int((deadline - time.monotonic()) * 1000.0)
+                    if rem_ms <= 0:
+                        raise GatewayPoolError("gateway_unreachable", "timed out writing gateway pool request")
+                    kernel32.ResetEvent(io_ev)
+                    chunk = raw_req[total_written:]
+                    wbuf = ctypes.create_string_buffer(chunk, len(chunk))
+                    written = wintypes.DWORD(0)
+                    w_ov = _ClientOverlapped()
+                    w_ov.hEvent = io_ev
+                    w_ok = bool(kernel32.WriteFile(h_pipe, wbuf, len(chunk), None, ctypes.byref(w_ov)))
+                    if not w_ok:
+                        w_err = int(getattr(ctypes, "get_last_error")())
+                        if w_err == 997:
+                            wait_w = int(kernel32.WaitForSingleObject(io_ev, rem_ms))
+                            if wait_w != 0:
+                                kernel32.CancelIoEx(h_pipe, ctypes.byref(w_ov))
+                                drain_w = wintypes.DWORD(0)
+                                kernel32.GetOverlappedResult(h_pipe, ctypes.byref(w_ov), ctypes.byref(drain_w), True)
+                                raise GatewayPoolError("gateway_unreachable", "timed out writing gateway pool request")
+                        else:
+                            raise GatewayPoolError("gateway_unreachable", f"pool pipe write failed (winerror={w_err})")
+                    if not kernel32.GetOverlappedResult(h_pipe, ctypes.byref(w_ov), ctypes.byref(written), False):
+                        raise GatewayPoolError("gateway_unreachable", "pool pipe overlapped write result failed")
+                    if written.value == 0:
+                        raise GatewayPoolError("gateway_unreachable", "short write on gateway pool pipe")
+                    total_written += int(written.value)
+
+                buf = bytearray()
+                rbuf = ctypes.create_string_buffer(65_536)
+                while True:
+                    nl_idx = buf.find(b"\n")
+                    if nl_idx != -1:
+                        line = bytes(buf[: nl_idx + 1])
+                        break
+                    if len(buf) > MAX_CONTROL_LINE_BYTES:
+                        raise GatewayPoolError("sidecar_protocol_error", "oversized control response")
+                    rem_ms = int((deadline - time.monotonic()) * 1000.0)
+                    if rem_ms <= 0:
+                        raise GatewayPoolError("gateway_unreachable", "timed out reading gateway pool response")
+                    kernel32.ResetEvent(io_ev)
+                    bytes_read = wintypes.DWORD(0)
+                    r_ov = _ClientOverlapped()
+                    r_ov.hEvent = io_ev
+                    r_ok = bool(kernel32.ReadFile(h_pipe, rbuf, 65_536, None, ctypes.byref(r_ov)))
+                    if not r_ok:
+                        r_err = int(getattr(ctypes, "get_last_error")())
+                        if r_err == 997:
+                            wait_r = int(kernel32.WaitForSingleObject(io_ev, rem_ms))
+                            if wait_r != 0:
+                                kernel32.CancelIoEx(h_pipe, ctypes.byref(r_ov))
+                                drain_r = wintypes.DWORD(0)
+                                kernel32.GetOverlappedResult(h_pipe, ctypes.byref(r_ov), ctypes.byref(drain_r), True)
+                                raise GatewayPoolError("gateway_unreachable", "timed out reading gateway pool response")
+                        elif r_err == 109:  # ERROR_BROKEN_PIPE
+                            line = bytes(buf)
+                            break
+                        else:
+                            raise GatewayPoolError("gateway_unreachable", f"pool pipe read failed (winerror={r_err})")
+                    if not kernel32.GetOverlappedResult(h_pipe, ctypes.byref(r_ov), ctypes.byref(bytes_read), False):
+                        r_err2 = int(getattr(ctypes, "get_last_error")())
+                        if r_err2 == 109:  # ERROR_BROKEN_PIPE (clean EOF)
+                            line = bytes(buf)
+                            break
+                        raise GatewayPoolError(
+                            "gateway_unreachable",
+                            f"pool pipe overlapped read result failed (winerror={r_err2})",
+                            reason_code="gateway_unreachable",
+                        )
+                    if bytes_read.value == 0:
+                        line = bytes(buf)
+                        break
+                    buf.extend(rbuf.raw[: bytes_read.value])
+            finally:
+                if io_ev:
+                    kernel32.CloseHandle(io_ev)
+                kernel32.CloseHandle(h_pipe)
 
         try:
             self.last_raw_response_line = line
@@ -1732,6 +2569,12 @@ class GatewayPoolClient:
             raise GatewayPoolError("sidecar_secret_channel_error", "missing secret payload from pool Acquire")
         session = GatewaySession.from_wire(resp["session"], secrets=secret_doc)
         self._session_secrets[session.session_id] = dict(secret_doc)
+        self._last_session_chain_digest: str | None = (
+            str(resp["session"].get("chain_digest_sha256"))
+            if isinstance(resp.get("session"), Mapping)
+            and isinstance(resp["session"].get("chain_digest_sha256"), str)
+            else None
+        )
         return session
 
     def bind(
@@ -1831,10 +2674,14 @@ def pool_status(
 ) -> dict[str, Any]:
     """Read-only inspection of a fenced ``shared_pool`` sidecar (0 file/lock/config writes)."""
     pool_id = target_id
+    resolved: ResolvedPoolTarget | None = None
+    policy_error: tuple[str, str] | None = None
     try:
         resolved = resolve_pool_target(csk_home, target_id, cfg=cfg)
         pool_id = resolved.pool_id
-    except (GatewayConfigError, config.ConfigError):
+    except (GatewayConfigError, config.ConfigError) as exc:
+        if isinstance(exc, GatewayConfigError) and exc.code == "custody_tier_insufficient":
+            policy_error = (exc.code, str(exc))
         if not identifiers.is_valid_identifier(target_id):
             raise GatewayPoolError(
                 "gateway_unknown",
@@ -1843,23 +2690,34 @@ def pool_status(
             )
         pool_id = target_id
 
+    def _attach_policy_error(doc: dict[str, Any]) -> dict[str, Any]:
+        if policy_error is not None:
+            doc["reason_code"] = policy_error[0]
+            doc["error"] = policy_error[1]
+        return doc
+
+    default_tier = (
+        resolved.hops[0].custody_tier
+        if (resolved is not None and resolved.hops)
+        else CUSTODY_TIER_TIER1_SAME_UID
+    )
     endpoint, state_doc = _locate_control_endpoint_readonly(csk_home, pool_id)
     if endpoint is None:
-        return {
+        return _attach_policy_error({
             "pool_id": pool_id,
             "running": False,
             "active_holder_count": 0,
             "session_ids": [],
             "endpoints": None,
             "pid": None,
-            "custody_tier": None,
-            "chain_digest_sha256": None,
-        }
+            "custody_tier": default_tier,
+            "chain_digest_sha256": resolved.chain_digest_sha256 if resolved is not None else None,
+        })
 
     # Verify PID incarnation if state file exists before connecting.
     if state_doc is not None and isinstance(state_doc.get("incarnation"), Mapping):
         if not is_holder_alive(state_doc["incarnation"]):
-            return {
+            return _attach_policy_error({
                 "pool_id": pool_id,
                 "running": False,
                 "stale": True,
@@ -1869,15 +2727,15 @@ def pool_status(
                 "pid": None,
                 "custody_tier": state_doc.get("custody_tier"),
                 "chain_digest_sha256": state_doc.get("chain_digest_sha256"),
-            }
+            })
 
     try:
         client = GatewayPoolClient(endpoint, rpc_timeout=rpc_timeout)
         live = client.status()
         live.pop("ok", None)
-        return live
+        return _attach_policy_error(live)
     except GatewayPoolError:
-        return {
+        return _attach_policy_error({
             "pool_id": pool_id,
             "running": False,
             "stale": state_doc is not None,
@@ -1887,7 +2745,7 @@ def pool_status(
             "pid": None,
             "custody_tier": state_doc.get("custody_tier") if state_doc else None,
             "chain_digest_sha256": state_doc.get("chain_digest_sha256") if state_doc else None,
-        }
+        })
 
 
 def _cleanup_stale_pool_files(csk_home: Path, pool_id: str) -> None:
@@ -1900,12 +2758,17 @@ def _cleanup_stale_pool_files(csk_home: Path, pool_id: str) -> None:
         ]
         if state_doc is not None and isinstance(state_doc.get("control_endpoint"), str):
             ep_path = Path(state_doc["control_endpoint"])
-            if ep_path not in candidates:
+            if _is_trusted_pool_socket_path(csk_home, pool_id, ep_path) and ep_path not in candidates:
                 candidates.append(ep_path)
         for cand in candidates:
+            if not _is_trusted_pool_socket_path(csk_home, pool_id, cand):
+                continue
             with contextlib.suppress(OSError):
                 if os.path.lexists(cand) and stat.S_ISSOCK(cand.lstat().st_mode):
                     cand.unlink(missing_ok=True)
+                    if cand.parent != pool_preferred_socket_path(csk_home, pool_id).parent:
+                        with contextlib.suppress(OSError):
+                            cand.parent.rmdir()
     with contextlib.suppress(OSError):
         if os.path.lexists(st_path) and not st_path.is_symlink():
             st_path.unlink(missing_ok=True)
@@ -1942,6 +2805,10 @@ def _read_ready_pipe(read_fd: int, *, timeout: float) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
+def _normalize_chain_digest(digest: str) -> str:
+    return digest.strip().lower().removeprefix("sha256:")
+
+
 def start_pool(
     csk_home: Path,
     target_id: str,
@@ -1960,15 +2827,30 @@ def start_pool(
     ``python -I -m csk.gateway_pool`` process and waits for readiness.
     """
     resolved = resolve_pool_target(csk_home, target_id, cfg=cfg)
-    if expected_chain_digest is not None:
-        verify_chain_digest(expected_chain_digest, resolved.hops)
+    pinned_digest = (
+        _normalize_chain_digest(expected_chain_digest)
+        if expected_chain_digest is not None
+        else _normalize_chain_digest(resolved.chain_digest_sha256)
+    )
+    verify_chain_digest(pinned_digest, resolved.hops)
 
     with GatewayPoolLock(csk_home, resolved.pool_id):
         existing = pool_status(csk_home, resolved.pool_id, cfg=cfg)
         if existing.get("running"):
             live_digest = existing.get("chain_digest_sha256")
-            if isinstance(live_digest, str) and live_digest:
-                verify_chain_digest(live_digest, resolved.hops)
+            if not isinstance(live_digest, str) or not live_digest:
+                raise GatewayChainError(
+                    "launch_digest_mismatch",
+                    f"running gateway pool {resolved.pool_id!r} reported no chain_digest_sha256",
+                    reason_code="launch_digest_mismatch",
+                )
+            verify_chain_digest(live_digest, resolved.hops)
+            if _normalize_chain_digest(live_digest) != pinned_digest:
+                raise GatewayChainError(
+                    "launch_digest_mismatch",
+                    f"running gateway pool {resolved.pool_id!r} digest mismatch",
+                    reason_code="launch_digest_mismatch",
+                )
             result = dict(existing)
             result["started"] = False
             result["already_running"] = True
@@ -1994,6 +2876,8 @@ def start_pool(
                 str(csk_home),
                 "--target",
                 resolved.pool_id,
+                "--expected-chain-digest",
+                pinned_digest,
                 "--ready-fd",
                 str(w_fd),
                 "--liveness-interval",
@@ -2001,6 +2885,7 @@ def start_pool(
                 "--watchdog-interval",
                 str(watchdog_interval),
             ]
+            w_closed = False
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -2015,12 +2900,16 @@ def start_pool(
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.close(r_fd)
-                with contextlib.suppress(OSError):
-                    os.close(w_fd)
+                if not w_closed:
+                    w_closed = True
+                    with contextlib.suppress(OSError):
+                        os.close(w_fd)
                 raise
             finally:
-                with contextlib.suppress(OSError):
-                    os.close(w_fd)
+                if not w_closed:
+                    w_closed = True
+                    with contextlib.suppress(OSError):
+                        os.close(w_fd)
             try:
                 ready_doc = _read_ready_pipe(r_fd, timeout=ready_timeout)
             finally:
@@ -2036,6 +2925,8 @@ def start_pool(
                 str(csk_home),
                 "--target",
                 resolved.pool_id,
+                "--expected-chain-digest",
+                pinned_digest,
                 "--ready-stdout",
                 "--liveness-interval",
                 str(liveness_interval),
@@ -2056,23 +2947,49 @@ def start_pool(
                 close_fds=True,
             )
             ready_doc = None
+            win_stdout_stream: Any = None
+            win_reader_t: threading.Thread | None = None
             if proc.stdout is not None:
-                try:
-                    raw_line = proc.stdout.readline(MAX_CONTROL_LINE_BYTES + 1)
-                    if raw_line:
-                        parsed = json.loads(raw_line.decode("utf-8"))
-                        if isinstance(parsed, dict):
-                            ready_doc = parsed
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    ready_doc = None
-                finally:
+                win_stdout_stream = proc.stdout
+                win_ready_holder: list[dict[str, Any] | None] = []
+
+                def _read_win_ready() -> None:
+                    try:
+                        raw_line = win_stdout_stream.readline(MAX_CONTROL_LINE_BYTES + 1)
+                        if raw_line:
+                            parsed = json.loads(raw_line.decode("utf-8"))
+                            if isinstance(parsed, dict):
+                                win_ready_holder.append(parsed)
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                        pass
+
+                win_reader_t = threading.Thread(target=_read_win_ready, daemon=True)
+                win_reader_t.start()
+                win_reader_t.join(timeout=max(0.1, ready_timeout))
+                if win_ready_holder:
+                    ready_doc = win_ready_holder[0]
                     with contextlib.suppress(OSError):
-                        proc.stdout.close()
+                        win_stdout_stream.close()
+                    win_stdout_stream = None
 
         if ready_doc is None:
             if proc.poll() is None:
                 with contextlib.suppress(OSError):
                     proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=2.0)
+            if sys.platform == "win32":
+                if win_reader_t is not None and win_reader_t.is_alive():
+                    win_reader_t.join(timeout=2.0)
+                if win_stdout_stream is not None:
+                    with contextlib.suppress(OSError):
+                        win_stdout_stream.close()
+            _cleanup_stale_pool_files(csk_home, resolved.pool_id)
             raise GatewayPoolError(
                 "gateway_unreachable",
                 f"timed out starting gateway pool {resolved.pool_id!r}",
@@ -2091,6 +3008,24 @@ def start_pool(
             result = dict(status)
         else:
             result = pool_status(csk_home, resolved.pool_id, cfg=cfg)
+        ready_digest = result.get("chain_digest_sha256")
+        if not isinstance(ready_digest, str) or _normalize_chain_digest(ready_digest) != pinned_digest:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=2.0)
+            _cleanup_stale_pool_files(csk_home, resolved.pool_id)
+            raise GatewayChainError(
+                "launch_digest_mismatch",
+                f"started gateway pool {resolved.pool_id!r} chain digest mismatch",
+                reason_code="launch_digest_mismatch",
+            )
         result["started"] = True
         result["already_running"] = False
         return result
@@ -2241,6 +3176,27 @@ class PooledGatewaySession:
             session_metadata=self._session_metadata,
             prefix_wire_headers=self._prefix_wire_headers,
         )
+        expected_digest = (
+            _normalize_chain_digest(self._expected_chain_digest)
+            if self._expected_chain_digest is not None
+            else (
+                _normalize_chain_digest(status["chain_digest_sha256"])
+                if isinstance(status.get("chain_digest_sha256"), str)
+                else None
+            )
+        )
+        actual_digest = getattr(client, "_last_session_chain_digest", None)
+        if expected_digest is not None and (
+            not isinstance(actual_digest, str)
+            or _normalize_chain_digest(actual_digest) != expected_digest
+        ):
+            with contextlib.suppress(Exception):
+                client.release(sess.session_id)
+            raise GatewayChainError(
+                "launch_digest_mismatch",
+                f"gateway pool {self._target_id!r} session chain digest mismatch",
+                reason_code="launch_digest_mismatch",
+            )
         self._client = client
         self._session = sess
         self._released = False
@@ -2299,6 +3255,7 @@ async def _serve_pool_daemon(
     *,
     csk_home: Path,
     target_id: str,
+    expected_chain_digest: str | None,
     ready_fd: int | None,
     ready_stdout: bool,
     liveness_interval: float,
@@ -2308,6 +3265,8 @@ async def _serve_pool_daemon(
     ready_sent = False
     try:
         resolved = resolve_pool_target(csk_home, target_id)
+        if expected_chain_digest is not None:
+            verify_chain_digest(expected_chain_digest, resolved.hops)
         captured_proxy = gateway_config.capture_host_proxy_url(os.environ)
         server = GatewayPoolServer(
             csk_home=csk_home,
@@ -2360,6 +3319,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--csk-home", required=True, help="CSK home directory")
     parser.add_argument("--target", required=True, help="Gateway or chain identifier")
+    parser.add_argument(
+        "--expected-chain-digest",
+        default=None,
+        help="Optional pinned SHA-256 chain digest that must match before startup",
+    )
     parser.add_argument("--ready-fd", type=int, default=None, help="Inherited readiness notification FD")
     parser.add_argument("--ready-stdout", action="store_true", help="Emit one-line readiness JSON to stdout")
     parser.add_argument(
@@ -2379,6 +3343,7 @@ def main(argv: list[str] | None = None) -> int:
         _serve_pool_daemon(
             csk_home=Path(args.csk_home),
             target_id=str(args.target),
+            expected_chain_digest=args.expected_chain_digest,
             ready_fd=args.ready_fd,
             ready_stdout=bool(args.ready_stdout),
             liveness_interval=float(args.liveness_interval),

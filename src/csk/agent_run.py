@@ -935,9 +935,13 @@ _PERMISSION_BYPASS_FLAGS = frozenset(
         "--dangerously-bypass-hook-trust",
         "--approve-for-me",
         "--ignore-rules",
+        "--no-sandbox",
         "--yolo",
         "--full-auto",
         "--auto",
+        "--disable-approval",
+        "--disable-sandbox",
+        "--trust-workspace",
     }
 )
 _PERMISSION_BYPASS_VALUE_FLAGS = frozenset(
@@ -955,12 +959,18 @@ _PERMISSION_BYPASS_VALUES = frozenset(
     {
         "bypasspermissions",
         "dontask",
+        "acceptedits",
+        "accept-edits",
+        "accept_edits",
         "auto",
+        "auto_edit",
+        "auto-edit",
         "yolo",
         "never",
         "danger-full-access",
     }
 )
+_SANDBOX_DISABLE_VALUES = frozenset({"false", "f", "0", "off", "none", "disabled", "no"})
 
 
 def _decode_codex_value_lower(raw_val: str) -> str:
@@ -1000,31 +1010,87 @@ def _native_requests_permission_bypass(
         bypass_flags.add("--trust")
     if ident == "pi":
         bypass_flags.update({"--approve", "-a"})
+    harness_val_flags = model_backend._HARNESS_VALUE_FLAGS.get(ident, frozenset())
+    short_value_flags_for_ident = frozenset(
+        f for f in harness_val_flags if len(f) == 2 and f.startswith("-") and not f.startswith("--")
+    )
+    non_bypass_short_value_flags = short_value_flags_for_ident - {"-a", "-s"}
+    skip_non_bypass_value_flags: frozenset[str] = frozenset()
+    if ident in {"antigravity", "muse"}:
+        excluded_from_skip = _PERMISSION_BYPASS_VALUE_FLAGS | (
+            {"--mode"} if ident == "antigravity" else frozenset()
+        )
+        skip_non_bypass_value_flags = harness_val_flags - excluded_from_skip
     idx = 0
     while idx < len(native_options):
         token = native_options[idx]
         flag, has_eq, val = token.partition("=")
+        next_is_val = (
+            idx + 1 < len(native_options)
+            and bool(native_options[idx + 1])
+            and not native_options[idx + 1].startswith("-")
+        )
         if ident == "pi":
             if model_backend._pi_token_is_approve_flag(token):
                 return True
-            if not has_eq and token in model_backend._PI_VALUE_FLAGS:
+            if not has_eq and token in model_backend._PI_VALUE_FLAGS and next_is_val:
                 idx += 2
                 continue
+        if ident in {"antigravity", "muse"}:
+            if not has_eq and token in skip_non_bypass_value_flags and next_is_val:
+                idx += 2
+                continue
+            if (
+                flag.startswith("-")
+                and not flag.startswith("--")
+                and len(flag) > 2
+                and flag[:2] not in short_value_flags_for_ident
+                and "y" in flag[1:]
+            ):
+                return True
         if flag in bypass_flags:
             return True
-        if flag in _PERMISSION_BYPASS_VALUE_FLAGS:
+        if flag in _PERMISSION_BYPASS_VALUE_FLAGS or (ident == "antigravity" and flag == "--mode"):
             arg_val = val if has_eq else (native_options[idx + 1] if idx + 1 < len(native_options) else "")
-            if arg_val.strip().strip("\"'").lower() in _PERMISSION_BYPASS_VALUES:
+            cleaned_arg = arg_val.strip().strip("\"'").lower()
+            if cleaned_arg in _PERMISSION_BYPASS_VALUES:
+                return True
+            if flag in {"--sandbox", "-s"} and cleaned_arg in _SANDBOX_DISABLE_VALUES:
                 return True
         if (
-            not has_eq
-            and len(token) > 2
-            and token.startswith(_PERMISSION_BYPASS_SHORT_VALUE_FLAGS)
-            and not token.startswith("--")
+            flag.startswith("-")
+            and not flag.startswith("--")
+            and len(flag) > 2
         ):
-            attached = token[2:].strip().strip("\"'").lower()
-            if attached in _PERMISSION_BYPASS_VALUES:
-                return True
+            if not has_eq and flag.startswith(_PERMISSION_BYPASS_SHORT_VALUE_FLAGS):
+                attached = flag[2:].strip().strip("\"'").lower()
+                if attached in _PERMISSION_BYPASS_VALUES or (
+                    flag.startswith("-s") and attached in _SANDBOX_DISABLE_VALUES
+                ):
+                    return True
+            if (
+                flag[:2] not in non_bypass_short_value_flags
+                and flag[-1] in {"a", "s"}
+                and not (ident == "pi" and flag[-1] == "a")
+            ):
+                arg_val = val if has_eq else (native_options[idx + 1] if idx + 1 < len(native_options) else "")
+                cleaned_short_arg = arg_val.strip().strip("\"'").lower()
+                if cleaned_short_arg in _PERMISSION_BYPASS_VALUES or (
+                    flag[-1] == "s" and cleaned_short_arg in _SANDBOX_DISABLE_VALUES
+                ):
+                    return True
+            if not has_eq and ident != "pi":
+                short_body = flag[1:]
+                for pos, ch in enumerate(short_body[:-1]):
+                    if f"-{ch}" in non_bypass_short_value_flags:
+                        break
+                    if ch in {"a", "s"}:
+                        attached_rest = short_body[pos + 1 :].strip().strip("\"'").lower()
+                        if attached_rest in _PERMISSION_BYPASS_VALUES or (
+                            ch == "s" and attached_rest in _SANDBOX_DISABLE_VALUES
+                        ):
+                            return True
+                        break
         idx += 1
     if ident == "codex_cli":
         effective_assignments = (
@@ -1136,6 +1202,7 @@ def _scrub_child_env(
     core_launch_env: Mapping[str, str] | None = None,
     provider_env_names: frozenset[str] = frozenset(),
     brokered_placeholder: bool = False,
+    tier2_sandbox: bool = False,
 ) -> dict[str, str]:
     """Scrub denylist/proxy/route/CA/escalation variables BEFORE admitting profile vars.
 
@@ -1164,6 +1231,8 @@ def _scrub_child_env(
             or _is_escalation_env_name(key)
         ):
             continue
+        if tier2_sandbox and upper.startswith("GIT_"):
+            continue
         if active_gateway:
             if _is_managed_route_or_proxy_env(key) or upper in ambient_for_ident_upper:
                 continue
@@ -1171,6 +1240,19 @@ def _scrub_child_env(
                 key in _GATEWAY_AMBIENT_ALLOWLIST_EXACT
                 or upper.startswith(_GATEWAY_AMBIENT_ALLOWLIST_PREFIXES)
                 or (not brokered_placeholder and key in provider_env_names and key in admitted)
+                or (key in admitted and not _is_forbidden_env_name(key))
+            ):
+                cleaned[key] = value
+            continue
+        if tier2_sandbox:
+            if not brokered_placeholder and key in provider_env_names and key in admitted:
+                cleaned[key] = value
+                continue
+            if upper in ambient_for_ident_upper:
+                continue
+            if (
+                key in _GATEWAY_AMBIENT_ALLOWLIST_EXACT
+                or upper.startswith(_GATEWAY_AMBIENT_ALLOWLIST_PREFIXES)
                 or (key in admitted and not _is_forbidden_env_name(key))
             ):
                 cleaned[key] = value
@@ -1537,28 +1619,59 @@ def _check_native_overrides(
                     prov_val = val if has_eq else (native_options[idx + 1] if idx + 1 < len(native_options) else "")
                     if not prov_val or prov_val not in (allowed_pi_providers or frozenset()):
                         raise ValueError("environment_provider_override_forbidden")
-            if not has_eq and token in model_backend._PI_VALUE_FLAGS:
+            if (
+                not has_eq
+                and token in model_backend._PI_VALUE_FLAGS
+                and idx + 1 < len(native_options)
+                and not native_options[idx + 1].startswith("-")
+            ):
                 idx += 2
                 continue
             idx += 1
     elif ident == "antigravity":
         for token in native_options:
             flag = token.partition("=")[0]
-            if flag in {"--remote-agent", "--remote-control"}:
+            if flag in {"--remote-agent", "--remote-control", "--settings"}:
                 raise ValueError("environment_native_flag_forbidden")
+        if "remote-control" in _antigravity_positionals(native_options):
+            raise ValueError("environment_native_flag_forbidden")
+    elif ident == "muse":
+        muse_managed_prompt = managed_prompt or bool(fragment.get("root_context"))
+        for token in native_options:
+            flag = token.partition("=")[0]
+            if model_backend._muse_token_is_config_flag(token) or flag in {
+                "--permission-profile",
+                "--base-url",
+                "--sandbox-network",
+                "--mcp-config",
+                "--disable-approval",
+                "--disable-sandbox",
+                "--trust-workspace",
+            }:
+                raise ValueError("environment_native_flag_forbidden")
+            if muse_managed_prompt and flag in {
+                "--system-prompt",
+                "--system-prompt-file",
+                "--append-system-prompt",
+                "--append-system-prompt-file",
+            }:
+                raise ValueError("environment_launch_channel_conflict")
+
+
+def _antigravity_positionals(options: Sequence[str]) -> list[str]:
+    """Return pre-``--`` positional arguments from antigravity CLI options, skipping flags and values."""
+    return model_backend._antigravity_positionals(options)
 
 
 def _validate_launch_fragment(revision: str, fragment: dict[str, Any]) -> None:
     """Validate launch-env fragment against its pinned schema while supporting ``sandboxed_bypass``."""
     perms = fragment.get("permissions")
-    if (
-        isinstance(perms, dict)
-        and perms.get("mode") == "sandboxed_bypass"
-        and perms.get("locked") is False
-        and perms.get("source") == "profile"
-    ):
+    if isinstance(perms, dict) and perms.get("mode") == "sandboxed_bypass":
         wire_copy = dict(fragment)
-        wire_copy["permissions"] = {**perms, "mode": "yolo"}
+        wire_copy["permissions"] = {
+            **perms,
+            "mode": "yolo",
+        }
         validate_wire(revision, wire_copy)
         return
     validate_wire(revision, fragment)
@@ -1648,7 +1761,7 @@ def _resolve_plan_defaults(
             check_tty=True,
             non_interactive=non_interactive,
         )
-        prof_entry = store.profiles.get(profile, {}).get(ident)
+        prof_entry = launch_defaults._lookup_profile_bucket(store.profiles, profile).get(ident)
         proj_entry = store.projects.get(project_id, {}).get(ident) if project_id else None
         has_scoped_model = any(
             entry is not None and (entry.model is not None or entry.effort is not None)
@@ -1717,11 +1830,17 @@ class PlannedLaunch:
 
 _VALID_WORKSPACE_ISOLATION_MODES: frozenset[str] = frozenset({"ro_git_hooks", "clone_or_cow"})
 _SANDBOX_HARNESS_MANAGED_RO_FILES: Mapping[str, tuple[str, ...]] = {
-    "claude_code": ("settings.json", ".claude.json"),
-    "codex_cli": ("config.toml", "csk-mcp.config.toml"),
-    "opencode": ("opencode.json",),
-    "pi": ("models.json", "settings.json", "SYSTEM.md", "APPEND_SYSTEM.md"),
-    "antigravity": ("config/mcp_config.json",),
+    "claude_code": ("settings.json", "settings.local.json", ".claude.json"),
+    "codex_cli": ("config.toml", "csk-mcp.config.toml", "hooks.json"),
+    "opencode": ("opencode.json", "opencode.jsonc"),
+    "pi": ("models.json", "settings.json", "SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.override.md"),
+    "antigravity": ("config/mcp_config.json", "config/GEMINI.md", "config/rules/GEMINI.md"),
+    "muse": ("config/muse/settings.json", "config/muse/trust.json"),
+}
+_SANDBOX_HARNESS_MANAGED_RO_DIRS: Mapping[str, tuple[str, ...]] = {
+    "codex_cli": ("rules",),
+    "pi": ("extensions",),
+    "antigravity": ("config/rules",),
 }
 _SANDBOX_STATIC_RO_ROOTS: tuple[Path, ...] = (
     Path("/usr"),
@@ -1758,49 +1877,102 @@ def _resolve_sandbox_config_layer(
     config_requests_adb_sandbox, profile_or_project_adb_opt_in)``.
     """
     validated_cli_wi = _validate_workspace_isolation_arg(cli_workspace_isolation)
-    sb_profile = machine_cfg.environments_sandbox.get(root_profile) if root_profile else None
+    sb_profile_match = (
+        agent_config._lookup_profile_ci(machine_cfg.environments_sandbox, root_profile)
+        if root_profile
+        else None
+    )
+    sb_profile = sb_profile_match[1] if sb_profile_match is not None else None
     sb_project = (
         machine_cfg.projects[project_id].sandbox
         if project_id and project_id in machine_cfg.projects
         else None
     )
-    sb_locked = "environments.sandbox" in agent_config.system_locks()
+    sys_locks = agent_config.system_locks()
+    per_prof_sb_locks = agent_config._per_profile_locks(
+        sys_locks, agent_config._PER_PROFILE_SANDBOX_LOCK_RE, "environments.sandbox."
+    )
+    sb_locked = ("environments.sandbox" in sys_locks) or (
+        root_profile is not None and root_profile.casefold() in per_prof_sb_locks
+    )
+    sys_sb_floor = agent_config.profile_sandbox_floor(root_profile)
+    sys_floor_enabled = sys_sb_floor[0] if sys_sb_floor is not None else False
+    sys_floor_wi: sandbox_runtime.WorkspaceIsolation = (
+        "clone_or_cow"
+        if (sys_sb_floor is not None and sys_sb_floor[1] == "clone_or_cow")
+        else "ro_git_hooks"
+    )
 
-    configured_enabled = bool(sb_profile.enabled) if sb_profile is not None else False
+    configured_enabled = (bool(sb_profile.enabled) if sb_profile is not None else False) or sys_floor_enabled
     effective_wi: sandbox_runtime.WorkspaceIsolation = (
-        sb_profile.workspace_isolation if sb_profile is not None else "ro_git_hooks"
+        "clone_or_cow"
+        if (
+            sys_floor_wi == "clone_or_cow"
+            or (sb_profile is not None and sb_profile.workspace_isolation == "clone_or_cow")
+        )
+        else "ro_git_hooks"
     )
     if sb_project is not None:
-        if sb_locked and sb_profile is not None:
-            if sb_profile.enabled and not sb_project.enabled:
+        proj_enabled_explicit = (
+            sb_project.explicit_fields is None or "enabled" in sb_project.explicit_fields
+        )
+        proj_wi_explicit = (
+            sb_project.explicit_fields is None or "workspace_isolation" in sb_project.explicit_fields
+        )
+        if proj_enabled_explicit:
+            if sys_floor_enabled and not sb_project.enabled:
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    "projects.<id>.sandbox.enabled=false weakens system environments.sandbox policy",
+                )
+            if sb_locked and sb_profile is not None and sb_profile.enabled and not sb_project.enabled:
                 raise launch_defaults.LaunchDefaultsError(
                     "policy_widening_forbidden",
                     "projects.<id>.sandbox.enabled=false weakens locked system environments.sandbox policy",
                 )
-            if sb_profile.workspace_isolation == "clone_or_cow" and sb_project.workspace_isolation != "clone_or_cow":
+            configured_enabled = configured_enabled or bool(sb_project.enabled)
+        if proj_wi_explicit:
+            if sys_floor_wi == "clone_or_cow" and sb_project.workspace_isolation != "clone_or_cow":
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    "projects.<id>.sandbox.workspace_isolation weakens system environments.sandbox policy",
+                )
+            if (
+                sb_locked
+                and sb_profile is not None
+                and sb_profile.workspace_isolation == "clone_or_cow"
+                and sb_project.workspace_isolation != "clone_or_cow"
+            ):
                 raise launch_defaults.LaunchDefaultsError(
                     "policy_widening_forbidden",
                     "projects.<id>.sandbox.workspace_isolation weakens locked system environments.sandbox policy",
                 )
-        configured_enabled = bool(sb_project.enabled) or (sb_locked and configured_enabled)
-        if sb_locked and effective_wi == "clone_or_cow":
-            effective_wi = "clone_or_cow"
-        else:
-            effective_wi = sb_project.workspace_isolation
+            if sb_project.workspace_isolation == "clone_or_cow":
+                effective_wi = "clone_or_cow"
 
     if validated_cli_wi is not None:
-        if sb_locked and effective_wi == "clone_or_cow" and validated_cli_wi != "clone_or_cow":
+        if (
+            (sys_floor_wi == "clone_or_cow" or (sb_locked and effective_wi == "clone_or_cow"))
+            and validated_cli_wi != "clone_or_cow"
+        ):
             raise launch_defaults.LaunchDefaultsError(
                 "policy_widening_forbidden",
-                "--workspace-isolation weakens locked system environments.sandbox policy",
+                "--workspace-isolation weakens system environments.sandbox policy",
             )
         effective_wi = validated_cli_wi
 
     sandbox_enabled = bool(cli_sandbox) or configured_enabled
-    profile_or_project_adb_opt_in = bool(
-        (sb_profile is not None and sb_profile.allow_destructive_bypass_in_sandbox)
-        or (sb_project is not None and sb_project.allow_destructive_bypass_in_sandbox)
+    proj_adb_explicit = (
+        sb_project is not None
+        and (sb_project.explicit_fields is None or "allow_destructive_bypass_in_sandbox" in sb_project.explicit_fields)
     )
+    if proj_adb_explicit and sb_project is not None and not sb_project.allow_destructive_bypass_in_sandbox:
+        profile_or_project_adb_opt_in = False
+    else:
+        profile_or_project_adb_opt_in = bool(
+            (sb_profile is not None and sb_profile.allow_destructive_bypass_in_sandbox)
+            or (proj_adb_explicit and sb_project is not None and sb_project.allow_destructive_bypass_in_sandbox)
+        )
     config_requests_adb_sandbox = bool(
         machine_cfg.permissions.allow_destructive_bypass_in_sandbox or profile_or_project_adb_opt_in
     )
@@ -1830,14 +2002,27 @@ def _collect_sandbox_managed_ro_paths(
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     """Mechanically collect non-symlink managed read-only directories and files inside ``home``."""
     adapter = ADAPTERS[env_id]
+    if os.path.islink(home):
+        raise sandbox_runtime.SandboxRuntimeError(
+            "sandbox_spec_invalid",
+            f"managed home must not be a symlink: {home}",
+            reason_code="sandbox_spec_invalid",
+        )
     ro_dirs: list[Path] = []
     seen_dirs: set[str] = set()
 
     def _add_ro_dir(candidate: Path) -> None:
-        if os.path.islink(candidate):
-            return
+        sandbox_runtime._assert_no_symlink_components(
+            candidate,
+            base=home,
+            label="managed read-only directory",
+        )
         if os.path.lexists(candidate) and not candidate.is_dir():
-            return
+            raise sandbox_runtime.SandboxRuntimeError(
+                "sandbox_spec_invalid",
+                f"managed read-only directory is not a directory: {candidate}",
+                reason_code="sandbox_spec_invalid",
+            )
         key = os.path.realpath(os.fspath(candidate))
         if key not in seen_dirs:
             seen_dirs.add(key)
@@ -1846,15 +2031,24 @@ def _collect_sandbox_managed_ro_paths(
     if adapter.skills:
         _add_ro_dir(home / adapter.skills)
     _add_ro_dir(home / ".agent-context")
+    for harness_dir_rel in _SANDBOX_HARNESS_MANAGED_RO_DIRS.get(env_id, ()):
+        _add_ro_dir(home / harness_dir_rel)
 
     ro_files: list[Path] = []
     seen_files: set[str] = set()
 
     def _add_ro_file(candidate: Path) -> None:
-        if os.path.islink(candidate):
-            return
+        sandbox_runtime._assert_no_symlink_components(
+            candidate,
+            base=home,
+            label="managed read-only file",
+        )
         if os.path.lexists(candidate) and not candidate.is_file():
-            return
+            raise sandbox_runtime.SandboxRuntimeError(
+                "sandbox_spec_invalid",
+                f"managed read-only file is not a regular file: {candidate}",
+                reason_code="sandbox_spec_invalid",
+            )
         key = os.path.realpath(os.fspath(candidate))
         if key not in seen_files:
             seen_files.add(key)
@@ -1867,6 +2061,21 @@ def _collect_sandbox_managed_ro_paths(
     for harness_rel in _SANDBOX_HARNESS_MANAGED_RO_FILES.get(env_id, ()):
         _add_ro_file(home / harness_rel)
 
+    def _safe_add_marker_ro_file(rel: object) -> None:
+        if (
+            not isinstance(rel, str)
+            or not rel
+            or "\x00" in rel
+            or "\\" in rel
+            or rel.startswith("/")
+        ):
+            return
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or rel_path.drive or ".." in rel_path.parts:
+            return
+        with contextlib.suppress(ValueError, OSError):
+            _add_ro_file(home / rel_path)
+
     marker_path = home / ".agent-environment.json"
     if os.path.lexists(marker_path) and not os.path.islink(marker_path) and marker_path.is_file():
         with contextlib.suppress(OSError, ValueError, protocol_json.ProtocolJSONError):
@@ -1878,8 +2087,11 @@ def _collect_sandbox_managed_ro_paths(
                     if not isinstance(paths_list, list):
                         continue
                     for rel in paths_list:
-                        if isinstance(rel, str) and rel and not rel.startswith("/") and ".." not in Path(rel).parts:
-                            _add_ro_file(home / rel)
+                        _safe_add_marker_ro_file(rel)
+            seeds = marker_doc.get("seeds") if isinstance(marker_doc, dict) else None
+            if isinstance(seeds, list):
+                for rel in seeds:
+                    _safe_add_marker_ro_file(rel)
 
     return tuple(ro_dirs), tuple(ro_files)
 
@@ -1902,11 +2114,22 @@ def _is_safe_extra_ro_candidate(
     """Return True iff ``candidate_real`` is a safe read-only toolchain prefix."""
     if not candidate_real.exists():
         return False
-    if str(candidate_real) == "/" or candidate_real == user_home_real or candidate_real == csk_home_real:
+    cand_str = str(candidate_real)
+    if (
+        cand_str in sandbox_runtime._FORBIDDEN_WORKSPACE_EXACT_ROOTS
+        or any(
+            _is_path_equal_or_under(candidate_real, sys_root)
+            for sys_root in sandbox_runtime._FORBIDDEN_EXTRA_RO_SUBTREE_ROOTS
+        )
+        or candidate_real == user_home_real
+        or candidate_real == csk_home_real
+    ):
         return False
     if _is_path_equal_or_under(user_home_real, candidate_real) or _is_path_equal_or_under(
         csk_home_real, candidate_real
     ):
+        return False
+    if candidate_real in (user_home_real / ".local", user_home_real / ".local" / "share"):
         return False
     if any(_is_path_equal_or_under(candidate_real, root) for root in already_mounted):
         return False
@@ -1916,11 +2139,21 @@ def _is_safe_extra_ro_candidate(
             cred_path, candidate_real
         ):
             return False
+    for rel_parts in sandbox_runtime._SENSITIVE_USER_LOCAL_SUBTREES:
+        local_cred = user_home_real.joinpath(*rel_parts)
+        if _is_path_equal_or_under(candidate_real, local_cred) or _is_path_equal_or_under(
+            local_cred, candidate_real
+        ):
+            return False
     for _, rel_parts, _ in sandbox_runtime._CURATOR_SENSITIVE_SUBTREES:
         sub_path = csk_home_real.joinpath(*rel_parts)
         if _is_path_equal_or_under(candidate_real, sub_path) or _is_path_equal_or_under(
             sub_path, candidate_real
         ):
+            return False
+    if _is_path_equal_or_under(candidate_real, csk_home_real):
+        allowed_cmd_dir = csk_home_real / "environments" / "commands"
+        if not _is_path_equal_or_under(candidate_real, allowed_cmd_dir):
             return False
     return True
 
@@ -2025,9 +2258,9 @@ def _collect_sandbox_extra_ro_paths(
                     _maybe_add(Path(item))
 
     if settings_path is not None:
-        _maybe_add(settings_path.parent)
+        _maybe_add(settings_path)
     if ca_bundle_path is not None:
-        _maybe_add(ca_bundle_path.parent)
+        _maybe_add(ca_bundle_path)
 
     return tuple(extra)
 
@@ -2338,6 +2571,11 @@ def _prompt_busy_home(profile: str, env_id: str) -> BusyHomeDecision:
         if not tag:
             return BusyHomeDecision(action="abort")
         validated = profile_slots.validate_slot_tag(tag)
+        if profile_slots.is_ephemeral_slot_tag(validated):
+            raise profile_slots.ProfileSlotError(
+                "slot_tag_invalid",
+                f"named slot tag {validated!r} must not use the reserved ephemeral tmp-* prefix",
+            )
         return BusyHomeDecision(action="named_slot", slot_tag=validated)
     if choice in {"3", "e", "ephemeral", "tmp"}:
         return BusyHomeDecision(action="ephemeral_slot")
@@ -2366,15 +2604,33 @@ def _ensure_slot_ready_for_run(
     route: gateway_config.ResolvedNetworkRoute,
     effective_backend: str | None,
     requested_permissions: str | None,
+    sandbox_enabled: bool = False,
     ephemeral: bool = False,
+    locked: ManagerHomeLock | None = None,
 ) -> profile_slots.SlotMetadata:
+    if locked is not None:
+        agent_env._assert_home_lock(root, locked)
     perm_map = machine_cfg.environments.get("permissions", {})
-    root_perm = perm_map.get(root_profile) if isinstance(perm_map, Mapping) else None
+    matched_perm = (
+        agent_config._lookup_profile_ci(perm_map, root_profile)
+        if isinstance(perm_map, Mapping)
+        else None
+    )
+    root_perm = matched_perm[1] if matched_perm is not None else None
     perm_floor = agent_config.profile_permission_floor(root_profile, machine_cfg)
+    effective_req_perm = requested_permissions if requested_permissions is not None else root_perm
+    if perm_floor == "native":
+        effective_req_perm = "native"
     is_sandboxed_bypass = (
-        requested_permissions == "sandboxed_bypass"
-        or root_perm == "sandboxed_bypass"
-        or perm_floor == "sandboxed_bypass"
+        effective_req_perm == "sandboxed_bypass"
+        or (sandbox_enabled and effective_req_perm == "yolo")
+    )
+    knobs = machine_cfg.agent_policy()
+    raw_iso = knobs.get("isolation", {})
+    prof_iso_raw = agent_config.lookup_profile_map(raw_iso, root_profile)
+    prof_iso = prof_iso_raw if isinstance(prof_iso_raw, Mapping) else {}
+    isolated_harnesses = frozenset(
+        h for h, v in prof_iso.items() if isinstance(h, str) and v == "isolated"
     )
     existing = profile_slots.read_slot_metadata(root, root_profile, slot_tag)
     if existing is not None:
@@ -2382,6 +2638,7 @@ def _ensure_slot_ready_for_run(
             existing.slot_auth_mode,
             harness=env_id,
             sandboxed_bypass=is_sandboxed_bypass,
+            tier2_sandbox=sandbox_enabled,
         )
         return existing
     if not machine_cfg.allow_slot_cloning:
@@ -2392,7 +2649,13 @@ def _ensure_slot_ready_for_run(
         )
     default_auth_mode = _default_slot_auth_mode_for_route(route, effective_backend=effective_backend)
     is_ephemeral = bool(ephemeral or profile_slots.is_ephemeral_slot_tag(slot_tag))
-    with ManagerHomeLock(root):
+    lock_cm: Any
+    if locked is not None:
+        agent_env._assert_home_lock(root, locked)
+        lock_cm = contextlib.nullcontext(locked)
+    else:
+        lock_cm = ManagerHomeLock(root)
+    with lock_cm:
         info = profile_slots.fork_slot(
             root,
             root_profile,
@@ -2403,7 +2666,9 @@ def _ensure_slot_ready_for_run(
             harness=env_id,
             allow_slot_cloning=bool(machine_cfg.allow_slot_cloning),
             sandboxed_bypass=is_sandboxed_bypass,
+            isolated_harnesses=isolated_harnesses,
             exist_ok=True,
+            tier2_sandbox=sandbox_enabled,
         )
     meta = profile_slots.read_slot_metadata(root, info.root_profile, info.slot_tag)
     if meta is None:
@@ -2530,7 +2795,7 @@ def _derive_profile_gateway_binding(
 ) -> tuple[str | None, str | None]:
     """Return ``(profile_gateway, gateway_mode)`` from profile metadata and ``network.gateway_bindings``."""
     raw_gw = (settings.get("gateway") if isinstance(settings, Mapping) else None) or (
-        machine_cfg.network.gateway_bindings.get(profile_name) if profile_name else None
+        agent_config.lookup_profile_map(machine_cfg.network.gateway_bindings, profile_name)
     )
     profile_gateway = raw_gw if isinstance(raw_gw, str) and raw_gw else None
     raw_mode = settings.get("gateway_mode") if isinstance(settings, Mapping) else None
@@ -2726,7 +2991,18 @@ def _build_launch_plan(
     if fragment.get("home") and fragment["home"] != {"transport": "flag", "path": str(home)}:
         raise ValueError("environment_fragment_home_invalid")
     cli_native = list(native_args or [])
-    settings = load_profile(csk_home, root_profile, ident)
+    settings = agent_env.load_profile_for_slot(
+        csk_home, root_profile, ident, slot_tag=validated_slot_tag
+    )
+    if validated_slot_tag is not None:
+        pinned_meta = profile_slots.read_slot_metadata(csk_home, root_profile, validated_slot_tag)
+        if pinned_meta is not None and not pinned_meta.track_parent:
+            frag_sha = fragment["profile"]["lock_sha256"]
+            if (
+                pinned_meta.pinned_lock_sha256 is not None
+                and pinned_meta.pinned_lock_sha256 != frag_sha
+            ) or settings["pin"] != "sha256:" + frag_sha:
+                raise ValueError("slot_pinned_generation_unavailable")
     advertised = {k: fragment[k] for k in ("path_prepend", "command_root") if k in fragment}
     if (
         settings["pin"] != "sha256:" + fragment["profile"]["lock_sha256"]
@@ -2788,6 +3064,7 @@ def _build_launch_plan(
         launch_defaults.enforce_launch_defaults_policy(
             resolved_defaults,
             permissions_locked_native=locked_perms,
+            permission_floor=perm_floor,
             allow_destructive_bypass_locked_false=adb_locked_false or not adb_machine_allowed,
         )
 
@@ -2811,7 +3088,10 @@ def _build_launch_plan(
             "allow_destructive_bypass_in_sandbox is unconditionally forbidden in hardened posture",
         )
     if allow_destructive_bypass_in_sandbox is True:
-        if agent_config.is_destructive_bypass_in_sandbox_locked_false(machine_cfg):
+        if agent_config.is_destructive_bypass_in_sandbox_locked_false(
+            machine_cfg,
+            profile=root_profile,
+        ):
             raise launch_defaults.LaunchDefaultsError(
                 "policy_widening_forbidden",
                 "allow_destructive_bypass_in_sandbox is forbidden by system policy",
@@ -2833,7 +3113,7 @@ def _build_launch_plan(
     )
     observed_harness_version = harness_version
     if requested_destructive_bypass:
-        if locked_perms or adb_locked_false:
+        if locked_perms or adb_locked_false or perm_floor in {"native", "sandboxed_bypass"}:
             raise launch_defaults.LaunchDefaultsError(
                 "policy_widening_forbidden",
                 "allow_destructive_bypass is forbidden by system policy",
@@ -3012,9 +3292,11 @@ def _build_launch_plan(
                         "gateway_session_required",
                         f"active gateway {resolved_route.gateway.id!r} requires an acquired GatewaySession",
                     )
-                allowed_session_ids = {resolved_route.gateway.id}
-                if resolved_route.chain_id is not None:
-                    allowed_session_ids.add(resolved_route.chain_id)
+                allowed_session_ids = (
+                    {resolved_route.chain_id}
+                    if resolved_route.chain_id is not None
+                    else {resolved_route.gateway.id}
+                )
                 if gateway_session.gateway_id not in allowed_session_ids:
                     raise gateway_config.GatewayConfigError(
                         "network_route_conflict",
@@ -3030,6 +3312,11 @@ def _build_launch_plan(
             raise gateway_config.GatewayConfigError(
                 "network_route_conflict",
                 f"gateway session {gateway_session.gateway_id!r} cannot be supplied when gateway policy is inactive",
+            )
+        elif expected_chain_digest is not None:
+            raise gateway_chain.GatewayChainError(
+                "launch_digest_mismatch",
+                "expected gateway chain digest cannot be supplied when gateway policy is inactive",
             )
 
         brokered_placeholder_active = bool(
@@ -3059,9 +3346,14 @@ def _build_launch_plan(
             choice = {**choice, **profile_model_choice}
         default_perms = resolved_defaults.runtime_permissions if resolved_defaults.applied else None
         raw_cfg_perms = machine_cfg.environments.get("permissions", {})
+        matched_cfg_perm = (
+            agent_config._lookup_profile_ci(raw_cfg_perms, root_profile)
+            if isinstance(raw_cfg_perms, Mapping)
+            else None
+        )
         profile_cfg_perm = (
-            raw_cfg_perms.get(root_profile)
-            if isinstance(raw_cfg_perms, Mapping) and isinstance(raw_cfg_perms.get(root_profile), str)
+            matched_cfg_perm[1]
+            if matched_cfg_perm is not None and isinstance(matched_cfg_perm[1], str)
             else None
         )
         mode = _mode(
@@ -3074,18 +3366,37 @@ def _build_launch_plan(
             permission_floor=perm_floor,
             profile_config_mode=profile_cfg_perm,
         )
-        slot_meta: profile_slots.SlotMetadata | None = None
-        if validated_slot_tag is not None:
-            slot_meta = profile_slots.read_slot_metadata(csk_home, root_profile, validated_slot_tag)
-            if slot_meta is not None:
-                profile_slots.validate_slot_auth_mode(
-                    slot_meta.slot_auth_mode,
-                    harness=ident,
-                    sandboxed_bypass=(mode == "sandboxed_bypass"),
-                )
         native_options, _ = model_backend.split_harness_options(ident, native)
         assignments = _extract_codex_assignments(native_options)
         native_requests_bypass = _native_requests_permission_bypass(ident, native_options, assignments)
+        slot_meta: profile_slots.SlotMetadata | None = None
+        if validated_slot_tag is not None:
+            slot_meta = profile_slots.read_slot_metadata(csk_home, root_profile, validated_slot_tag)
+            if slot_meta is None:
+                raise profile_slots.ProfileSlotError(
+                    "slot_metadata_missing",
+                    f"slot.json is missing for slot {root_profile}@{validated_slot_tag}",
+                )
+            effective_bypass_in_sandbox = (
+                mode == "sandboxed_bypass"
+                or (sandbox_enabled and (mode == "yolo" or native_requests_bypass))
+            )
+            profile_slots.validate_slot_auth_mode(
+                slot_meta.slot_auth_mode,
+                harness=ident,
+                sandboxed_bypass=effective_bypass_in_sandbox,
+                tier2_sandbox=sandbox_enabled,
+            )
+            if slot_meta.slot_auth_mode == "symlink_subscription":
+                knobs_slot_check = machine_cfg.agent_policy()
+                prof_iso_slot = agent_config.lookup_profile_map(
+                    knobs_slot_check.get("isolation"), root_profile
+                )
+                if isinstance(prof_iso_slot, Mapping) and prof_iso_slot.get(ident) == "isolated":
+                    raise profile_slots.ProfileSlotError(
+                        "policy_widening_forbidden",
+                        f"slot_auth_mode 'symlink_subscription' is forbidden when environments.isolation.{root_profile}.{ident}='isolated'",
+                    )
         bypass_requires_sandbox = (
             mode == "sandboxed_bypass"
             or (machine_cfg.sandbox_required_for_bypass and (mode == "yolo" or native_requests_bypass))
@@ -3120,6 +3431,14 @@ def _build_launch_plan(
             tier2_active = True
             sandbox_tier = probe_result.tier
             sandbox_driver = probe_result.driver
+        if (sandbox_enabled and effective_workspace_isolation == "clone_or_cow") or (
+            workspace_isolation == "clone_or_cow"
+        ):
+            raise SandboxPolicyError(
+                "containment_unavailable",
+                "workspace_isolation='clone_or_cow' is not yet implemented; use 'ro_git_hooks'",
+                reason_code="workspace_isolation_unsupported",
+            )
 
         from .agent_command_path import assemble
 
@@ -3197,7 +3516,10 @@ def _build_launch_plan(
         elif allow_destructive_bypass_in_sandbox is None and mode == "sandboxed_bypass":
             adb_sandbox_policy_granted = (
                 machine_cfg.security_posture != "hardened"
-                and not agent_config.is_destructive_bypass_in_sandbox_locked_false(machine_cfg)
+                and not agent_config.is_destructive_bypass_in_sandbox_locked_false(
+                    machine_cfg,
+                    profile=root_profile,
+                )
                 and config.effective_allow_destructive_bypass_in_sandbox(
                     machine_cfg,
                     profile=root_profile,
@@ -3229,6 +3551,18 @@ def _build_launch_plan(
                 sandbox_destructive_bypass_granted = _is_sandbox_destructive_bypass_build_qualified(
                     ident, observed_harness_version
                 )
+        if machine_cfg.security_posture == "hardened" and (
+            mode == "yolo" or (tier2_active and native_requests_bypass)
+        ):
+            raise launch_defaults.LaunchDefaultsError(
+                "destructive_bypass_forbidden_in_hardened",
+                "yolo mode and native permission-bypass flags are forbidden in hardened posture",
+            )
+        if tier2_active and (mode == "yolo" or native_requests_bypass) and not sandbox_destructive_bypass_granted:
+            raise launch_defaults.LaunchDefaultsError(
+                "policy_widening_forbidden",
+                "yolo mode and native permission-bypass flags are forbidden inside Tier 2 sandbox",
+            )
         knobs = machine_cfg.agent_policy()
         groups = settings.get("providers", {}).get(ident, {})
 
@@ -3258,10 +3592,11 @@ def _build_launch_plan(
         if isinstance(mcp_frag, dict):
             admitted_env.update(item for item in mcp_frag.get("env_names", ()) if isinstance(item, str))
         mac_claude = ident == "claude_code" and sys.platform == "darwin"
-        isolation = knobs.get("isolation", {}).get(root_profile, {}).get(
+        prof_iso_eff = agent_config.lookup_profile_map(knobs.get("isolation"), root_profile)
+        isolation = (prof_iso_eff if isinstance(prof_iso_eff, Mapping) else {}).get(
             ident, "isolated" if mac_claude else "shared"
         )
-        if slot_meta is not None and slot_meta.slot_auth_mode in {"none", "brokered_placeholder"}:
+        if slot_meta is not None and slot_meta.slot_auth_mode in {"none", "brokered_placeholder", "copy_api_token"}:
             isolation = "isolated"
         raw_xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
         real_xdg_data_home = Path(raw_xdg_data) if raw_xdg_data else None
@@ -3275,6 +3610,7 @@ def _build_launch_plan(
             core_launch_env=core_launch_env,
             provider_env_names=(frozenset() if brokered_placeholder_active else provider_env_names),
             brokered_placeholder=brokered_placeholder_active,
+            tier2_sandbox=tier2_active,
         )
         env.update(fragment["env"])
         env["PATH"] = final_path
@@ -3293,11 +3629,6 @@ def _build_launch_plan(
         store = codex_overrides(fragment)
         if locked_perms and native_requests_bypass:
             raise ValueError("environment_permissions_locked")
-        if machine_cfg.sandbox_required_for_bypass and not tier2_active and native_requests_bypass:
-            raise launch_defaults.LaunchDefaultsError(
-                "sandbox_required_for_bypass",
-                "bypass flags require an active Tier 2 OS sandbox",
-            )
         allowed_pi_providers: frozenset[str] | None = None
         if ident == "pi" and effective_active_gateway:
             if local_binding is not None:
@@ -3331,6 +3662,22 @@ def _build_launch_plan(
             locked_perms=locked_perms,
             allowed_pi_providers=allowed_pi_providers,
         )
+        if native_requests_bypass:
+            if machine_cfg.security_posture == "hardened":
+                raise launch_defaults.LaunchDefaultsError(
+                    "destructive_bypass_forbidden_in_hardened",
+                    "yolo mode and native permission-bypass flags are forbidden in hardened posture",
+                )
+            if tier2_active and not sandbox_destructive_bypass_granted:
+                raise launch_defaults.LaunchDefaultsError(
+                    "policy_widening_forbidden",
+                    "yolo mode and native permission-bypass flags are forbidden inside Tier 2 sandbox",
+                )
+            if machine_cfg.sandbox_required_for_bypass and not tier2_active:
+                raise launch_defaults.LaunchDefaultsError(
+                    "sandbox_required_for_bypass",
+                    "bypass flags require an active Tier 2 OS sandbox",
+                )
         for key, value in store.items():
             if ident != "codex_cli" or key != "cli_auth_credentials_store" or value not in {"file", "keyring"}:
                 raise ValueError("environment_credential_conflict")
@@ -3520,6 +3867,7 @@ def _build_launch_plan(
                 claude_destructive_bypass=effective_claude_destructive_bypass,
                 tier2_sandbox=tier2_active,
                 sandboxed_bypass=(mode == "sandboxed_bypass"),
+                slot_tag=validated_slot_tag,
             )
             final_argv = adapted.argv
             env = adapted.env
@@ -3582,6 +3930,7 @@ def _build_launch_plan(
                 claude_destructive_bypass=effective_claude_destructive_bypass,
                 tier2_sandbox=tier2_active,
                 sandboxed_bypass=(mode == "sandboxed_bypass"),
+                slot_tag=validated_slot_tag,
             )
             final_argv = adapted.argv
             env = adapted.env
@@ -3616,6 +3965,7 @@ def _build_launch_plan(
                 offline=offline,
                 tier2_sandbox=tier2_active,
                 sandboxed_bypass=(mode == "sandboxed_bypass"),
+                slot_tag=validated_slot_tag,
             )
             final_argv = adapted.argv
             env = adapted.env
@@ -3782,6 +4132,33 @@ def launch_plan(
     sandbox_probe: Callable[[], sandbox_runtime.SandboxProbeResult] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Realize live ``(argv, env)``; fails closed ``gateway_session_required`` if active gateway has no session."""
+    prof_info = fragment.get("profile") if isinstance(fragment, Mapping) else None
+    pre_root_profile = (
+        str(prof_info.get("name"))
+        if isinstance(prof_info, Mapping) and isinstance(prof_info.get("name"), str)
+        else None
+    )
+    pre_cfg = config.load_config(csk_home / "config.json", quiet=True)
+    effective_project_id = project_id
+    if effective_project_id is None and cwd is not None:
+        effective_project_id = _match_registered_project_alias(pre_cfg, cwd)
+    from . import station_runtime
+
+    if _should_enable_tier2_sandbox(
+        pre_cfg,
+        root_profile=pre_root_profile,
+        project_id=effective_project_id,
+        cli_sandbox=sandbox,
+    ) or station_runtime._station_requires_tier2_sandbox(
+        pre_cfg,
+        root_profile=pre_root_profile,
+        project_id=effective_project_id,
+    ):
+        raise SandboxPolicyError(
+            "containment_unavailable",
+            "Tier 2 OS sandbox is not supported for persistent/non-headless station runtimes",
+            reason_code="sandbox_station_runtime_unsupported",
+        )
     planned = _build_launch_plan(
         csk_home,
         fragment,
@@ -3825,6 +4202,15 @@ def launch_plan(
         workspace_isolation=workspace_isolation,
         sandbox_probe=sandbox_probe,
     )
+    if planned.sandbox_tier == sandbox_runtime.SANDBOX_TIER_TIER2:
+        if planned.cleanup_callbacks:
+            with contextlib.suppress(Exception):
+                _run_cleanup_callbacks(list(planned.cleanup_callbacks))
+        raise SandboxPolicyError(
+            "containment_unavailable",
+            "Tier 2 OS sandbox is not supported for persistent/non-headless station runtimes",
+            reason_code="sandbox_station_runtime_unsupported",
+        )
     if cleanup_callbacks is not None and planned.cleanup_callbacks:
         cleanup_callbacks.extend(planned.cleanup_callbacks)
     return list(planned.argv), dict(planned.env)
@@ -4065,7 +4451,10 @@ def _run_cleanup_callbacks(callbacks: list[Callable[[], None]]) -> None:
         try:
             cb()
         except BaseException as exc:
-            if first_exc is None:
+            if first_exc is None or (
+                isinstance(exc, (sandbox_runtime.SandboxRuntimeError, RecursionError))
+                and not isinstance(first_exc, (sandbox_runtime.SandboxRuntimeError, RecursionError))
+            ):
                 first_exc = exc
     if first_exc is not None:
         raise first_exc
@@ -4179,24 +4568,13 @@ class _InProcessGatewaySupervisor:
                 token_provider = manager
                 owns_manager = True
 
-            # Verify revocation and acquire an initial valid access token BEFORE
-            # binding local listeners or spawning the harness so missing/revoked
-            # credentials fail closed upfront (`gateway_login_required` / `gateway_session_revoked`).
-            acheck_revoked = getattr(token_provider, "acheck_revoked", None)
-            if callable(acheck_revoked):
-                if await acheck_revoked():
-                    raise gateway_auth.GatewayAuthError(
-                        "gateway_session_revoked",
-                        f"gateway {self._gateway.id!r} session has been revoked",
-                    )
-            elif gateway_proxy._provider_is_revoked(token_provider):
-                raise gateway_auth.GatewayAuthError(
-                    "gateway_session_revoked",
-                    f"gateway {self._gateway.id!r} session has been revoked",
-                )
-            if self._gateway.auth.mode != "none":
+            # Verify custody tier, revocation, and credentials BEFORE binding local listeners
+            # or spawning the harness so missing/revoked credentials fail closed upfront
+            # (supporting both primary and prefix-only static_secret gateways).
+            verify_live = getattr(token_provider, "verify_auth_live", None)
+            if callable(verify_live):
                 try:
-                    token = await token_provider.get_access_token()
+                    await verify_live()
                 except (
                     gateway_auth.GatewayAuthError,
                     gateway_keychain.GatewayKeychainError,
@@ -4213,11 +4591,43 @@ class _InProcessGatewaySupervisor:
                             f"gateway {self._gateway.id!r} requires login: {exc}",
                         ) from exc
                     raise
-                if not isinstance(token, str) or not token:
+            else:
+                acheck_revoked = getattr(token_provider, "acheck_revoked", None)
+                if callable(acheck_revoked):
+                    if await acheck_revoked():
+                        raise gateway_auth.GatewayAuthError(
+                            "gateway_session_revoked",
+                            f"gateway {self._gateway.id!r} session has been revoked",
+                        )
+                elif gateway_proxy._provider_is_revoked(token_provider):
                     raise gateway_auth.GatewayAuthError(
-                        "gateway_login_required",
-                        f"gateway {self._gateway.id!r} requires login",
+                        "gateway_session_revoked",
+                        f"gateway {self._gateway.id!r} session has been revoked",
                     )
+                if self._gateway.auth.mode != "none":
+                    try:
+                        token = await token_provider.get_access_token()
+                    except (
+                        gateway_auth.GatewayAuthError,
+                        gateway_keychain.GatewayKeychainError,
+                        gateway_proxy.GatewayProxyError,
+                    ) as exc:
+                        if exc.code in {
+                            "gateway_not_authenticated",
+                            "gateway_token_unavailable",
+                            "gateway_token_expired",
+                            "gateway_refresh_failed",
+                        }:
+                            raise gateway_auth.GatewayAuthError(
+                                "gateway_login_required",
+                                f"gateway {self._gateway.id!r} requires login: {exc}",
+                            ) from exc
+                        raise
+                    if not isinstance(token, str) or not token:
+                        raise gateway_auth.GatewayAuthError(
+                            "gateway_login_required",
+                            f"gateway {self._gateway.id!r} requires login",
+                        )
             if owns_manager and isinstance(token_provider, gateway_auth.GatewayTokenManager):
                 token_provider.start_revocation_watcher()
 
@@ -4487,12 +4897,16 @@ def _run_supervised_foreground(
             try:
                 on_spawn(int(child.pid))
             except ValueError as exc:
-                # A fast-exiting child can terminate (entering zombie/dead state) before
-                # bind_process inspects its incarnation. If the child has already exited,
-                # return its exit status cleanly instead of raising a false lease failure.
-                if str(exc) == "environment_lease_release_unconfirmed" and child.poll() is not None:
-                    rc = int(child.returncode)
-                    return (128 + (-rc)) if rc < 0 else rc
+                # A fast-exiting child can be gone, or still inside exit, when bind_process
+                # inspects its incarnation. If it exits within the grace, return its exit
+                # status instead of a false lease failure; a child that keeps running is
+                # stopped below and the refusal stands.
+                if str(exc) == "environment_lease_release_unconfirmed":
+                    from .agent_process_lease import exited_after_unconfirmed_release
+
+                    if exited_after_unconfirmed_release(child):
+                        rc = int(child.returncode)
+                        return (128 + (-rc)) if rc < 0 else rc
                 if child.poll() is None:
                     with contextlib.suppress(OSError):
                         child.terminate()
@@ -4593,13 +5007,24 @@ def run(
     station_arg = getattr(args, "station", None)
     if station_arg and (project_target is not None or getattr(args, "cwd", None) is not None):
         raise ValueError("usage: --station cannot be combined with a project target or --cwd")
+    if station_arg and slot_tag is not None:
+        raise ValueError("usage: --station cannot be combined with profile slots")
+    if station_arg and bool(getattr(args, "sandbox", False)):
+        raise SandboxPolicyError(
+            "containment_unavailable",
+            "Tier 2 OS sandbox cannot run --station native binding",
+            reason_code="sandbox_station_runtime_unsupported",
+        )
 
     use_defaults = not bool(getattr(args, "no_defaults", False))
     non_interactive = bool(getattr(args, "non_interactive", False))
     effective_owner = "station" if station_arg else "operator"
     effective_launch_class = "station" if station_arg else ("non_interactive" if non_interactive else "interactive")
 
-    launch_cwd, project_id = _resolve_launch_target(project_target, getattr(args, "cwd", None))
+    if station_arg:
+        launch_cwd, project_id = None, None
+    else:
+        launch_cwd, project_id = _resolve_launch_target(project_target, getattr(args, "cwd", None))
     root = config.config_path().parent.absolute()
     machine_cfg = config.load_config(quiet=True)
 
@@ -4621,12 +5046,26 @@ def run(
 
     station = None
     if station_arg:
+        pre_station_profile = args.profile
+        if pre_station_profile is not None and "@" in pre_station_profile:
+            pre_station_profile = agent_config.root_profile_name(pre_station_profile)
+        from . import station_runtime
+
+        if bool(getattr(args, "sandbox", False)) or station_runtime._station_requires_tier2_sandbox(
+            machine_cfg,
+            root_profile=pre_station_profile,
+            project_id=project_id,
+        ):
+            raise SandboxPolicyError(
+                "containment_unavailable",
+                "Tier 2 OS sandbox cannot run --station native binding",
+                reason_code="sandbox_station_runtime_unsupported",
+            )
         from . import agent_native
 
         station = agent_native.select(root, args)
         launch_cwd = Path(station[1]["project"])
-        if project_id is None:
-            project_id = _match_registered_project_alias(machine_cfg, launch_cwd)
+        project_id = _match_registered_project_alias(machine_cfg, launch_cwd)
 
     effective_profile = _resolve_effective_profile_name(
         machine_cfg,
@@ -4643,7 +5082,12 @@ def run(
     profile_settings: dict[str, Any] = {}
     if effective_profile and is_valid_identifier(effective_profile):
         with contextlib.suppress(ProfileError):
-            profile_settings = load_profile(root, effective_profile, env_id)
+            if slot_tag is not None and profile_slots.slot_exists(root, effective_profile, slot_tag):
+                profile_settings = agent_env.load_profile_for_slot(
+                    root, effective_profile, env_id, slot_tag=slot_tag
+                )
+            else:
+                profile_settings = load_profile(root, effective_profile, env_id)
     profile_gateway, profile_gateway_mode = _derive_profile_gateway_binding(
         machine_cfg,
         effective_profile,
@@ -4709,7 +5153,7 @@ def run(
         or env_id == "codex_cli"
         and model_backend._codex_first_subcommand(options) in model_backend._CODEX_FORBIDDEN_SUBCOMMANDS
         or env_id == "antigravity"
-        and options[:2] == ["remote-control", "start"]
+        and "remote-control" in _antigravity_positionals(options)
     ):
         raise ValueError("environment_detached_lease_unverified")
 
@@ -4726,6 +5170,25 @@ def run(
         project_id=project_id,
         cli_sandbox=cli_sandbox,
     )
+    if station_arg:
+        from . import station_runtime
+
+        if prepare_tier2 or station_runtime._station_requires_tier2_sandbox(
+            machine_cfg,
+            root_profile=preliminary_root,
+            project_id=project_id,
+        ):
+            raise SandboxPolicyError(
+                "containment_unavailable",
+                "Tier 2 OS sandbox cannot run --station native binding",
+                reason_code="sandbox_station_runtime_unsupported",
+            )
+    if prepare_tier2 and sys.platform == "win32":
+        raise SandboxPolicyError(
+            "containment_unavailable",
+            "Tier 2 OS sandbox is not supported on Windows",
+            reason_code="sandbox_platform_unsupported",
+        )
 
     if args.check:
         # Strictly offline read-only validation: ZERO sockets, ZERO network calls,
@@ -4777,13 +5240,24 @@ def run(
             sandbox=cli_sandbox,
             workspace_isolation=cli_workspace_isolation,
         )
+        if station_arg and planned.sandbox_tier == sandbox_runtime.SANDBOX_TIER_TIER2:
+            raise SandboxPolicyError(
+                "containment_unavailable",
+                "Tier 2 OS sandbox cannot run --station native binding",
+                reason_code="sandbox_station_runtime_unsupported",
+            )
+        check_profile_data = (
+            agent_env.load_profile_for_slot(root, profile, env_id, slot_tag=slot_tag)
+            if (slot_tag is not None and profile_slots.slot_exists(root, profile, slot_tag))
+            else load_profile(root, profile, env_id)
+        )
         checked = agent_models.check_catalogue(
             env_id,
             list(planned.argv),
             planned.env,
             fragment,
             offline=True,
-            profile_data=load_profile(root, profile, env_id),
+            profile_data=check_profile_data,
         )
         payload: dict[str, Any] = {
             "environment": env_id,
@@ -4831,11 +5305,17 @@ def run(
 
     captured_proxy = gateway_config.capture_host_proxy_url(os.environ)
 
-    def _refresh_route_for_profile(target_profile: str) -> None:
+    def _refresh_route_for_profile(target_profile: str, *, active_slot_tag: str | None = None) -> None:
         nonlocal profile_gateway, profile_gateway_mode, effective_route, active_gateway
         if effective_backend is not None:
             return
-        resolved_profile_settings = load_profile(root, target_profile, env_id)
+        use_tag = active_slot_tag if active_slot_tag is not None else slot_tag
+        if use_tag is not None and profile_slots.slot_exists(root, target_profile, use_tag):
+            resolved_profile_settings = agent_env.load_profile_for_slot(
+                root, target_profile, env_id, slot_tag=use_tag
+            )
+        else:
+            resolved_profile_settings = load_profile(root, target_profile, env_id)
         profile_gateway, profile_gateway_mode = _derive_profile_gateway_binding(
             machine_cfg,
             target_profile,
@@ -4856,61 +5336,113 @@ def run(
         )
         active_gateway = effective_route.route in {"gateway", "proxy"}
 
-    if slot_tag is not None:
-        loaded_root = load_profile(root, effective_profile, env_id)
-        resolved_root = str(loaded_root["name"])
-        if resolved_root != effective_profile:
-            effective_profile = resolved_root
-            _refresh_route_for_profile(resolved_root)
-        _ensure_slot_ready_for_run(
-            root,
-            resolved_root,
-            slot_tag,
-            env_id=env_id,
-            machine_cfg=machine_cfg,
-            route=effective_route,
-            effective_backend=effective_backend,
-            requested_permissions=args.permissions,
-        )
+    from .transactions import TransactionEngine
 
-    with contextlib.ExitStack() as lease_stack:
-        try:
-            fragment = agent_env.resolve_environment(
+    def _prepare_and_lease_under_lock(
+        target_profile: str | None,
+        target_slot_tag: str | None,
+        *,
+        ephemeral_slot: bool = False,
+    ) -> tuple[dict[str, Any], str, int]:
+        nonlocal effective_profile, prepare_tier2
+        with ManagerHomeLock(root) as held_lock:
+            TransactionEngine(root).require_recovered(held_lock)
+            resolved_prof = target_profile
+            if target_slot_tag is not None:
+                if (
+                    resolved_prof is not None
+                    and is_valid_identifier(resolved_prof)
+                    and profile_slots.slot_exists(root, resolved_prof, target_slot_tag)
+                ):
+                    loaded_root = agent_env.load_profile_for_slot(
+                        root, resolved_prof, env_id, slot_tag=target_slot_tag
+                    )
+                else:
+                    loaded_root = load_profile(root, resolved_prof, env_id)
+                resolved_root = str(loaded_root["name"])
+                if resolved_root != effective_profile:
+                    effective_profile = resolved_root
+                    _refresh_route_for_profile(resolved_root, active_slot_tag=target_slot_tag)
+                resolved_prof = resolved_root
+                prepare_tier2 = _should_enable_tier2_sandbox(
+                    machine_cfg,
+                    root_profile=resolved_root,
+                    project_id=project_id,
+                    cli_sandbox=cli_sandbox,
+                )
+                _ensure_slot_ready_for_run(
+                    root,
+                    resolved_root,
+                    target_slot_tag,
+                    env_id=env_id,
+                    machine_cfg=machine_cfg,
+                    route=effective_route,
+                    effective_backend=effective_backend,
+                    requested_permissions=args.permissions,
+                    sandbox_enabled=prepare_tier2,
+                    ephemeral=ephemeral_slot,
+                    locked=held_lock,
+                )
+            frag = agent_env.resolve_environment(
                 root,
                 env_id,
-                effective_profile,
+                resolved_prof,
                 repair=True,
+                locked=held_lock,
                 cwd=launch_cwd,
-                slot_tag=slot_tag,
+                slot_tag=target_slot_tag,
                 tier2_sandbox=prepare_tier2,
             )
-            profile = str(fragment["profile"]["name"])
-            if profile != effective_profile:
-                _refresh_route_for_profile(profile)
+            prof_name = str(frag["profile"]["name"])
+            if prof_name != effective_profile:
+                _refresh_route_for_profile(prof_name)
             prepare_tier2 = _should_enable_tier2_sandbox(
                 machine_cfg,
-                root_profile=profile,
+                root_profile=prof_name,
                 project_id=project_id,
                 cli_sandbox=cli_sandbox,
             )
             if prepare_tier2 and env_id == "opencode":
-                fragment = agent_env.resolve_environment(
+                frag = agent_env.resolve_environment(
                     root,
                     env_id,
-                    profile,
+                    prof_name,
                     repair=True,
+                    locked=held_lock,
                     cwd=launch_cwd,
-                    slot_tag=slot_tag,
+                    slot_tag=target_slot_tag,
                     tier2_sandbox=True,
                 )
-            lease = lease_stack.enter_context(
-                agent_env.home_lease(
+            lease_fd_val = lease_stack.enter_context(
+                agent_env._lease_fd(
                     root,
                     env_id,
-                    profile,
-                    slot_tag=slot_tag,
+                    prof_name,
+                    create=True,
+                    slot_tag=target_slot_tag,
+                )
+            )
+            if (
+                agent_env.resolve_environment(
+                    root,
+                    env_id,
+                    prof_name,
+                    repair=False,
+                    locked=held_lock,
+                    cwd=launch_cwd,
+                    slot_tag=target_slot_tag,
                     tier2_sandbox=prepare_tier2,
                 )
+                != frag
+            ):
+                raise ValueError("environment_generation_changed")
+            return frag, prof_name, lease_fd_val
+
+    with contextlib.ExitStack() as lease_stack:
+        try:
+            fragment, profile, lease = _prepare_and_lease_under_lock(
+                effective_profile,
+                slot_tag,
             )
         except Exception as exc:
             if not _is_home_leased_error(exc):
@@ -4945,13 +5477,22 @@ def run(
                 ) from exc
             if decision.action == "named_slot":
                 chosen_tag = profile_slots.validate_slot_tag(decision.slot_tag or "")
+                if profile_slots.is_ephemeral_slot_tag(chosen_tag):
+                    raise profile_slots.ProfileSlotError(
+                        "slot_tag_invalid",
+                        f"named slot tag {chosen_tag!r} must not use the reserved ephemeral tmp-* prefix",
+                    )
                 chosen_ephemeral = False
             elif decision.action == "ephemeral_slot":
-                chosen_tag = (
-                    profile_slots.validate_slot_tag(decision.slot_tag)
-                    if decision.slot_tag
-                    else profile_slots.generate_ephemeral_slot_tag()
-                )
+                if decision.slot_tag:
+                    chosen_tag = profile_slots.validate_slot_tag(decision.slot_tag)
+                    if not profile_slots.is_ephemeral_slot_tag(chosen_tag):
+                        raise profile_slots.ProfileSlotError(
+                            "slot_tag_invalid",
+                            f"ephemeral slot tag {chosen_tag!r} must match tmp-<12hex>",
+                        )
+                else:
+                    chosen_tag = profile_slots.generate_ephemeral_slot_tag()
                 chosen_ephemeral = True
             else:
                 raise profile_slots.ProfileSlotError(
@@ -4960,43 +5501,15 @@ def run(
                     "is already leased (reason_code=home_busy)",
                     reason_code="home_busy",
                 ) from exc
-            _ensure_slot_ready_for_run(
-                root,
-                busy_profile,
-                chosen_tag,
-                env_id=env_id,
-                machine_cfg=machine_cfg,
-                route=effective_route,
-                effective_backend=effective_backend,
-                requested_permissions=args.permissions,
-                ephemeral=chosen_ephemeral,
-            )
+            # Refresh machine_cfg after interactive prompt in case policy changed.
+            machine_cfg = config.load_config(quiet=True)
             slot_tag = chosen_tag
-            prepare_tier2 = _should_enable_tier2_sandbox(
-                machine_cfg,
-                root_profile=busy_profile,
-                project_id=project_id,
-                cli_sandbox=cli_sandbox,
-            )
+            _refresh_route_for_profile(busy_profile, active_slot_tag=slot_tag)
             try:
-                fragment = agent_env.resolve_environment(
-                    root,
-                    env_id,
+                fragment, profile, lease = _prepare_and_lease_under_lock(
                     busy_profile,
-                    repair=True,
-                    cwd=launch_cwd,
-                    slot_tag=slot_tag,
-                    tier2_sandbox=prepare_tier2,
-                )
-                profile = str(fragment["profile"]["name"])
-                lease = lease_stack.enter_context(
-                    agent_env.home_lease(
-                        root,
-                        env_id,
-                        profile,
-                        slot_tag=slot_tag,
-                        tier2_sandbox=prepare_tier2,
-                    )
+                    slot_tag,
+                    ephemeral_slot=chosen_ephemeral,
                 )
             except Exception as slot_exc:
                 if _is_home_leased_error(slot_exc):
@@ -5006,19 +5519,6 @@ def run(
                         reason_code="home_busy",
                     ) from slot_exc
                 raise
-
-        if (
-            agent_env.resolve_environment(
-                root,
-                env_id,
-                profile,
-                cwd=launch_cwd,
-                slot_tag=slot_tag,
-                tier2_sandbox=prepare_tier2,
-            )
-            != fragment
-        ):
-            raise ValueError("environment_generation_changed")
 
         cleanup_callbacks: list[Callable[[], None]] = []
         sandbox_session_dir: Path | None = None
@@ -5107,7 +5607,7 @@ def run(
                         session_metadata=session_meta,
                         prefix_wire_headers=wire_hdrs or None,
                     )
-                elif len(live_hops) > 1:
+                elif len(live_hops) > 1 or live_route.chain_id is not None:
                     gw_cm = gateway_chain.SyncGatewayChainSupervisor(
                         chain_id=live_route.chain_id or live_route.gateway.id,
                         csk_home=root,
@@ -5121,11 +5621,6 @@ def run(
                         telemetry_metadata=session_meta,
                     )
                 else:
-                    direct_uds = (
-                        sandbox_endpoints_dir / "gateway-direct.sock"
-                        if sandbox_endpoints_dir is not None
-                        else None
-                    )
                     gw_cm = _InProcessGatewaySupervisor(
                         root,
                         live_route.gateway,
@@ -5134,7 +5629,6 @@ def run(
                         min_custody_tier=live_machine_cfg.security_min_custody_tier,
                         env_id=env_id,
                         telemetry_metadata=session_meta,
-                        listen_uds_path=direct_uds,
                     )
             else:
                 gw_cm = contextlib.nullcontext(None)
@@ -5188,7 +5682,16 @@ def run(
                     from .agent_env_trust import record_launch
 
                     if planned_live.sandbox_tier == sandbox_runtime.SANDBOX_TIER_TIER2:
+                        if station:
+                            raise SandboxPolicyError(
+                                "containment_unavailable",
+                                "Tier 2 OS sandbox cannot run --station native binding",
+                                reason_code="sandbox_station_runtime_unsupported",
+                            )
                         home_path = agent_env.managed_home(root, env_id, profile, slot_tag=slot_tag)
+                        # Tier 2 outside-sandbox supervisor invariant: hold O_RDWR home_lease
+                        # strictly in the supervisor process and NEVER inherit it into the child.
+                        os.set_inheritable(lease, False)
                         spawn_argv, spawn_env, _prepared = prepare_tier2_sandbox_execution(
                             root,
                             env_id=env_id,
@@ -5207,33 +5710,22 @@ def run(
                             cleanup_callbacks=cleanup_callbacks,
                             cwd=effective_cwd,
                         )
-                        # Tier 2 outside-sandbox supervisor invariant: hold O_RDWR home_lease
-                        # strictly in the supervisor process and NEVER inherit it into the child.
-                        os.set_inheritable(lease, False)
-                        binding: contextlib.AbstractContextManager[int | None] = (
-                            agent_native.bind(*station, fragment, argv, environment, suffix=args.native_args)
-                            if station
-                            else contextlib.nullcontext(None)
+                        record_launch(root, env_id, effective_cwd)
+                        return _run_supervised_foreground(
+                            spawn_argv,
+                            spawn_env,
+                            cwd=effective_cwd,
+                            pass_fds=(),
+                            posture=machine_cfg.security_posture,
+                            on_spawn=lambda child_pid: _bind_process_for_slot(
+                                root,
+                                fragment,
+                                child_pid,
+                                "csk-run",
+                                slot_tag=slot_tag,
+                            ),
+                            cleanup_callbacks=cleanup_callbacks,
                         )
-                        with binding as native_fd:
-                            if native_fd is not None:
-                                os.set_inheritable(native_fd, False)
-                            record_launch(root, env_id, effective_cwd)
-                            return _run_supervised_foreground(
-                                spawn_argv,
-                                spawn_env,
-                                cwd=effective_cwd,
-                                pass_fds=(),
-                                posture=machine_cfg.security_posture,
-                                on_spawn=lambda child_pid: _bind_process_for_slot(
-                                    root,
-                                    fragment,
-                                    child_pid,
-                                    "csk-run",
-                                    slot_tag=slot_tag,
-                                ),
-                                cleanup_callbacks=cleanup_callbacks,
-                            )
 
                     os.set_inheritable(lease, True)
                     binding = (

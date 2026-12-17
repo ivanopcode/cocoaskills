@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Run supported agents in an OS sandbox on Linux and macOS. Use
+  `csk doctor` to check availability and configuration.
+- Fork named profile slots for concurrent runs and manage them with
+  `csk profile slots` and `csk profile prune-slots`.
+- Configure managed gateway chains, shared pools, rate limits and
+  metadata-only usage accounting.
+
 ### Changed
 
 - The `dev` extra pins mypy to 2.5.0 instead of accepting any `mypy>=1.14`.
@@ -16,6 +25,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Sandbox startup now refuses independent nested bare repositories. Ordinary
+  checkouts and linked worktrees remain supported. Both drivers validate
+  worktree and module metadata, follow external Git references and count
+  administrative entries once across shared worktrees.
+- Protected Git metadata, signing keys, signer lists and revocation files
+  with read-only rules on Linux and macOS. Unsupported commands, ambiguous
+  paths and invalid coordinator state stop startup. The final worker
+  quarantines newly created Git state, and subsequent launches retry
+  interrupted cleanup.
+- Preserved canonical JSON redactions across mixed Bearer and bare credentials.
+  Slot I/O failures use typed errors, and new profile files remain private
+  with a group-writable creation mask.
 - The release workflow bumps the Homebrew tap formula again. Since the formula
   vendors its runtime dependencies as `resource` blocks, the bump refused with
   "formula must contain exactly one sha256 row", and 0.26.1 reached the tap by
@@ -40,6 +61,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On recent macOS (observed on 27.2) `net.inet.tcp.pcblist_n` reports only
+  the caller's own sockets, so csk could not see the owner of a loopback
+  socket held by another process. Attached and managed local model endpoints
+  refused with `local_model_custody_mismatch`, and the GUI host relay refused
+  its own app with `gateway_peer_uid_unauthorized`. csk now also looks for the
+  socket among the current user's processes through libproc; a socket of
+  another user stays unknown and is still refused. Local model ownership also
+  checks the listening socket when the probe connection has already closed.
+- `csk run --check` and other commands that inspect state without the home
+  lock no longer advise `csk recover --rollback` for a publication that
+  another csk process is committing at that moment. The check looks again for
+  up to a second; a journal that stays is still reported as unfinished.
+- csk no longer fails with `PermissionError` on macOS when it signals a
+  process group whose only member is an exited but unreaped leader. This hit
+  the headless station runtime, the harness model catalogue check (a passed
+  `csk run --check` could report `environment_model_check_failed`), stopping
+  the OpenCode server, closing a live session and reading a station process
+  lease. csk now reaps its own leader and asks again; a group that still
+  refuses the signal counts as running, and a station lease stays held.
+- On macOS, `csk run` and station turns no longer fail with
+  `environment_lease_release_unconfirmed` (exit code 4) when the agent exits
+  just as csk records its process lease. macOS stops identifying a process
+  that is inside exit before it can be waited for; csk now waits up to five
+  seconds for such a process and returns its own exit status. A process that
+  is still running after that is stopped and refused as before.
+- Gateway login, token refresh and logout on Windows no longer fail with
+  `PermissionError: [WinError 5] Access is denied` when a running gateway
+  relay is reading the session's `.epoch` file at that moment. Windows refuses
+  to replace a file that another handle holds open; csk now retries the
+  replace for up to two seconds and still fails if the file stays held.
+- Local model engines are no longer refused as
+  `local_model_executable_untrusted` when `otool`, `readelf` or `ldd` takes
+  more than ten seconds on a heavily loaded machine. These tools now get a
+  one-minute hang guard; a tool that does not answer within it still fails
+  closed.
+- Native Go builds on macOS and Windows no longer refuse with
+  `build_execution_worker_identity_invalid`. In 0.26.0 the go-v1 worker loaded
+  `httpx`, `httpcore`, `h11`, `certifi` and `truststore` through `csk.cli`,
+  outside its trusted code base of the standard library and the csk package.
+  The gateway, catalog and model fetcher modules now import these packages
+  only where they are used, and a regression test keeps the worker entry
+  modules free of third-party imports.
 - Raised the station Git root check bound from 5 to 30 seconds, so a slow
   `git` start on a loaded host no longer refuses a valid project with
   `station_project_check_timeout`.
@@ -1722,7 +1785,8 @@ Initial public release.
 - `csk status` with stable labels: `up-to-date`, `missing`, `update-available`,
   `content-drift`, `error`.
 
-[Unreleased]: https://github.com/ivanopcode/cocoaskills/compare/v0.26.0...main
+[Unreleased]: https://github.com/ivanopcode/cocoaskills/compare/v0.26.1...main
+[0.26.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/ivanopcode/cocoaskills/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/ivanopcode/cocoaskills/compare/v0.24.0...v0.24.1

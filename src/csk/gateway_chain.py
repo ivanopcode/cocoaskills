@@ -37,10 +37,11 @@ import stat
 import sys
 import tempfile
 import threading
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 import uuid
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from . import (
     gateway_auth,
@@ -633,6 +634,11 @@ class GatewayChainSupervisor:
         raw_harness = meta.get("harness") if meta.get("harness") is not None else meta.get("harness_name")
         harness_name = str(raw_harness) if isinstance(raw_harness, str) and raw_harness else self._env_id
 
+        uds_only_hop = (
+            hop_index > 0
+            and listen_uds_path is not None
+            and sys.platform != "win32"
+        )
         proxy_cfg = ReverseProxyConfig.from_gateway_profile(
             hop,
             captured_proxy=(self._captured_proxy if is_egress else None),
@@ -640,6 +646,7 @@ class GatewayChainSupervisor:
             httpx_transport=self._httpx_transports.get(hop.id),
             upstream_override=upstream_override,
             listen_uds_path=listen_uds_path,
+            uds_only=uds_only_hop,
             prefix_wire_headers=eff_wire,
             csk_home=self._csk_home,
             hop_index=hop_index,
@@ -1140,12 +1147,29 @@ class GatewayChainSupervisor:
                     await self._cascade_break(f"hop {st.profile.id!r} connect relay revoked")
                     return
 
-                # 3. Check sidecar process liveness.
+                # 3. Check sidecar process liveness and in-memory revocation state.
                 if st.sidecar_client is not None:
                     proc = getattr(st.sidecar_client, "_proc", None)
                     if proc is None or proc.poll() is not None:
                         await self._cascade_break(f"hop {st.profile.id!r} sidecar exited unexpectedly")
                         return
+                    if st.sidecar_session is not None:
+                        try:
+                            inspected = await asyncio.to_thread(
+                                st.sidecar_client.inspect,
+                                st.sidecar_session.session_id,
+                            )
+                        except Exception:
+                            await self._cascade_break(f"hop {st.profile.id!r} sidecar inspection failed")
+                            return
+                        sess_info = inspected.get("session") if isinstance(inspected, Mapping) else None
+                        if (
+                            not isinstance(sess_info, Mapping)
+                            or sess_info.get("revoked") is True
+                            or sess_info.get("state") == "released"
+                        ):
+                            await self._cascade_break(f"hop {st.profile.id!r} sidecar session revoked")
+                            return
 
     async def revoke_all(self, *, reason: str = "manual_revoke") -> None:
         """Immediately revoke all hops and tear down the chain."""
@@ -1253,13 +1277,33 @@ class GatewayChainSupervisor:
         assert downstream_cap is not None
         return downstream_cap, merged_placeholders, merged_wire_headers, effective_swap_mode
 
+    def register_pool_connect_session(self, session_id: str) -> tuple[str | None, str | None]:
+        """Mint an isolated per-session ``:p2`` CONNECT capability if any hop runs a connect relay."""
+        if self._broken_event.is_set() or self._released or not self._acquired_by_idx:
+            raise GatewayChainError(
+                "gateway_chain_broken",
+                f"chain {self._chain_id!r} is not active",
+                reason_code="gateway_chain_broken",
+            )
+        for idx in sorted(self._acquired_by_idx):
+            st = self._acquired_by_idx[idx]
+            if st.connect_server is not None:
+                if st.connect_server.auth_mode == "capability":
+                    cap_val = st.connect_server.register_session(session_id)
+                    return cap_val, f"http://cap:{cap_val}@127.0.0.1:{st.connect_server.port}"
+                return None, st.connect_server.proxy_url
+        return None, None
+
     def revoke_pool_session(self, session_id: str) -> bool:
-        """Revoke ONLY ``session_id`` head->tail without disturbing sibling sessions."""
+        """Revoke ONLY ``session_id`` head->tail across both ``:p1`` and ``:p2`` without disturbing siblings."""
         revoked_any = False
         for idx in sorted(self._acquired_by_idx):
             st = self._acquired_by_idx[idx]
             if st.proxy_server is not None:
                 if st.proxy_server.revoke_session(session_id):
+                    revoked_any = True
+            if st.connect_server is not None:
+                if st.connect_server.revoke_session(session_id):
                     revoked_any = True
         return revoked_any
 

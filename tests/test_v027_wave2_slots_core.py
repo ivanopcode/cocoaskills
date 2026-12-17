@@ -1,7 +1,10 @@
 """Profile slots core, 4-mode slot auth, multi-slot managed homes, GC pruning, and GUI slot refusal tests."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,13 @@ from csk import agent_env, config, exit_codes, gc, profile_slots, station_gui
 from csk.station_store import StationError
 
 _POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="POSIX flock and 0600/0700 permission semantics")
+
+
+def _make_private_parents(root: Path, target: Path) -> None:
+    # Each newly created ancestor must be private under both 0002 and 0022.
+    for part in target.relative_to(root).parts:
+        root = root / part
+        root.mkdir(mode=0o700, exist_ok=True)
 
 
 @pytest.fixture()
@@ -285,24 +295,24 @@ def test_fork_slot_refuses_when_cloning_disabled_and_prepares_auth_safely(
 
     # Prepare parent auth files for codex_cli, pi, opencode, and claude_code.
     parent_codex_auth = csk_home / "environments" / "homes" / "dev" / "codex_cli" / "auth.json"
-    parent_codex_auth.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _make_private_parents(csk_home, parent_codex_auth.parent)
     parent_codex_auth.write_text('{"token":"parent-codex-secret"}\n', encoding="utf-8")
     os.chmod(parent_codex_auth, 0o600)
 
     parent_pi_auth = csk_home / "environments" / "homes" / "dev" / "pi" / "auth.json"
-    parent_pi_auth.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _make_private_parents(csk_home, parent_pi_auth.parent)
     parent_pi_auth.write_text('{"token":"parent-pi-secret"}\n', encoding="utf-8")
     os.chmod(parent_pi_auth, 0o600)
 
     parent_oc_auth = (
         csk_home / "environments" / "ownership" / "dev" / "opencode" / "xdg-data" / "opencode" / "auth.json"
     )
-    parent_oc_auth.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _make_private_parents(csk_home, parent_oc_auth.parent)
     parent_oc_auth.write_text('{"token":"parent-opencode-secret"}\n', encoding="utf-8")
     os.chmod(parent_oc_auth, 0o600)
 
     parent_claude_auth = csk_home / "environments" / "homes" / "dev" / "claude_code" / ".credentials.json"
-    parent_claude_auth.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _make_private_parents(csk_home, parent_claude_auth.parent)
     parent_claude_auth.write_text('{"oauth":"parent-claude-secret"}\n', encoding="utf-8")
     os.chmod(parent_claude_auth, 0o600)
 
@@ -326,7 +336,7 @@ def test_fork_slot_refuses_when_cloning_disabled_and_prepares_auth_safely(
     assert stat.S_IMODE(copied_codex.lstat().st_mode) == 0o600
     assert json.loads(copied_codex.read_text(encoding="utf-8")) == {"token": "parent-codex-secret"}
     copied_oc = (
-        profile_slots.slot_state_dir(csk_home, "dev", "s-copy", "opencode") / "xdg-data" / "opencode" / "auth.json"
+        profile_slots.slot_opencode_xdg_data_dir(csk_home, "dev", "s-copy") / "opencode" / "auth.json"
     )
     assert copied_oc.exists() and not copied_oc.is_symlink()
     assert stat.S_IMODE(copied_oc.lstat().st_mode) == 0o600
@@ -337,7 +347,7 @@ def test_fork_slot_refuses_when_cloning_disabled_and_prepares_auth_safely(
     sym_codex = profile_slots.slot_managed_home(csk_home, "dev", "s-sym", "codex_cli") / "auth.json"
     sym_pi = profile_slots.slot_managed_home(csk_home, "dev", "s-sym", "pi") / "auth.json"
     sym_oc = (
-        profile_slots.slot_state_dir(csk_home, "dev", "s-sym", "opencode") / "xdg-data" / "opencode" / "auth.json"
+        profile_slots.slot_opencode_xdg_data_dir(csk_home, "dev", "s-sym") / "opencode" / "auth.json"
     )
     assert sym_codex.is_symlink() and Path(os.readlink(sym_codex)) == parent_codex_auth
     assert sym_pi.is_symlink() and Path(os.readlink(sym_pi)) == parent_pi_auth
@@ -452,7 +462,7 @@ def test_iter_profile_slot_lease_paths_and_ensure_profile_idle_raw_flock(
 ) -> None:
     csk_home, _native, _data = slot_env_layout
     lease_path = profile_slots.slot_lease_path(csk_home, "dev", "raw-slot", "codex_cli")
-    lease_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _make_private_parents(csk_home, lease_path.parent)
     fd = os.open(lease_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

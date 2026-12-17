@@ -20,3 +20,6 @@ tests/fixtures/mcp/native/* text eol=lf
 tests/fixtures/released-env-templates/* -text
 # The emitted hook activation blocks are byte-exact golden fixtures.
 tests/fixtures/shell-hook-activation/*.txt text eol=lf
+# Packaged JSON schemas are compared and pinned byte for byte (the v2 system
+# configuration schema is preserved bit for bit); keep them LF on every platform.
+src/csk/agent_schemas/**/*.json text eol=lf

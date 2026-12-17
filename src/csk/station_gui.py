@@ -402,6 +402,20 @@ def ensure_unslotted_gui_profile(
             frag_name = frag_profile.get("name")
             if isinstance(frag_name, str) and "@" in frag_name:
                 raise StationError("gui_profile_slot_unsupported")
+        frag_env = fragment.get("env")
+        if isinstance(frag_env, Mapping):
+            for env_val in frag_env.values():
+                if isinstance(env_val, str) and (
+                    "/environments/slots/" in env_val.replace("\\", "/")
+                ):
+                    raise StationError("gui_profile_slot_unsupported")
+        frag_home = fragment.get("home")
+        if isinstance(frag_home, Mapping):
+            home_path = frag_home.get("path")
+            if isinstance(home_path, str) and (
+                "/environments/slots/" in home_path.replace("\\", "/")
+            ):
+                raise StationError("gui_profile_slot_unsupported")
 
 
 def validate_gui_gateway_qualification(
@@ -1514,6 +1528,7 @@ class GUI:
         *,
         slot_tag: str | None = None,
         gateway_session: gateway_sidecar.GatewaySession | None = None,
+        expected_chain_digest: str | None = None,
         auto_acquire_gateway: bool = False,
         harness_version: str | None = None,
         opencode_version_probe: Callable[[str], str | None] | None = None,
@@ -1563,6 +1578,7 @@ class GUI:
 
         # Managed gateway & live verification state
         self.gateway_session: gateway_sidecar.GatewaySession | None = gateway_session
+        self._expected_chain_digest: str | None = expected_chain_digest
         self._auto_acquire_gateway = auto_acquire_gateway
         self._gateway_lease: Any = None
         self._gateway_revoke_cb: Callable[[], Any] | None = None
@@ -1729,7 +1745,7 @@ class GUI:
             raise
 
     def start(self) -> None:
-        from . import station_runtime
+        from . import agent_config, agent_run, station_runtime
 
         root = self.path.parent.parent
         cfg_file = config.config_path()
@@ -1737,6 +1753,15 @@ class GUI:
             cfg_file if cfg_file.parent == root else root / "config.json",
             quiet=True,
         )
+        raw_prof = self.fragment.get("profile", {}).get("name") or self.rec.get("profile")
+        root_prof = agent_config.root_profile_name(raw_prof) if isinstance(raw_prof, str) else None
+        station_project_id = station_runtime.resolve_station_project_id(root, self.rec)
+        if station_runtime._station_requires_tier2_sandbox(
+            effective,
+            root_profile=root_prof,
+            project_id=station_project_id,
+        ):
+            raise StationError("containment_unavailable")
         try:
             route = station_runtime.resolve_station_network_route(root, self.rec)
         except gateway_config.GatewayConfigError as exc:
@@ -1747,6 +1772,7 @@ class GUI:
         qualification: GuiGatewayQualification | None = None
 
         if gateway_active:
+            require(route.chain is None and len(route.chain_gateways) <= 1, "gateway_gui_unsupported")
             if self.gateway_session is None and not self._auto_acquire_gateway:
                 raise StationError("gateway_session_required")
             require(route.gateway is not None, "gateway_gui_unsupported")
@@ -1760,33 +1786,59 @@ class GUI:
                 posture=route.posture,
                 peer_uid_probe=self._peer_uid_probe,
             )
-            if self.gateway_session is None:
-                self._gateway_lease = station_runtime.StationGatewayLease.acquire(
-                    root,
-                    self.rec,
-                    holder_pid=os.getpid(),
+            acquired_lease_here = False
+            try:
+                if self.gateway_session is None:
+                    self._gateway_lease = station_runtime.StationGatewayLease.acquire(
+                        root,
+                        self.rec,
+                        holder_pid=os.getpid(),
+                        expected_chain_digest=self._expected_chain_digest,
+                    )
+                    require(self._gateway_lease is not None, "gateway_session_required")
+                    acquired_lease_here = True
+                    self.gateway_session = self._gateway_lease.session
+                eff_chain_digest = (
+                    self._expected_chain_digest
+                    if self._expected_chain_digest is not None
+                    else (self._gateway_lease.chain_digest_sha256 if self._gateway_lease is not None else None)
                 )
-                require(self._gateway_lease is not None, "gateway_session_required")
-                self.gateway_session = self._gateway_lease.session
-            require(self.gateway_session.gateway_id == gw_profile.id, "network_route_conflict")
-            require(
-                self.gateway_session.connect_port is not None
-                and 1 <= self.gateway_session.connect_port <= 65535
-                and self.gateway_session.connect_auth_mode == "peer_uid"
-                and self.gateway_session.connect_cap is None,
-                "gateway_gui_unsupported",
-            )
-            if self.env_id in ("codex_cli", "opencode"):
+                if eff_chain_digest is not None:
+                    from . import gateway_chain as _gateway_chain
+
+                    verify_hops = route.chain_gateways or (gw_profile,)
+                    try:
+                        _gateway_chain.verify_chain_digest(eff_chain_digest, verify_hops)
+                    except _gateway_chain.GatewayChainError as exc:
+                        raise StationError(exc.code) from exc
+                require(self.gateway_session.gateway_id == gw_profile.id, "network_route_conflict")
                 require(
-                    1 <= self.gateway_session.proxy_port <= 65535 and bool(self.gateway_session.proxy_cap),
-                    "gateway_session_required",
+                    self.gateway_session.connect_port is not None
+                    and 1 <= self.gateway_session.connect_port <= 65535
+                    and self.gateway_session.connect_auth_mode == "peer_uid"
+                    and self.gateway_session.connect_cap is None,
+                    "gateway_gui_unsupported",
                 )
+                if self.env_id in ("codex_cli", "opencode"):
+                    require(
+                        1 <= self.gateway_session.proxy_port <= 65535 and bool(self.gateway_session.proxy_cap),
+                        "gateway_session_required",
+                    )
+            except BaseException:
+                if acquired_lease_here and self._gateway_lease is not None:
+                    with contextlib.suppress(Exception):
+                        self._gateway_lease.release()
+                    self._gateway_lease = None
+                    self.gateway_session = None
+                raise
             self._gateway_profile = gw_profile
             self._qualification = qualification
             self._nss_ca_hint = qualification.nss_ca_hint
         else:
             if self.gateway_session is not None:
                 raise StationError("network_route_conflict")
+            if self._expected_chain_digest is not None:
+                raise StationError("launch_digest_mismatch")
             # Direct mode preserves strict hardened refusal.
             require(effective.security_posture != "hardened", "host_env_unbounded")
 
@@ -1997,6 +2049,13 @@ class GUI:
                         session_dir=session_dir,
                         offline=False,
                         internal_no_proxy_suffixes=internal_suffixes,
+                        swap_mode=(
+                            "brokered_placeholder"
+                            if self.gateway_session.swap_mode == "brokered_placeholder"
+                            else "passthrough"
+                        ),
+                        placeholders=dict(self.gateway_session.placeholders),
+                        placeholder_wire_headers=dict(self.gateway_session.placeholder_wire_headers),
                     )
                     try:
                         adapted = model_backend.bind_model_backend(
@@ -2247,6 +2306,7 @@ def open_runtime(
     *,
     lease_fd: int,
     gateway_session: gateway_sidecar.GatewaySession | None = None,
+    expected_chain_digest: str | None = None,
     slot_tag: str | None = None,
 ) -> GUI:
     ensure_unslotted_gui_profile(
@@ -2262,4 +2322,5 @@ def open_runtime(
         lease_fd,
         slot_tag=slot_tag,
         gateway_session=gateway_session,
+        expected_chain_digest=expected_chain_digest,
     )

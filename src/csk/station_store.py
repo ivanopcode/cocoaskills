@@ -29,6 +29,10 @@ MAX_TEXT = 64 * 1024
 class StationError(ValueError):
     """Stable, content-free diagnostic suitable for the control channel."""
 
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 def require(ok: object, code: str) -> None:
     if not ok:

@@ -285,7 +285,7 @@ def graph(home: Path, root_decl: dict[str, Any], overlays: list[dict[str, Any]] 
             raise ProfileError("context_version_mismatch")
         signer = identity.pop("_signer", None)
         executables = identity.pop("_executables", None)
-        member = dict(identity, kind=kind, name=name, weight=manifest.get("weight", 0), overlay=False, required_by=[])
+        member: dict[str, Any] = dict(identity, kind=kind, name=name, weight=manifest.get("weight", 0), overlay=False, required_by=[])
         if "version" in manifest or expected:
             member["version"] = manifest.get("version", expected)
         if kind == "skill":

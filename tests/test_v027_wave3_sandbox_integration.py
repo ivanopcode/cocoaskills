@@ -128,15 +128,25 @@ def _setup_sandbox_test_home(
     monkeypatch.delenv("CSK_ALLOW_OWNER_SYSTEM_CONFIG", raising=False)
 
     src_dir = tmp_path / f"profile-src-{profile_name}"
-    (src_dir / "context").mkdir(mode=0o700, parents=True, exist_ok=True)
-    (src_dir / "context" / "rules.md").write_text("# Managed Agent Instructions\n", encoding="utf-8")
+    src_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ctx_dir = src_dir / "context"
+    ctx_dir.mkdir(mode=0o700, exist_ok=True)
+    rules_path = ctx_dir / "rules.md"
+    rules_path.write_text("# Managed Agent Instructions\n", encoding="utf-8")
     ctx_manifest = {
         "schema_version": 1,
         "name": profile_name,
         "version": "1.0.0",
         "context": {"modules": [{"path": "rules.md"}]},
     }
-    (src_dir / "agent-context.json").write_text(json.dumps(ctx_manifest, indent=2) + "\n", encoding="utf-8")
+    manifest_path = src_dir / "agent-context.json"
+    manifest_path.write_text(json.dumps(ctx_manifest, indent=2) + "\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(csk_home, 0o700)
+        os.chmod(src_dir, 0o700)
+        os.chmod(ctx_dir, 0o700)
+        os.chmod(rules_path, 0o600)
+        os.chmod(manifest_path, 0o600)
 
     rc_install = cli.main(["profile", "install", str(src_dir)])
     assert rc_install == exit_codes.EXIT_OK
@@ -556,50 +566,37 @@ def test_sandboxed_bypass_flag_mapping_all_four_harnesses(
     assert exc_ro.value.code == "policy_widening_forbidden"
     assert exit_codes.classify_exception(exc_ro.value)[0] == exit_codes.EXIT_POLICY
 
-    # C. Upgrade workspace_isolation to clone_or_cow -> destructive bypass in sandbox granted for qualified builds!
+    # C. workspace_isolation='clone_or_cow' is not yet implemented and must fail closed
+    # with containment_unavailable (workspace_isolation_unsupported, exit 3) rather than
+    # granting destructive bypass flags against a live workspace.
     cfg_data["environments"]["sandbox"]["dev"]["workspace_isolation"] = "clone_or_cow"
     cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
 
-    plan_claude_cow = agent_run.plan(
-        csk_home,
-        frag_claude,
-        non_interactive=True,
-        offline=True,
-        harness_version="2.1.345",
-        sandbox_probe=fake_probe_ok,
-    )
-    assert plan_claude_cow.workspace_isolation == "clone_or_cow"
-    assert plan_claude_cow.destructive_bypass_in_sandbox is True
-    assert "--dangerously-skip-permissions" in plan_claude_cow.argv
-    assert "--permission-mode" not in plan_claude_cow.argv
-    assert plan_claude_cow.env.get(agent_run.DESTRUCTIVE_BYPASS_ENV) == "1"
+    with pytest.raises(agent_run.SandboxPolicyError) as exc_claude_cow:
+        agent_run.plan(
+            csk_home,
+            frag_claude,
+            non_interactive=True,
+            offline=True,
+            harness_version="2.1.345",
+            sandbox_probe=fake_probe_ok,
+        )
+    assert exc_claude_cow.value.code == "containment_unavailable"
+    assert exc_claude_cow.value.reason_code == "workspace_isolation_unsupported"
+    assert exit_codes.classify_exception(exc_claude_cow.value)[0] == exit_codes.EXIT_POLICY
 
-    # Unqualified Claude version does NOT get destructive bypass!
-    plan_claude_unqual = agent_run.plan(
-        csk_home,
-        frag_claude,
-        non_interactive=True,
-        offline=True,
-        harness_version="2.0.0",
-        sandbox_probe=fake_probe_ok,
-    )
-    assert plan_claude_unqual.destructive_bypass_in_sandbox is False
-    assert "--permission-mode" in plan_claude_unqual.argv
-    assert "--dangerously-skip-permissions" not in plan_claude_unqual.argv
-    assert agent_run.DESTRUCTIVE_BYPASS_ENV not in plan_claude_unqual.env
-
-    # Qualified Codex build with clone_or_cow + false_wins opt-in gets --dangerously-bypass-approvals-and-sandbox!
-    plan_codex_cow = agent_run.plan(
-        csk_home,
-        frag_codex,
-        non_interactive=True,
-        offline=True,
-        harness_version="0.153.2",
-        sandbox_probe=fake_probe_ok,
-    )
-    assert plan_codex_cow.destructive_bypass_in_sandbox is True
-    assert "--dangerously-bypass-approvals-and-sandbox" in plan_codex_cow.argv
-    assert "--ask-for-approval" not in plan_codex_cow.argv
+    with pytest.raises(agent_run.SandboxPolicyError) as exc_codex_cow:
+        agent_run.plan(
+            csk_home,
+            frag_codex,
+            non_interactive=True,
+            offline=True,
+            harness_version="0.153.2",
+            sandbox_probe=fake_probe_ok,
+        )
+    assert exc_codex_cow.value.code == "containment_unavailable"
+    assert exc_codex_cow.value.reason_code == "workspace_isolation_unsupported"
+    assert exit_codes.classify_exception(exc_codex_cow.value)[0] == exit_codes.EXIT_POLICY
 
 
 # ---------------------------------------------------------------------------
@@ -765,7 +762,7 @@ def test_check_json_surfaces_sandbox_metadata_and_macos_seatbelt_endpoints(
                 "sandbox": {
                     "dev": {
                         "enabled": True,
-                        "workspace_isolation": "clone_or_cow",
+                        "workspace_isolation": "ro_git_hooks",
                         "allow_destructive_bypass_in_sandbox": False,
                     }
                 },
@@ -781,7 +778,7 @@ def test_check_json_surfaces_sandbox_metadata_and_macos_seatbelt_endpoints(
     payload = json.loads(capsys.readouterr().out)
     assert payload["sandbox_tier"] == "tier2_os_sandbox"
     assert payload["sandbox_driver"] == "bwrap"
-    assert payload["workspace_isolation"] == "clone_or_cow"
+    assert payload["workspace_isolation"] == "ro_git_hooks"
     assert payload["sandboxed_bypass"] is True
 
     # Verify macOS Seatbelt profile compilation via prepare_tier2_sandbox_execution with a gateway endpoint.
@@ -822,7 +819,7 @@ def test_check_json_surfaces_sandbox_metadata_and_macos_seatbelt_endpoints(
             workspace_dir=ws,
             child_argv=[str(fake_bin / "claude")],
             child_env={"PATH": str(fake_bin)},
-            workspace_isolation="clone_or_cow",
+            workspace_isolation="ro_git_hooks",
             gateway_session=fake_gw_session,
             cleanup_callbacks=cleanups,
             cwd=ws,
@@ -832,8 +829,8 @@ def test_check_json_surfaces_sandbox_metadata_and_macos_seatbelt_endpoints(
         assert prepared.driver == "sandbox-exec"
         assert prepared.seatbelt_profile_path is not None
         sb_text = prepared.seatbelt_profile_path.read_text(encoding="utf-8")
-        assert '(allow network-outbound (remote ip (string-append "localhost:" (param "EP_PORT_0"))))' in sb_text
-        assert '(allow network-outbound (remote ip (string-append "localhost:" (param "EP_PORT_1"))))' in sb_text
+        assert '(allow network-outbound (remote tcp (string-append "localhost:" (param "EP_PORT_0"))))' in sb_text
+        assert '(allow network-outbound (remote tcp (string-append "localhost:" (param "EP_PORT_1"))))' in sb_text
         assert "-D" in argv
         assert "EP_PORT_0=43210" in argv
         assert "EP_PORT_1=43211" in argv
@@ -1230,23 +1227,23 @@ def test_false_wins_and_project_sandbox_override_precedence(
     )
     frag = agent_env.resolve_environment(csk_home, "claude_code", "dev", repair=False, tier2_sandbox=True)
 
-    # Project sandbox enables Tier 2 + clone_or_cow + destructive bypass when all layers agree.
-    plan_proj = agent_run.plan(
-        csk_home,
-        frag,
-        project_id="demo",
-        cwd=proj_dir,
-        harness_version="2.1.345",
-        offline=True,
-        sandbox_probe=fake_probe_ok,
-    )
-    assert plan_proj.sandbox_tier == "tier2_os_sandbox"
-    assert plan_proj.workspace_isolation == "clone_or_cow"
-    assert plan_proj.destructive_bypass_in_sandbox is True
-    assert "--dangerously-skip-permissions" in plan_proj.argv
+    # Project sandbox requesting unimplemented clone_or_cow fails closed.
+    with pytest.raises(agent_run.SandboxPolicyError) as exc_proj_cow:
+        agent_run.plan(
+            csk_home,
+            frag,
+            project_id="demo",
+            cwd=proj_dir,
+            harness_version="2.1.345",
+            offline=True,
+            sandbox_probe=fake_probe_ok,
+        )
+    assert exc_proj_cow.value.code == "containment_unavailable"
+    assert exc_proj_cow.value.reason_code == "workspace_isolation_unsupported"
 
-    # false_wins: flipping project allow_destructive_bypass_in_sandbox=False disables escalation.
+    # Switching project sandbox to ro_git_hooks enables Tier 2 without destructive bypass.
     doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    doc["projects"]["demo"]["sandbox"]["workspace_isolation"] = "ro_git_hooks"
     doc["projects"]["demo"]["sandbox"]["allow_destructive_bypass_in_sandbox"] = False
     cfg_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     plan_proj_false = agent_run.plan(
@@ -1258,6 +1255,8 @@ def test_false_wins_and_project_sandbox_override_precedence(
         offline=True,
         sandbox_probe=fake_probe_ok,
     )
+    assert plan_proj_false.sandbox_tier == "tier2_os_sandbox"
+    assert plan_proj_false.workspace_isolation == "ro_git_hooks"
     assert plan_proj_false.destructive_bypass_in_sandbox is False
     assert "--permission-mode" in plan_proj_false.argv
     assert "--dangerously-skip-permissions" not in plan_proj_false.argv
@@ -1313,6 +1312,7 @@ def test_live_bwrap_opencode_and_pi_managed_ro_surfaces(
     pi_report = ws / "pi-report.json"
 
     fake_opencode = f"""#!{sys.executable}
+import errno
 import json
 import os
 import sys
@@ -1334,14 +1334,14 @@ gh_seed_present = os.path.lexists(xdg_cfg / "gh")
 agents_ro = False
 try:
     (xdg_cfg / "opencode" / "AGENTS.md").write_text("tamper", encoding="utf-8")
-except OSError:
-    agents_ro = True
+except OSError as exc:
+    agents_ro = exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM)
 
 marker_ro = False
 try:
     (xdg_cfg / "opencode" / ".agent-environment.json").write_text("tamper", encoding="utf-8")
-except OSError:
-    marker_ro = True
+except OSError as exc:
+    marker_ro = exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM)
 
 Path({str(oc_report)!r}).write_text(
     json.dumps(
@@ -1535,3 +1535,619 @@ Path({str(report_path)!r}).write_text(
     assert "bypassPermissions" in data["argv"]
     # Slot lease cleanly released after exit.
     agent_env.ensure_profile_idle(csk_home, "dev")
+
+
+# ---------------------------------------------------------------------------
+# 10. Partial project sandbox inheritance, muse RO, Headless mail/yolo, pool redaction, custody tier
+# ---------------------------------------------------------------------------
+
+
+def test_partial_project_sandbox_override_inherits_profile_and_narrows_monotonically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    sys_cfg_path = tmp_path / "system-config.json"
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(mode=0o700)
+    ws = tmp_path / "ws"
+    ws.mkdir(mode=0o700)
+    sys_raw = {
+        "schema_version": 4,
+        "environments": {
+            "sandbox": {
+                "dev": {
+                    "enabled": True,
+                    "workspace_isolation": "clone_or_cow",
+                    "allow_destructive_bypass_in_sandbox": True,
+                }
+            }
+        },
+        "locked": ["environments.sandbox"],
+    }
+    sys_cfg_path.write_text(json.dumps(sys_raw, indent=2), encoding="utf-8")
+    if os.name == "posix":
+        sys_cfg_path.chmod(0o600)
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(sys_cfg_path))
+    prev_test_mode = config.set_system_config_test_mode(True)
+    try:
+        raw = {
+            "schema_version": 11,
+            "skills_root": str(skills_root),
+            "projects": {
+                "p1": {
+                    "path": str(ws),
+                    "sandbox": {
+                        "allow_destructive_bypass_in_sandbox": False,
+                    },
+                },
+                "p_widen": {
+                    "path": str(ws),
+                    "sandbox": {
+                        "enabled": False,
+                    },
+                },
+            },
+            "environments": {
+                "current_profile": "dev",
+                "sandbox": {
+                    "dev": {
+                        "enabled": True,
+                        "workspace_isolation": "clone_or_cow",
+                        "allow_destructive_bypass_in_sandbox": True,
+                    }
+                },
+            },
+        }
+        cfg_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        loaded = config.load_config(cfg_path)
+
+        # Omitted fields in projects.p1.sandbox inherit profile/system-floor values instead of
+        # tripping policy_widening_forbidden, and explicit allow_destructive_bypass_in_sandbox=False
+        # applies false_wins over the profile's True.
+        enabled, wi, req_adb, opt_in_adb = agent_run._resolve_sandbox_config_layer(
+            loaded,
+            root_profile="dev",
+            project_id="p1",
+        )
+        assert enabled is True
+        assert wi == "clone_or_cow"
+        assert req_adb is False
+        assert opt_in_adb is False
+
+        # Explicit widening (enabled=False when locked system floor requires enabled=True) still fails closed.
+        with pytest.raises(launch_defaults.LaunchDefaultsError) as exc:
+            agent_run._resolve_sandbox_config_layer(
+                loaded,
+                root_profile="dev",
+                project_id="p_widen",
+            )
+        assert exc.value.code == "policy_widening_forbidden"
+    finally:
+        config.set_system_config_test_mode(prev_test_mode)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX managed home RO collection")
+def test_muse_managed_ro_paths_and_symlink_subscription_refused_under_tier2(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "muse-home"
+    cfg_dir = home / "config" / "muse"
+    cfg_dir.mkdir(mode=0o700, parents=True)
+    os.chmod(home, 0o700)
+    os.chmod(home / "config", 0o700)
+    settings_file = cfg_dir / "settings.json"
+    trust_file = cfg_dir / "trust.json"
+    seed_file = home / "config" / "muse" / "extra-seed.json"
+    settings_file.write_text("{}\n", encoding="utf-8")
+    trust_file.write_text("{}\n", encoding="utf-8")
+    seed_file.write_text("{}\n", encoding="utf-8")
+    (home / ".agent-environment.json").write_text(
+        json.dumps({"schema_version": 1, "seeds": ["config/muse/extra-seed.json"]}),
+        encoding="utf-8",
+    )
+
+    _ro_dirs, ro_files = agent_run._collect_sandbox_managed_ro_paths(home, "muse")
+    ro_resolved = {p.resolve() for p in ro_files}
+    assert settings_file.resolve() in ro_resolved
+    assert trust_file.resolve() in ro_resolved
+    assert seed_file.resolve() in ro_resolved
+
+    # symlink_subscription is explicitly refused under Tier 2 sandbox.
+    with pytest.raises(profile_slots.ProfileSlotError) as exc:
+        profile_slots.validate_slot_auth_mode("symlink_subscription", "codex_cli", tier2_sandbox=True)
+    assert exc.value.code == "slot_auth_mode_unsupported"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX Headless station runtime checks")
+def test_headless_does_not_inherit_yolo_and_refuses_file_queue_mail_under_tier2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from csk.station_store import StationError
+
+    ws = _make_git_repo(tmp_path / "ws-hl")
+    csk_home, _, _, _ = _setup_sandbox_test_home(
+        tmp_path,
+        monkeypatch,
+        config_doc={
+            "environments": {
+                "current_profile": "dev",
+                "permissions": {"dev": "yolo"},
+                "sandbox": {"dev": {"enabled": True, "workspace_isolation": "ro_git_hooks"}},
+            }
+        },
+        harnesses=("claude_code",),
+        prepare_tier2=True,
+    )
+
+    station_dir = csk_home / "stations" / "st-yolo"
+    station_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record: dict[str, Any] = {
+        "id": "st-yolo",
+        "kind": "headless",
+        "runtime": "headless",
+        "project": str(ws),
+        "profile": "dev",
+        "agent": {"env_id": "claude_code", "model": None, "effort": None},
+        "mail": {"plugin": "none"},
+        "authorized_senders": [],
+    }
+    frag = agent_env.resolve_environment(csk_home, "claude_code", "dev", repair=False, tier2_sandbox=True)
+    with agent_env.home_lease(csk_home, "claude_code", "dev", tier2_sandbox=True) as lease_fd:
+        rt = station_runtime.Headless(record, frag, station_dir, lease_fd)
+        try:
+            assert rt._tier2_sandbox is True
+            assert "--dangerously-skip-permissions" not in rt.base
+        finally:
+            rt.stop()
+
+    # Under Tier 2 sandbox, file-queue mail plugin is refused cleanly at preflight.
+    csk_home2, _, _, _ = _setup_sandbox_test_home(
+        tmp_path / "tier2-mail",
+        monkeypatch,
+        config_doc={
+            "environments": {
+                "current_profile": "dev",
+                "permissions": {"dev": "sandboxed_bypass"},
+                "sandbox": {"dev": {"enabled": True, "workspace_isolation": "ro_git_hooks"}},
+            }
+        },
+        harnesses=("claude_code",),
+        prepare_tier2=True,
+    )
+    station_dir2 = csk_home2 / "stations" / "st-mail"
+    station_dir2.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record_mail = {**record, "id": "st-mail", "mail": {"plugin": "file-queue"}}
+    frag2 = agent_env.resolve_environment(csk_home2, "claude_code", "dev", repair=False, tier2_sandbox=True)
+    with agent_env.home_lease(csk_home2, "claude_code", "dev", tier2_sandbox=True) as lease_fd2:
+        with pytest.raises(StationError) as exc:
+            station_runtime.Headless(record_mail, frag2, station_dir2, lease_fd2)
+        assert "containment_unavailable" in str(exc.value)
+        assert "--mail none" in str(exc.value)
+
+
+def test_shared_pool_redaction_scales_past_200_sessions_without_502() -> None:
+    cfg = gateway_proxy.ReverseProxyConfig(
+        upstream_base_url="https://api.example.invalid",
+        provider_prefixes=("/v1",),
+        auth_mode="static_secret",
+    )
+    srv = gateway_proxy.ReverseProxyServer(
+        cfg,
+        gateway_proxy.StaticTokenProvider("active-upstream-secret-token"),
+    )
+    for idx in range(200):
+        srv.register_session(
+            session_id=f"sess-{idx}",
+            cap=f"cap-{idx:064d}",
+            upstream_cap_secret=f"up-cap-secret-{idx:064d}",
+        )
+
+    tok = gateway_proxy._REQUEST_UPSTREAM_CAP_CONTEXT.set("up-cap-secret-current-session-token")
+    try:
+        secrets_out = srv._collect_redaction_secrets("req-tok-1")
+    finally:
+        gateway_proxy._REQUEST_UPSTREAM_CAP_CONTEXT.reset(tok)
+
+    assert "active-upstream-secret-token" in secrets_out
+    assert "up-cap-secret-current-session-token" in secrets_out
+    assert "up-cap-secret-" + f"{0:064d}" not in secrets_out
+    assert len(secrets_out) < 16
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX custody tier status and doctor checks")
+def test_min_custody_tier_insufficient_surfaced_in_pool_status_cli_and_doctor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from csk import doctor as doctor_mod
+    from csk import gateway_pool
+
+    csk_home = tmp_path / "csk-home"
+    csk_home.mkdir(mode=0o700)
+    os.chmod(csk_home, 0o700)
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(mode=0o700)
+    user_home = tmp_path / "user-home"
+    user_home.mkdir(mode=0o700)
+
+    cfg_path = csk_home / "config.json"
+    cfg_doc = {
+        "schema_version": 11,
+        "skills_root": str(skills_root),
+        "projects": {},
+        "network": {
+            "route": "gateway",
+            "gateway": "corp-chain",
+            "gateways": {
+                "pol": {
+                    "driver": "policy-proxy",
+                    "url": None,
+                    "auth": {"mode": "none"},
+                    "lifecycle": "shared_pool",
+                },
+                "egress": {
+                    "driver": "static-secret-gateway",
+                    "url": "https://gateway.corp.example",
+                    "auth": {"mode": "static_secret"},
+                    "provider_prefixes": {"anthropic": "/anthropic"},
+                    "lifecycle": "shared_pool",
+                },
+            },
+            "chains": {
+                "corp-chain": {"hops": ["pol", "egress"]},
+            },
+        },
+        "security": {
+            "min_custody_tier": "tier2_app_bound_keychain",
+        },
+    }
+    cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+    cfg_path.chmod(0o600)
+
+    monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.delenv("CSK_SYSTEM_CONFIG", raising=False)
+
+    st = gateway_pool.pool_status(csk_home, "egress")
+    assert st["reason_code"] == "custody_tier_insufficient"
+    assert "custody_tier_insufficient" in str(st["error"])
+
+    rc = cli.main(["gateway", "status", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    chain_rows = [row for row in payload.get("chains", []) if row.get("id") == "corp-chain"]
+    assert len(chain_rows) == 1
+    assert chain_rows[0]["reason_code"] == "custody_tier_insufficient"
+
+    doc, _doc_rc = doctor_mod.collect_doctor_report()
+    pool_checks = [c for c in doc.get("checks", []) if c.get("name") == "gateway_pools"]
+    assert pool_checks and pool_checks[0]["status"] == "error"
+    assert "custody_tier_insufficient" in str(pool_checks[0].get("detail", ""))
+    assert any(
+        p.get("reason_code") == "custody_tier_insufficient"
+        for p in pool_checks[0].get("pools", [])
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX Headless station runtime mail refusal checks")
+def test_headless_mail_refusal_code_plugin_name_none_mail_and_host_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from csk import station_host
+    from csk.station_store import StationError
+
+    ws = _make_git_repo(tmp_path / "ws-hl-mail")
+    csk_home, _, _, _ = _setup_sandbox_test_home(
+        tmp_path,
+        monkeypatch,
+        config_doc={
+            "environments": {
+                "current_profile": "dev",
+                "permissions": {"dev": "sandboxed_bypass"},
+                "sandbox": {"dev": {"enabled": True, "workspace_isolation": "ro_git_hooks"}},
+            }
+        },
+        harnesses=("claude_code",),
+        prepare_tier2=True,
+    )
+    stations_root = csk_home / "stations"
+    stations_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(stations_root, 0o700)
+    station_dir = stations_root / "st-a2a"
+    station_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(station_dir, 0o700)
+
+    base_record: dict[str, Any] = {
+        "id": "st-a2a",
+        "kind": "headless",
+        "runtime": "headless",
+        "project": str(ws),
+        "profile": "dev",
+        "agent": {"env_id": "claude_code", "model": None, "effort": None},
+        "authorized_senders": [],
+    }
+    frag = agent_env.resolve_environment(csk_home, "claude_code", "dev", repair=False, tier2_sandbox=True)
+    with agent_env.home_lease(csk_home, "claude_code", "dev", tier2_sandbox=True) as lease_fd:
+        with pytest.raises(StationError) as exc:
+            station_runtime.Headless({**base_record, "mail": {"plugin": "a2a"}}, frag, station_dir, lease_fd)
+        assert exc.value.code == "containment_unavailable"
+        assert "a2a" in str(exc.value)
+
+        station_dir_none = stations_root / "st-none"
+        station_dir_none.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(station_dir_none, 0o700)
+        rt = station_runtime.Headless(
+            {**base_record, "id": "st-none", "mail": None},
+            frag,
+            station_dir_none,
+            lease_fd,
+        )
+        try:
+            assert rt._tier2_sandbox is True
+        finally:
+            rt.stop()
+
+    # station_host.main preserves StationError.code on its ready pipe.
+    r_fd, w_fd = os.pipe()
+    try:
+        def _fail_serve(_path: Path, _ready: Any) -> None:
+            raise StationError("containment_unavailable: blocked", code="containment_unavailable")
+
+        monkeypatch.setattr(station_host, "serve", _fail_serve)
+        monkeypatch.setattr(station_host.os, "umask", lambda _m: 0o077)
+        monkeypatch.setattr(sys, "argv", ["station_host", str(w_fd)])
+        rc = station_host.main()
+        assert rc == 1
+        read_fd = r_fd
+        r_fd = -1
+        with os.fdopen(read_fd, "rb") as rf:
+            payload = json.loads(rf.read().decode("utf-8"))
+        assert payload == {"ok": False, "error": "containment_unavailable"}
+    finally:
+        if r_fd >= 0:
+            os.close(r_fd)
+
+
+def test_sandbox_profile_config_roundtrip_and_monotone_preserve_omitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from csk import agent_config
+
+    partial = config.SandboxProfileConfig(enabled=True, explicit_fields=frozenset({"enabled"}))
+    full = config.SandboxProfileConfig(enabled=True, explicit_fields=None)
+    assert partial == full
+    assert partial.to_dict() == {"enabled": True}
+    assert full.to_dict() == {
+        "enabled": True,
+        "workspace_isolation": "ro_git_hooks",
+        "allow_destructive_bypass_in_sandbox": False,
+    }
+
+    sys_sb = {
+        "enabled": True,
+        "workspace_isolation": "ro_git_hooks",
+        "allow_destructive_bypass_in_sandbox": True,
+    }
+    assert agent_config._check_sandbox_monotone(
+        {"workspace_isolation": "clone_or_cow"},
+        sys_sb,
+        context="projects.p1.sandbox",
+        locked=True,
+        preserve_omitted=True,
+    ) == {"workspace_isolation": "clone_or_cow"}
+    assert agent_config._check_sandbox_monotone(
+        {"workspace_isolation": "clone_or_cow"},
+        sys_sb,
+        context="environments.sandbox.dev",
+        locked=True,
+        preserve_omitted=False,
+    ) == {
+        "enabled": True,
+        "workspace_isolation": "clone_or_cow",
+        "allow_destructive_bypass_in_sandbox": False,
+    }
+    assert agent_config._check_sandbox_monotone(
+        {"workspace_isolation": "clone_or_cow", "allow_destructive_bypass_in_sandbox": True},
+        sys_sb,
+        context="environments.sandbox.dev",
+        locked=True,
+        preserve_omitted=False,
+    )["allow_destructive_bypass_in_sandbox"] is True
+
+    csk_dir = tmp_path / "csk"
+    skills_root = tmp_path / "skills"
+    ws = tmp_path / "ws"
+    for d in (csk_dir, skills_root, ws):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(d, 0o700)
+    cfg_path = csk_dir / "config.json"
+    sys_cfg_path = tmp_path / "system-config.json"
+    sys_raw = {
+        "schema_version": 4,
+        "environments": {"sandbox": {"dev": dict(sys_sb)}},
+        "locked": ["environments.sandbox"],
+    }
+    user_raw = {
+        "schema_version": 11,
+        "skills_root": str(skills_root),
+        "projects": {
+            "p1": {
+                "path": str(ws),
+                "default_profile": "dev",
+                "sandbox": {"allow_destructive_bypass_in_sandbox": False},
+            }
+        },
+        "environments": {
+            "current_profile": "dev",
+            "sandbox": {"dev": {"enabled": True}},
+        },
+    }
+    merged = agent_config.merge_system(sys_raw, user_raw, cfg_path, quiet=True)
+    assert merged["projects"]["p1"]["sandbox"] == {"allow_destructive_bypass_in_sandbox": False}
+    assert merged["environments"]["sandbox"]["dev"]["allow_destructive_bypass_in_sandbox"] is False
+
+    sys_cfg_path.write_text(json.dumps(sys_raw, indent=2), encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(sys_cfg_path, 0o600)
+    cfg_path.write_text(json.dumps(user_raw, indent=2), encoding="utf-8")
+    monkeypatch.setenv("CSK_SYSTEM_CONFIG", str(sys_cfg_path))
+    prev_mode = config.set_system_config_test_mode(True)
+    try:
+        loaded = config.load_config(cfg_path)
+        config.save_config(loaded, replace_existing=True)
+        saved_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved_doc["projects"]["p1"]["sandbox"] == {"allow_destructive_bypass_in_sandbox": False}
+        reloaded = config.load_config(cfg_path)
+        enabled, wi, req_adb, opt_in_adb = agent_run._resolve_sandbox_config_layer(
+            reloaded,
+            root_profile="dev",
+            project_id="p1",
+        )
+        assert (enabled, wi, req_adb, opt_in_adb) == (True, "ro_git_hooks", False, False)
+    finally:
+        config.set_system_config_test_mode(prev_mode)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX managed seed validation")
+def test_marker_seeds_skips_nul_and_backslash_without_dropping_valid(tmp_path: Path) -> None:
+    home = tmp_path / "muse-home"
+    cfg_dir = home / "config" / "muse"
+    cfg_dir.mkdir(mode=0o700, parents=True)
+    os.chmod(home, 0o700)
+    os.chmod(home / "config", 0o700)
+    os.chmod(cfg_dir, 0o700)
+    valid_surface = cfg_dir / "surface-after.json"
+    valid_surface.write_text("{}\n", encoding="utf-8")
+    valid_after = cfg_dir / "after.json"
+    valid_after.write_text("{}\n", encoding="utf-8")
+    (home / ".agent-environment.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "surfaces": {
+                    "main": {
+                        "paths": [
+                            "config/muse/bad\x00surface.json",
+                            "config/muse/surface-after.json",
+                        ]
+                    }
+                },
+                "seeds": [
+                    "config/muse/bad\x00name.json",
+                    "config\\muse\\backslash.json",
+                    "/etc/passwd",
+                    "../escape.json",
+                    "config/muse/after.json",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _ro_dirs, ro_files = agent_run._collect_sandbox_managed_ro_paths(home, "muse")
+    ro_resolved = {p.resolve() for p in ro_files}
+    assert valid_surface.resolve() in ro_resolved
+    assert valid_after.resolve() in ro_resolved
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX fork_slot tier2_sandbox checks")
+def test_fork_slot_rejects_symlink_subscription_under_tier2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    csk_home, _, _, _ = _setup_sandbox_test_home(
+        tmp_path / "explicit-t2",
+        monkeypatch,
+        harnesses=("codex_cli",),
+    )
+    with pytest.raises(profile_slots.ProfileSlotError) as exc1:
+        profile_slots.fork_slot(
+            csk_home,
+            "dev",
+            slot_tag="s1",
+            auth_mode="symlink_subscription",
+            harness="codex_cli",
+            tier2_sandbox=True,
+        )
+    assert exc1.value.code == "slot_auth_mode_unsupported"
+
+    csk_home2, _, _, _ = _setup_sandbox_test_home(
+        tmp_path / "profile-t2",
+        monkeypatch,
+        config_doc={
+            "environments": {
+                "current_profile": "dev",
+                "sandbox": {"dev": {"enabled": True, "workspace_isolation": "ro_git_hooks"}},
+            }
+        },
+        harnesses=("codex_cli",),
+    )
+    with pytest.raises(profile_slots.ProfileSlotError) as exc2:
+        profile_slots.fork_slot(
+            csk_home2,
+            "dev",
+            slot_tag="s2",
+            auth_mode="symlink_subscription",
+            harness="codex_cli",
+        )
+    assert exc2.value.code == "slot_auth_mode_unsupported"
+
+
+def test_standalone_shared_pool_text_status_prints_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from csk import gateway_pool
+
+    csk_home = tmp_path / "csk-home"
+    skills_root = tmp_path / "skills"
+    user_home = tmp_path / "user-home"
+    for d in (csk_home, skills_root, user_home):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(d, 0o700)
+    cfg_path = csk_home / "config.json"
+    cfg_doc = {
+        "schema_version": 11,
+        "skills_root": str(skills_root),
+        "projects": {},
+        "network": {
+            "route": "gateway",
+            "gateway": "egress",
+            "gateways": {
+                "egress": {
+                    "driver": "static-secret-gateway",
+                    "url": "https://gateway.corp.example",
+                    "auth": {"mode": "static_secret"},
+                    "provider_prefixes": {"anthropic": "/anthropic"},
+                    "lifecycle": "shared_pool",
+                }
+            },
+        },
+    }
+    cfg_path.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(cfg_path, 0o600)
+    monkeypatch.setenv("CSK_CONFIG", str(cfg_path))
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.delenv("CSK_SYSTEM_CONFIG", raising=False)
+    monkeypatch.setattr(
+        gateway_pool,
+        "pool_status",
+        lambda *_a, **_kw: {
+            "running": False,
+            "error": "pool failed to start",
+            "reason_code": "custody_tier_insufficient",
+        },
+    )
+    rc = cli.main(["gateway", "status"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "pool=stopped" in out
+    assert "error=custody_tier_insufficient" in out

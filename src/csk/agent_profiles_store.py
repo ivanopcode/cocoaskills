@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 import tempfile
 import unicodedata
 from dataclasses import dataclass
@@ -162,12 +163,61 @@ def scan(root: Path, *, source: bool = False, metadata: bool = False) -> tuple[d
 
 
 def write_tree(target: Path, files: dict[str, bytes], dirs: set[str]) -> None:
-    for directory in sorted(dirs):
-        (target / directory).mkdir(mode=0o700, parents=True, exist_ok=True)
-    for rel, data in files.items():
-        path = target / rel
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with path.open("xb") as stream:
+    # Path.mkdir(parents=True) applies mode only to the leaf. The store
+    # verifies the target root and every ancestor, including under a
+    # group-writable umask.
+    def safe_parts(rel: str) -> tuple[str, ...]:
+        if not isinstance(rel, str) or not rel or "\x00" in rel:
+            raise ProfileError("environment_store_untrusted")
+        if rel.startswith(("/", "\\")) or Path(rel).is_absolute() or bool(Path(rel).drive):
+            raise ProfileError("environment_store_untrusted")
+        parts = tuple(rel.split("/"))
+        if not parts or any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts):
+            raise ProfileError("environment_store_untrusted")
+        return parts
+
+    def check_dir(path: Path) -> None:
+        try:
+            info = os.lstat(path)
+        except OSError as exc:
+            raise ProfileError("environment_store_untrusted") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ProfileError("environment_store_untrusted")
+        if sys.platform == "win32":
+            if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                raise ProfileError("environment_store_untrusted")
+        elif info.st_uid != os.geteuid() or (info.st_mode & 0o022) != 0:
+            raise ProfileError("environment_store_untrusted")
+
+    def make_directories(parts: tuple[str, ...]) -> None:
+        current = target
+        for part in parts:
+            current = current / part
+            try:
+                current.mkdir(mode=0o700)
+                continue
+            except FileExistsError:
+                pass
+            check_dir(current)
+
+    def private_file(name: str, flags: int) -> int:
+        if sys.platform != "win32":
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        return os.open(name, flags, 0o600)
+
+    if any(not isinstance(directory, str) for directory in dirs) or any(
+        not isinstance(rel, str) for rel in files
+    ):
+        raise ProfileError("environment_store_untrusted")
+    dir_parts = [safe_parts(directory) for directory in sorted(dirs)]
+    file_entries = [(safe_parts(rel), data) for rel, data in files.items()]
+    check_dir(target)
+    for parts in dir_parts:
+        make_directories(parts)
+    for parts, data in file_entries:
+        make_directories(parts[:-1])
+        path = target.joinpath(*parts)
+        with open(path, "xb", opener=private_file) as stream:
             stream.write(data)
 
 

@@ -196,9 +196,18 @@ def _send_json_response(
 
 @_async_test
 async def test_rpm_iana_tz_overnight_window_and_precedence() -> None:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        ZoneInfo("America/New_York")
+        has_ny_tz = True
+    except ZoneInfoNotFoundError:
+        has_ny_tz = False
+
+    tz_name = "America/New_York" if has_ny_tz else "UTC"
     policy = GatewayRpmPolicy(
         default_rpm=20,
-        tz="America/New_York",
+        tz=tz_name,
         windows=(
             GatewayRpmWindow(name="overnight-burst", start="23:00", end="07:00", rpm=100),
             GatewayRpmWindow(name="peak-hours", start="09:00", end="17:00", rpm=10),
@@ -207,8 +216,11 @@ async def test_rpm_iana_tz_overnight_window_and_precedence() -> None:
         on_limit="refuse_429",
     )
 
-    # Start in summer EDT (UTC-4): 2026-07-15T02:59Z == 22:59 EDT (default_rpm=20)
-    current_wall = [datetime(2026, 7, 15, 2, 59, tzinfo=timezone.utc)]
+    current_wall = [
+        datetime(2026, 7, 15, 2, 59, tzinfo=timezone.utc)
+        if has_ny_tz
+        else datetime(2026, 7, 15, 22, 59, tzinfo=timezone.utc)
+    ]
     current_mono = [1000.0]
 
     limiter = GatewayRpmLimiter(
@@ -217,32 +229,43 @@ async def test_rpm_iana_tz_overnight_window_and_precedence() -> None:
         monotonic_clock=lambda: current_mono[0],
     )
 
-    # 22:59 EDT -> default_rpm (20)
-    assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 20)
-    # 23:00 EDT (03:00 UTC) -> overnight-burst (100)
-    current_wall[0] = datetime(2026, 7, 15, 3, 0, tzinfo=timezone.utc)
-    assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 100)
-    # 00:15 EDT (04:15 UTC) -> overnight-burst (100)
-    current_wall[0] = datetime(2026, 7, 15, 4, 15, tzinfo=timezone.utc)
-    assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 100)
-    # 06:59 EDT (10:59 UTC) -> overnight-burst (100)
-    current_wall[0] = datetime(2026, 7, 15, 10, 59, tzinfo=timezone.utc)
-    assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 100)
-    # 07:00 EDT (11:00 UTC) -> end is exclusive -> default_rpm (20)
-    current_wall[0] = datetime(2026, 7, 15, 11, 0, tzinfo=timezone.utc)
-    assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 20)
-    # 12:30 EDT (16:30 UTC) -> peak-hours (10)
-    current_wall[0] = datetime(2026, 7, 15, 16, 30, tzinfo=timezone.utc)
-    assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 10)
-    # Winter EST (UTC-5): 2026-01-15T14:00Z == 09:00 EST -> peak-hours (10)
-    current_wall[0] = datetime(2026, 1, 15, 14, 0, tzinfo=timezone.utc)
-    assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 10)
-    # 2026-01-15T13:59Z == 08:59 EST -> default_rpm (20)
-    current_wall[0] = datetime(2026, 1, 15, 13, 59, tzinfo=timezone.utc)
-    assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 20)
-
-    # Precedence: per_model_rpm overrides BOTH active window and default_rpm!
-    current_wall[0] = datetime(2026, 7, 15, 4, 0, tzinfo=timezone.utc)  # 00:00 EDT (window=100)
+    if has_ny_tz:
+        # 22:59 EDT -> default_rpm (20)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 20)
+        # 23:00 EDT (03:00 UTC) -> overnight-burst (100)
+        current_wall[0] = datetime(2026, 7, 15, 3, 0, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 100)
+        # 00:15 EDT (04:15 UTC) -> overnight-burst (100)
+        current_wall[0] = datetime(2026, 7, 15, 4, 15, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 100)
+        # 06:59 EDT (10:59 UTC) -> overnight-burst (100)
+        current_wall[0] = datetime(2026, 7, 15, 10, 59, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 100)
+        # 07:00 EDT (11:00 UTC) -> end is exclusive -> default_rpm (20)
+        current_wall[0] = datetime(2026, 7, 15, 11, 0, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 20)
+        # 12:30 EDT (16:30 UTC) -> peak-hours (10)
+        current_wall[0] = datetime(2026, 7, 15, 16, 30, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 10)
+        # Winter EST (UTC-5): 2026-01-15T14:00Z == 09:00 EST -> peak-hours (10)
+        current_wall[0] = datetime(2026, 1, 15, 14, 0, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 10)
+        # 2026-01-15T13:59Z == 08:59 EST -> default_rpm (20)
+        current_wall[0] = datetime(2026, 1, 15, 13, 59, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 20)
+        # Precedence: per_model_rpm overrides BOTH active window and default_rpm!
+        current_wall[0] = datetime(2026, 7, 15, 4, 0, tzinfo=timezone.utc)  # 00:00 EDT (window=100)
+    else:
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 20)
+        current_wall[0] = datetime(2026, 7, 15, 23, 0, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 100)
+        current_wall[0] = datetime(2026, 7, 15, 0, 15, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 100)
+        current_wall[0] = datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 20)
+        current_wall[0] = datetime(2026, 7, 15, 12, 30, tzinfo=timezone.utc)
+        assert limiter.resolve_limit(model="claude-sonnet-4-5") == ("__global__", 10)
+        current_wall[0] = datetime(2026, 7, 15, 0, 0, tzinfo=timezone.utc)
     assert limiter.resolve_limit(model="claude-opus-4") == ("model:claude-opus-4", 5)
 
     # Exhaust per-model bucket (5 tokens) -> 6th refuses immediately with Retry-After=12
@@ -521,7 +544,7 @@ async def test_live_proxy_rpm_refuse_queue_timeout_queue_success_and_revoke(tmp_
             assert r1[0] == 200
             assert r2[0] == 200
 
-        # 4. Live queue closed on proxy.revoke() -> immediate 429 + Retry-After
+        # 4. Live queue closed on proxy.revoke() -> immediate 401 gateway_session_revoked
         q_rev_policy = GatewayRpmPolicy(
             default_rpm=1,
             tz="UTC",
@@ -549,10 +572,9 @@ async def test_live_proxy_rpm_refuse_queue_timeout_queue_success_and_revoke(tmp_
             )
             await asyncio.sleep(0.05)
             proxy.revoke()
-            st_rev, hdr_rev, b_rev = await asyncio.wait_for(queued_task, timeout=2.0)
-            assert st_rev == 429
-            assert int(hdr_rev["retry-after"]) >= 1
-            assert json.loads(b_rev)["error"] == "gateway_rpm_limited"
+            st_rev, _hdr_rev, b_rev = await asyncio.wait_for(queued_task, timeout=2.0)
+            assert st_rev == 401
+            assert json.loads(b_rev)["error"] == "gateway_session_revoked"
 
 
 # ---------------------------------------------------------------------------

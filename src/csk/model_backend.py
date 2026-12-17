@@ -501,6 +501,7 @@ _ANTIGRAVITY_VALUE_FLAGS = frozenset(
         "--model",
         "--add-dir",
         "--agent",
+        "--color",
         "--conversation",
         "-r",
         "--resume",
@@ -510,15 +511,18 @@ _ANTIGRAVITY_VALUE_FLAGS = frozenset(
         "--log-file",
         "--mode",
         "--output-format",
+        "--port",
         "--print-timeout",
         "--project",
         "--settings",
+        "--theme",
         "--gemini_dir",
         "--gemini-dir",
         "--prompt-interactive",
         "-i",
     }
 )
+_ANTIGRAVITY_SHORT_VALUE_FLAGS = frozenset({"-m", "-r", "-i"})
 _MUSE_VALUE_FLAGS = frozenset(
     {
         "-m",
@@ -2115,8 +2119,18 @@ def reconcile_pi_provider_state(home: Path, state_dir: Path) -> bool:
         baseline_bytes = _read_private_regular_bytes(backup_path)
         if hashlib.sha256(baseline_bytes).hexdigest() != baseline_sha:
             raise ModelBackendError("environment_provider_config_conflict", "pi direct baseline backup digest mismatch")
+        if os.name == "nt" and os.path.lexists(models_path):
+            try:
+                os.chmod(models_path, 0o600)
+            except OSError:
+                pass
         _atomic_write_0600(models_path, baseline_bytes)
     else:
+        if os.name == "nt" and os.path.lexists(models_path):
+            try:
+                os.chmod(models_path, 0o600)
+            except OSError:
+                pass
         models_path.unlink(missing_ok=True)
 
     if baseline_receipt is not None:
@@ -2136,6 +2150,8 @@ def _write_pi_mode_state(
     state_dir: Path,
     mode: Literal["gateway", "local"],
     models_payload: bytes,
+    *,
+    read_only_models: bool = False,
 ) -> Callable[[], None]:
     """Atomically write ``pi`` ``models.json`` + mode-tagged ``provider-pin`` with WAL order.
 
@@ -2181,8 +2197,10 @@ def _write_pi_mode_state(
 
     # Step 2 (WAL): write mode-tagged provider-pin receipt BEFORE swapping models.json.
     _atomic_write_0600(receipt_path, protocol_json.canonical_bytes(mode_receipt) + b"\n")
-    # Step 3: atomically publish 0600 gateway/local models.json.
+    # Step 3: atomically publish gateway/local models.json (0400 read-only in brokered mode).
     _atomic_write_0600(models_path, models_payload)
+    if read_only_models and os.name == "posix":
+        os.chmod(models_path, 0o400)
 
     def _restore() -> None:
         reconcile_pi_provider_state(home, state_dir)
@@ -2359,7 +2377,7 @@ def _adapt_claude_code(
                     f"gateway {gw.id!r} does not declare an 'anthropic' provider_prefixes entry for claude_code",
                 )
         base_url = f"{gateway_binding.proxy_base_url}{prefix}"
-        cap_header = gw.capability_header
+        cap_header = gateway_binding.capability_header
         cap_val = gateway_binding.effective_proxy_cap
         offline = gateway_binding.offline
 
@@ -2844,7 +2862,7 @@ def _adapt_codex_cli(
         _validate_live_gateway_binding(gateway_binding)
         gw = gateway_binding.gateway
         offline = gateway_binding.offline
-        cap_header = gw.capability_header
+        cap_header = gateway_binding.capability_header
         cap_val = gateway_binding.effective_proxy_cap
 
         mapped_all = map_profile_providers_for_gateway(
@@ -3371,6 +3389,7 @@ def _adapt_opencode_direct(
     offline: bool = False,
     tier2_sandbox: bool = False,
     sandboxed_bypass: bool = False,
+    slot_tag: str | None = None,
 ) -> AdaptedLaunch:
     """Direct-mode OpenCode adaptation when Tier 2 sandbox or ``sandboxed_bypass`` is active.
 
@@ -3397,7 +3416,7 @@ def _adapt_opencode_direct(
         out_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_config, sort_keys=True, separators=(",", ":"))
 
     resolved_xdg: Path | None = None
-    if tier2_sandbox:
+    if tier2_sandbox or slot_tag is not None:
         if home is not None:
             iso_xdg_data = home / ".csk-xdg-data"
         elif state_dir is not None:
@@ -3446,6 +3465,7 @@ def _adapt_opencode(
     real_xdg_data_home: Path | None = None,
     tier2_sandbox: bool = False,
     sandboxed_bypass: bool = False,
+    slot_tag: str | None = None,
 ) -> AdaptedLaunch:
     # 1. Pre-flight repo config gate and managed flag/subcommand guard BEFORE spawn.
     check_opencode_repo_config_gate(project_dir)
@@ -3505,7 +3525,7 @@ def _adapt_opencode(
         for pkey, pprefix in gw.provider_prefixes.items():
             validate_opencode_chatgpt_base_url(pprefix, context=f"gateway.provider_prefixes.{pkey}")
 
-        cap_header = gw.capability_header
+        cap_header = gateway_binding.capability_header
         cap_val = gateway_binding.effective_proxy_cap
         requested_models: list[str] = _extract_opencode_argv_models(argv)
         if selected_model:
@@ -3513,14 +3533,22 @@ def _adapt_opencode(
 
         is_brokered = gateway_binding.is_brokered_placeholder
         if is_brokered:
-            for amb_key in (
+            oc_scrub_vars = set(PI_AMBIENT_AUTH_ENV_VARS) | {
                 "OPENAI_API_KEY",
                 "ANTHROPIC_API_KEY",
                 "GEMINI_API_KEY",
                 "OPENROUTER_API_KEY",
                 "OPENCODE_API_KEY",
-            ):
-                out_env.pop(amb_key, None)
+            }
+            for _pid, _pentry in mapped_oc.items():
+                mapped_env_name = _pentry.get("env_name")
+                if isinstance(mapped_env_name, str) and mapped_env_name:
+                    oc_scrub_vars.add(mapped_env_name)
+            oc_scrub_upper = {k.upper() for k in oc_scrub_vars}
+            for env_k in list(out_env.keys()):
+                if env_k.upper() in oc_scrub_upper:
+                    out_env.pop(env_k, None)
+            for amb_key in sorted(oc_scrub_vars):
                 if amb_key not in unset_keys:
                     unset_keys.append(amb_key)
 
@@ -3871,9 +3899,9 @@ def _adapt_opencode(
         merged_config["permission"] = {"*": "allow"}
     out_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_config, sort_keys=True, separators=(",", ":"))
 
-    # Isolate XDG_DATA_HOME per profile. Under Tier 2 sandbox, place it inside the
-    # writable managed home (not under environments/ownership) and disable host symlinks.
-    if tier2_sandbox and home is not None:
+    # Isolate XDG_DATA_HOME per profile. Under Tier 2 sandbox or profile slots,
+    # place it inside the writable managed home and disable host symlinks.
+    if (tier2_sandbox or slot_tag is not None) and home is not None:
         iso_xdg_data = home / ".csk-xdg-data"
     elif state_dir is not None:
         iso_xdg_data = state_dir / "xdg-data"
@@ -3889,7 +3917,7 @@ def _adapt_opencode(
         real_xdg_data_home=real_xdg_data_home,
         raw_env=env,
         offline=offline,
-        tier2_sandbox=tier2_sandbox,
+        tier2_sandbox=bool(tier2_sandbox or slot_tag is not None),
     )
     out_env["XDG_DATA_HOME"] = str(resolved_xdg)
 
@@ -3949,7 +3977,7 @@ def _check_pi_approve_flags(argv: Sequence[str]) -> None:
                 "environment_native_flag_forbidden",
                 f"pi approval override flag {tok!r} is forbidden",
             )
-        if tok in _PI_VALUE_FLAGS:
+        if tok in _PI_VALUE_FLAGS and i + 1 < len(pre_sep) and not pre_sep[i + 1].startswith("-"):
             i += 2
             continue
         i += 1
@@ -3989,7 +4017,7 @@ def _validate_pi_managed_flags(argv: Sequence[str], enabled_providers: frozenset
                 )
             i += step
             continue
-        if tok in _PI_VALUE_FLAGS:
+        if tok in _PI_VALUE_FLAGS and i + 1 < len(pre_sep) and not pre_sep[i + 1].startswith("-"):
             i += 2
             continue
         i += 1
@@ -4051,7 +4079,7 @@ def _adapt_pi(
         mode = "gateway"
         _validate_live_gateway_binding(gateway_binding)
         gw = gateway_binding.gateway
-        cap_header = validate_pi_untrusted_string(gw.capability_header, context="capability_header")
+        cap_header = validate_pi_untrusted_string(gateway_binding.capability_header, context="capability_header")
         cap_val = gateway_binding.effective_proxy_cap
 
         mapped_all = map_profile_providers_for_gateway(
@@ -4110,6 +4138,7 @@ def _adapt_pi(
             enabled_count += 1
 
         # Add mapped profile.providers["pi"] entries.
+        scrubbed_custom_pi_env_names: set[str] = set()
         for prov_id, entry in sorted(mapped_pi.items()):
             clean_pid = validate_pi_untrusted_string(prov_id, context="profile.provider_id")
             ep = validate_pi_untrusted_string(str(entry["endpoint"]), context=f"profile.{clean_pid}.endpoint")
@@ -4121,6 +4150,7 @@ def _adapt_pi(
                 clean_mid = validate_pi_untrusted_string(str(mid), context=f"profile.{clean_pid}.model")
                 models_entries.append({"id": clean_mid, "name": clean_mid})
             if gateway_binding.is_brokered_placeholder:
+                scrubbed_custom_pi_env_names.add(env_name)
                 matched_pfx = _match_mapped_endpoint_prefix(gw, ep, gateway_binding.proxy_base_url)
                 entry_ph = gateway_binding.placeholder_for_prefix(matched_pfx)
                 if not entry_ph:
@@ -4263,10 +4293,14 @@ def _adapt_pi(
 
     # Scrub all ambient pi provider auth/config variables unless explicitly mapped in profile.providers["pi"].
     allowed_upper = frozenset(name.upper() for name in allowed_pi_env_names)
+    pi_scrub_set = set(PI_AMBIENT_AUTH_ENV_VARS) | (
+        scrubbed_custom_pi_env_names if gateway_binding is not None else set()
+    )
+    pi_scrub_upper = frozenset(name.upper() for name in pi_scrub_set)
     for env_key in list(out_env.keys()):
-        if env_key.upper() in PI_AMBIENT_AUTH_ENV_VARS and env_key.upper() not in allowed_upper:
+        if env_key.upper() in pi_scrub_upper and env_key.upper() not in allowed_upper:
             out_env.pop(env_key, None)
-    pi_unset_env = tuple(sorted(k for k in PI_AMBIENT_AUTH_ENV_VARS if k not in allowed_upper))
+    pi_unset_env = tuple(sorted(k for k in pi_scrub_set if k.upper() not in allowed_upper))
 
     models_doc: dict[str, Any] = {"providers": providers_doc}
     models_payload = (json.dumps(models_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -4275,7 +4309,13 @@ def _adapt_pi(
         if home is None:
             raise ModelBackendError("gateway_config_invalid", "pi gateway/local adaptation requires managed home path")
         effective_state_dir = state_dir if state_dir is not None else (home / ".csk-state")
-        restore_cb = _write_pi_mode_state(home, effective_state_dir, mode, models_payload)
+        restore_cb = _write_pi_mode_state(
+            home,
+            effective_state_dir,
+            mode,
+            models_payload,
+            read_only_models=bool(gateway_binding is not None and gateway_binding.is_brokered_placeholder),
+        )
         cleanup_callbacks.append(restore_cb)
 
     pre_sep, _ = split_harness_options("pi", argv[1:])
@@ -4297,15 +4337,112 @@ def _adapt_pi(
     )
 
 
+def _antigravity_positionals(options: Sequence[str]) -> list[str]:
+    """Return pre-``--`` positional arguments from antigravity CLI options, aligned with ``split_harness_options``."""
+    pre_sep, _ = split_harness_options("antigravity", options)
+    bool_long_flags = _HARNESS_BOOL_LONG_FLAGS.get("antigravity", _DEFAULT_HARNESS_BOOL_LONG_FLAGS)
+    bool_short_chars = frozenset(
+        f[1]
+        for f in _HARNESS_BOOL_SHORT_FLAGS.get("antigravity", frozenset())
+        if len(f) == 2 and f.startswith("-") and not f.startswith("--")
+    )
+    out: list[str] = []
+    idx = 0
+    n = len(pre_sep)
+    while idx < n:
+        tok = pre_sep[idx]
+        flag, has_eq, _ = tok.partition("=")
+        if not has_eq and flag in _ANTIGRAVITY_VALUE_FLAGS:
+            idx += 2 if idx + 1 < n else 1
+            continue
+        if (
+            not has_eq
+            and flag.startswith("-")
+            and not flag.startswith("--")
+            and len(flag) > 2
+            and flag[:2] not in _ANTIGRAVITY_SHORT_VALUE_FLAGS
+            and flag[-1] in {"m", "r", "i"}
+            and all(ch in bool_short_chars for ch in flag[1:-1])
+        ):
+            idx += 2 if idx + 1 < n else 1
+            continue
+        if (
+            not has_eq
+            and tok.startswith("--")
+            and tok != "--"
+            and tok not in bool_long_flags
+            and idx + 1 < n
+            and pre_sep[idx + 1] == "--"
+        ):
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
+def _muse_token_is_config_flag(token: str) -> bool:
+    """Return True if ``token`` is ``-c``/``--config``, attached ``-c<val>``, or short cluster containing ``c``."""
+    flag = token.partition("=")[0]
+    if flag in {"-c", "--config"}:
+        return True
+    if flag.startswith("-") and not flag.startswith("--") and len(flag) > 2:
+        if flag.startswith("-c"):
+            return True
+        for ch in flag[1:]:
+            if ch == "c":
+                return True
+            if ch in {"m", "C"}:
+                return False
+    return False
+
+
 def _check_antigravity_forbidden_flags(argv: Sequence[str]) -> None:
     pre_sep, _ = split_harness_options("antigravity", argv[1:])
     for tok in pre_sep:
         flag = tok.partition("=")[0]
-        if flag in {"--remote-agent", "--remote-control"}:
+        if flag in {"--remote-agent", "--remote-control", "--settings"}:
             raise ModelBackendError(
                 "environment_native_flag_forbidden",
                 f"antigravity {flag} is forbidden",
             )
+    if "remote-control" in _antigravity_positionals(pre_sep):
+        raise ModelBackendError(
+            "environment_native_flag_forbidden",
+            "antigravity remote-control subcommand is forbidden",
+        )
+
+
+def _check_muse_forbidden_flags(argv: Sequence[str]) -> None:
+    pre_sep, _ = split_harness_options("muse", argv[1:])
+    idx = 0
+    while idx < len(pre_sep):
+        tok = pre_sep[idx]
+        if (
+            tok == "-c"
+            and idx + 1 < len(pre_sep)
+            and pre_sep[idx + 1] == "context.foreign_personal_skills=false"
+        ):
+            idx += 2
+            continue
+        flag = tok.partition("=")[0]
+        if _muse_token_is_config_flag(tok) or flag in {
+            "--permission-profile",
+            "--base-url",
+            "--sandbox-network",
+            "--mcp-config",
+            "--disable-approval",
+            "--disable-sandbox",
+            "--trust-workspace",
+        }:
+            raise ModelBackendError(
+                "environment_native_flag_forbidden",
+                f"muse {flag} is forbidden",
+            )
+        idx += 1
 
 
 def _adapt_muse_or_antigravity(
@@ -4319,6 +4456,8 @@ def _adapt_muse_or_antigravity(
 ) -> AdaptedLaunch:
     if env_id == "antigravity":
         _check_antigravity_forbidden_flags(argv)
+    elif env_id == "muse":
+        _check_muse_forbidden_flags(argv)
 
     if gateway_binding is None and local_binding is None:
         return AdaptedLaunch(env_id=env_id, mode="direct", argv=list(argv), env=dict(env))
@@ -4446,6 +4585,7 @@ def bind_model_backend(
     offline: bool = False,
     tier2_sandbox: bool = False,
     sandboxed_bypass: bool = False,
+    slot_tag: str | None = None,
 ) -> AdaptedLaunch:
     """Adapt launch ``argv`` and ``env`` for one of the 6 supported harnesses.
 
@@ -4477,6 +4617,11 @@ def bind_model_backend(
             "network_route_conflict",
             "cannot bind both a gateway_binding and a local_binding simultaneously",
         )
+    if sandboxed_bypass and not tier2_sandbox:
+        raise ModelBackendError(
+            "sandbox_required_for_bypass",
+            "sandboxed_bypass requires an active Tier 2 OS sandbox",
+        )
 
     argv_copy = list(argv)
     env_copy = dict(env)
@@ -4499,13 +4644,15 @@ def bind_model_backend(
     if gateway_binding is None and local_binding is None:
         if env_id == "antigravity":
             _check_antigravity_forbidden_flags(argv_copy)
+        if env_id == "muse":
+            _check_muse_forbidden_flags(argv_copy)
         if env_id == "pi":
             _check_pi_approve_flags(argv_copy)
             if sandboxed_bypass:
                 pre_sep, _ = split_harness_options("pi", argv_copy[1:])
                 if "--no-approve" not in pre_sep:
                     argv_copy = _insert_before_separator(argv_copy, ["--no-approve"], index=1, env_id="pi")
-        if env_id == "opencode" and (tier2_sandbox or sandboxed_bypass):
+        if env_id == "opencode" and (tier2_sandbox or sandboxed_bypass or slot_tag is not None):
             direct_oc_cleanup: list[Callable[[], None]] = []
             try:
                 return _adapt_opencode_direct(
@@ -4519,6 +4666,7 @@ def bind_model_backend(
                     offline=offline,
                     tier2_sandbox=tier2_sandbox,
                     sandboxed_bypass=sandboxed_bypass,
+                    slot_tag=slot_tag,
                 )
             except BaseException:
                 for cb in reversed(direct_oc_cleanup):
@@ -4592,6 +4740,7 @@ def bind_model_backend(
                 real_xdg_data_home=real_xdg_data_home,
                 tier2_sandbox=tier2_sandbox,
                 sandboxed_bypass=sandboxed_bypass,
+                slot_tag=slot_tag,
             )
         if env_id == "pi":
             return _adapt_pi(

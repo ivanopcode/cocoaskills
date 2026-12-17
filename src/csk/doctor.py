@@ -37,7 +37,20 @@ def _collect_custody_tier_check(cfg: config.GlobalConfig | None) -> tuple[dict[s
     from . import gateway_keychain
 
     actual_tier = gateway_keychain.CUSTODY_TIER_TIER1_SAME_UID
-    min_tier = cfg.security_min_custody_tier if cfg is not None else None
+    if cfg is None:
+        return (
+            {
+                "name": "custody_tier",
+                "status": "error",
+                "custody_tier": actual_tier,
+                "min_custody_tier": None,
+                "satisfied": False,
+                "reason_code": "config_unavailable",
+                "detail": "configuration failed to load; security.min_custody_tier cannot be verified",
+            },
+            True,
+        )
+    min_tier = cfg.security_min_custody_tier
     try:
         gateway_keychain.check_custody_tier(actual_tier, min_tier)
     except gateway_keychain.GatewayKeychainError as exc:
@@ -87,20 +100,14 @@ def _probe_sandbox_runtime_static(*, platform_override: str | None = None) -> An
             detail="Tier 2 OS sandbox is not supported on Windows",
         )
     if platform_name == "darwin":
-        exec_bin = shutil.which("sandbox-exec")
-        if (
-            not exec_bin
-            and os.path.isfile(sandbox_runtime.DEFAULT_MACOS_SANDBOX_EXEC)
-            and os.access(sandbox_runtime.DEFAULT_MACOS_SANDBOX_EXEC, os.X_OK)
-        ):
-            exec_bin = sandbox_runtime.DEFAULT_MACOS_SANDBOX_EXEC
+        exec_bin = sandbox_runtime._locate_macos_sandbox_exec()
         if not exec_bin:
             return sandbox_runtime.SandboxProbeResult(
                 available=False,
                 driver=sandbox_runtime.SANDBOX_DRIVER_NONE,
                 tier=sandbox_runtime.SANDBOX_TIER_NONE,
                 reason_code="sandbox_exec_unavailable",
-                detail="macOS sandbox-exec binary not found",
+                detail="macOS sandbox-exec binary not found in trusted system paths",
             )
         return sandbox_runtime.SandboxProbeResult(
             available=True,
@@ -109,20 +116,18 @@ def _probe_sandbox_runtime_static(*, platform_override: str | None = None) -> An
             reason_code=None,
             detail=(
                 f"sandbox-exec binary present at {exec_bin} "
-                "(static check; run csk doctor --all for live kernel probe)"
+                "(static check; run csk doctor --all or --probe-sandbox for live kernel probe)"
             ),
         )
     if platform_name.startswith("linux"):
-        bwrap_bin = shutil.which("bwrap")
-        if not bwrap_bin and os.path.isfile("/usr/bin/bwrap") and os.access("/usr/bin/bwrap", os.X_OK):
-            bwrap_bin = "/usr/bin/bwrap"
+        bwrap_bin = sandbox_runtime._locate_bwrap()
         if not bwrap_bin:
             return sandbox_runtime.SandboxProbeResult(
                 available=False,
                 driver=sandbox_runtime.SANDBOX_DRIVER_NONE,
                 tier=sandbox_runtime.SANDBOX_TIER_NONE,
                 reason_code="bwrap_unavailable",
-                detail="bubblewrap (bwrap) binary not found in PATH or /usr/bin/bwrap",
+                detail="bubblewrap (bwrap) binary not found in trusted system paths",
             )
         userns_clone = _read_small_proc_sysctl(Path("/proc/sys/kernel/unprivileged_userns_clone"))
         if userns_clone == "0":
@@ -142,6 +147,14 @@ def _probe_sandbox_runtime_static(*, platform_override: str | None = None) -> An
                 reason_code="bwrap_unavailable",
                 detail="user namespaces disabled (/proc/sys/user/max_user_namespaces=0)",
             )
+        apparmor_restrict = _read_small_proc_sysctl(
+            Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        )
+        aa_note = (
+            "apparmor_restrict_unprivileged_userns=1 active; "
+            if apparmor_restrict == "1"
+            else ""
+        )
         return sandbox_runtime.SandboxProbeResult(
             available=True,
             driver=sandbox_runtime.SANDBOX_DRIVER_BWRAP,
@@ -149,7 +162,7 @@ def _probe_sandbox_runtime_static(*, platform_override: str | None = None) -> An
             reason_code=None,
             detail=(
                 f"bubblewrap binary present at {bwrap_bin} "
-                "(static check; run csk doctor --all for live kernel probe)"
+                f"(static check; {aa_note}run csk doctor --all or --probe-sandbox for live kernel probe)"
             ),
         )
     return sandbox_runtime.SandboxProbeResult(
@@ -161,7 +174,27 @@ def _probe_sandbox_runtime_static(*, platform_override: str | None = None) -> An
     )
 
 
-def _collect_sandbox_runtime_check(*, live: bool = False) -> dict[str, Any]:
+def _config_mandates_tier2_sandbox(cfg: config.GlobalConfig | None) -> bool:
+    if cfg is None:
+        return False
+    if any(sb.enabled for sb in cfg.environments_sandbox.values()):
+        return True
+    if any(proj.sandbox is not None and proj.sandbox.enabled for proj in cfg.projects.values()):
+        return True
+    env_perms = cfg.environments.get("permissions")
+    if isinstance(env_perms, dict) and any(
+        v == "sandboxed_bypass" or (cfg.sandbox_required_for_bypass and v == "yolo")
+        for v in env_perms.values()
+    ):
+        return True
+    return False
+
+
+def _collect_sandbox_runtime_check(
+    cfg: config.GlobalConfig | None = None,
+    *,
+    live: bool = False,
+) -> tuple[dict[str, Any], bool]:
     """Run static zero-spawn or live kernel Tier 2 OS sandbox availability check."""
     from . import sandbox_runtime
 
@@ -171,12 +204,41 @@ def _collect_sandbox_runtime_check(*, live: bool = False) -> dict[str, Any]:
     else:
         probe = _probe_sandbox_runtime_static()
         probe_mode = "static"
-    return {
+    required_by_policy = _config_mandates_tier2_sandbox(cfg)
+    has_error = (not probe.available) and required_by_policy
+    row_status = "ok" if probe.available else ("error" if has_error else "warn")
+    row: dict[str, Any] = {
         "name": "sandbox_runtime",
-        "status": "ok" if probe.available else "warn",
+        "status": row_status,
         "probe_mode": probe_mode,
+        "required_by_policy": required_by_policy,
         **probe.to_dict(),
     }
+    if sys.platform.startswith("linux"):
+        aa_val = _read_small_proc_sysctl(Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"))
+        if aa_val is not None:
+            row["apparmor_restrict_unprivileged_userns"] = aa_val == "1"
+    return row, has_error
+
+
+def _check_private_dir_custody(path: Path, label: str) -> str | None:
+    """Verify an existing directory is not a symlink and has safe private ownership/permissions."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        return f"{label}: {exc}"
+    if stat.S_ISLNK(st.st_mode):
+        return f"{label}: directory must not be a symlink ({path})"
+    if not stat.S_ISDIR(st.st_mode):
+        return f"{label}: expected directory ({path})"
+    if sys.platform != "win32":
+        if st.st_uid != os.geteuid():
+            return f"{label}: directory not owned by current user ({path})"
+        if (st.st_mode & 0o077) != 0:
+            return f"{label}: directory permissions must be 0700 ({path})"
+    return None
 
 
 def _collect_gateway_pools_check(
@@ -189,11 +251,28 @@ def _collect_gateway_pools_check(
     configured_ids: set[str] = set()
     configured_meta: dict[str, dict[str, Any]] = {}
     valid_profiles: dict[str, gateway_config.GatewayProfile] = {}
+    pool_errors: list[str] = []
+    pool_warnings: list[str] = []
 
     if cfg is not None:
+        sys_gws = (
+            gateway_config._read_system_policy_gateways()
+            if cfg.security_posture == "hardened"
+            else None
+        )
         for gw_id, raw_gw in sorted(cfg.network.gateways.items()):
+            gw_from_sys = (
+                bool(isinstance(sys_gws, dict) and sys_gws.get(gw_id) == raw_gw)
+                if sys_gws is not None
+                else None
+            )
             try:
-                prof = gateway_config.parse_gateway_profile(gw_id, raw_gw, posture=cfg.security_posture)
+                prof = gateway_config.parse_gateway_profile(
+                    gw_id,
+                    raw_gw,
+                    posture=cfg.security_posture,
+                    from_system_policy=gw_from_sys,
+                )
             except gateway_config.GatewayConfigError:
                 continue
             valid_profiles[prof.id] = prof
@@ -212,14 +291,18 @@ def _collect_gateway_pools_check(
                 for alias, target in cfg.network.gateway_aliases.items()
                 if isinstance(alias, str) and isinstance(target, str) and target in valid_profiles
             }
+            for prof in valid_profiles.values():
+                for prof_alias in prof.aliases:
+                    aliases.setdefault(prof_alias, prof.id)
             try:
                 chains = gateway_config.load_gateway_chains_from_config(
                     cfg,
                     profiles=valid_profiles,
                     aliases=aliases,
-                    require_hop_targets=False,
+                    require_hop_targets=True,
                 )
-            except gateway_config.GatewayConfigError:
+            except gateway_config.GatewayConfigError as exc:
+                pool_errors.append(f"chains: {exc}")
                 chains = {}
             for chain_id, chain_cfg in sorted(chains.items()):
                 try:
@@ -227,9 +310,10 @@ def _collect_gateway_pools_check(
                         chain_cfg,
                         valid_profiles,
                         aliases,
-                        min_custody_tier=None,
+                        min_custody_tier=cfg.security_min_custody_tier,
                     )
-                except gateway_config.GatewayConfigError:
+                except (gateway_config.GatewayConfigError, gateway_chain.GatewayChainError) as exc:
+                    pool_errors.append(f"chain {chain_id}: {exc}")
                     continue
                 if gateway_pool.is_shared_pool_hops(hops):
                     configured_ids.add(chain_id)
@@ -241,28 +325,42 @@ def _collect_gateway_pools_check(
                     }
 
     discovered_ids: set[str] = set()
-    if _is_real_dir(csk_home):
-        for rel_parts, suffix in (
-            (("state", "gateway-pools"), ".json"),
-            (("run", "gateway-pools"), ".sock"),
-        ):
-            parent = csk_home / rel_parts[0]
-            target_dir = parent / rel_parts[1]
-            if not (_is_real_dir(parent) and _is_real_dir(target_dir)):
-                continue
-            try:
-                entries = sorted(target_dir.iterdir(), key=lambda p: p.name)
-            except OSError:
-                continue
-            for entry in entries:
-                if entry.name.endswith(suffix):
-                    candidate = entry.name[: -len(suffix)]
-                    if identifiers.is_valid_identifier(candidate):
-                        discovered_ids.add(candidate)
+    if os.path.lexists(csk_home):
+        if not _is_real_dir(csk_home):
+            pool_errors.append(f"csk_home: must be a real directory ({csk_home})")
+        else:
+            for rel_parts, suffix in (
+                (("state", "gateway-pools"), ".json"),
+                (("run", "gateway-pools"), ".sock"),
+            ):
+                parent = csk_home / rel_parts[0]
+                target_dir = parent / rel_parts[1]
+                if os.path.lexists(parent) and not _is_real_dir(parent):
+                    pool_errors.append(f"{rel_parts[0]}: must be a real directory ({parent})")
+                    continue
+                custody_err = _check_private_dir_custody(target_dir, "/".join(rel_parts))
+                if custody_err is not None:
+                    pool_errors.append(custody_err)
+                    continue
+                if not _is_real_dir(target_dir):
+                    continue
+                try:
+                    entries = sorted(target_dir.iterdir(), key=lambda p: p.name)
+                except OSError as exc:
+                    pool_errors.append(f"{'/'.join(rel_parts)}: {exc}")
+                    continue
+                for entry in entries:
+                    if entry.is_symlink():
+                        pool_errors.append(
+                            f"{'/'.join(rel_parts)}/{entry.name}: pool state entry must not be a symlink"
+                        )
+                        continue
+                    if entry.name.endswith(suffix):
+                        candidate = entry.name[: -len(suffix)]
+                        if identifiers.is_valid_identifier(candidate):
+                            discovered_ids.add(candidate)
 
     pool_rows: list[dict[str, Any]] = []
-    pool_errors: list[str] = []
-    pool_warnings: list[str] = []
 
     for pool_id in sorted(configured_ids | discovered_ids):
         meta = configured_meta.get(pool_id, {})
@@ -305,12 +403,15 @@ def _collect_gateway_pools_check(
         hops_raw = raw_status.get("hops") or meta.get("hops") or []
         hop_ids = [str(item) for item in hops_raw] if isinstance(hops_raw, list) else []
 
-        if revoked:
+        policy_err = raw_status.get("error")
+        if isinstance(policy_err, str) and policy_err:
+            pool_errors.append(f"{pool_id}: {policy_err}")
+        elif revoked:
             pool_warnings.append(f"{pool_id}: revoked")
         elif stale:
             pool_warnings.append(f"{pool_id}: stale pool state")
 
-        pool_rows.append({
+        row_doc: dict[str, Any] = {
             "pool_id": pool_id,
             "configured": pool_id in configured_ids,
             "running": running,
@@ -321,7 +422,12 @@ def _collect_gateway_pools_check(
             "chain_digest_sha256": chain_digest,
             "custody_tier": str(custody_tier),
             "hops": hop_ids,
-        })
+        }
+        if isinstance(policy_err, str) and policy_err:
+            row_doc["error"] = policy_err
+            if isinstance(raw_status.get("reason_code"), str):
+                row_doc["reason_code"] = raw_status["reason_code"]
+        pool_rows.append(row_doc)
 
     running_pids = [row["pid"] for row in pool_rows if row["running"] and isinstance(row["pid"], int)]
     running_count = sum(1 for row in pool_rows if row["running"])
@@ -359,17 +465,30 @@ def _collect_profile_slots_check(csk_home: Path) -> tuple[dict[str, Any], bool]:
 
     env_dir = csk_home / "environments"
     slots_dir = profile_slots.slots_root(csk_home)
+    slot_own_dir = profile_slots.slot_ownership_root(csk_home)
     try:
-        if not os.path.lexists(csk_home):
+        if os.path.lexists(csk_home):
+            if stat.S_ISLNK(csk_home.lstat().st_mode):
+                raise profile_slots.ProfileSlotError(
+                    "slot_store_untrusted",
+                    f"manager home must not be a symlink: {csk_home}",
+                )
+            if os.path.lexists(env_dir) and stat.S_ISLNK(env_dir.lstat().st_mode):
+                raise profile_slots.ProfileSlotError(
+                    "slot_store_untrusted",
+                    f"environments directory must not be a symlink: {env_dir}",
+                )
+            if os.path.lexists(slot_own_dir) and stat.S_ISLNK(slot_own_dir.lstat().st_mode):
+                raise profile_slots.ProfileSlotError(
+                    "slot_store_untrusted",
+                    f"slot-ownership directory must not be a symlink: {slot_own_dir}",
+                )
+        if not os.path.lexists(csk_home) or not os.path.lexists(env_dir) or not os.path.lexists(slots_dir):
             slots: list[profile_slots.SlotInfo] = []
-        elif stat.S_ISLNK(csk_home.lstat().st_mode):
-            slots = []
-        elif not os.path.lexists(env_dir):
-            slots = []
-        elif not stat.S_ISLNK(env_dir.lstat().st_mode) and not os.path.lexists(slots_dir):
-            slots = []
+            orphans: list[Path] = []
         else:
             slots = profile_slots.list_slots(csk_home)
+            orphans = profile_slots.iter_orphan_slot_dirs(csk_home)
     except (profile_slots.ProfileSlotError, OSError, ValueError) as exc:
         return (
             {
@@ -390,6 +509,26 @@ def _collect_profile_slots_check(csk_home: Path) -> tuple[dict[str, Any], bool]:
     auth_mode_counts: dict[str, int] = {}
     for item in slots:
         auth_mode_counts[item.slot_auth_mode] = auth_mode_counts.get(item.slot_auth_mode, 0) + 1
+
+    if orphans:
+        orphan_refs = [
+            f"{p.parent.name}@{p.name}" if p.parent != slots_dir else p.name
+            for p in orphans
+        ]
+        return (
+            {
+                "name": "profile_slots",
+                "status": "error",
+                "total_count": len(slots),
+                "leased_count": leased_count,
+                "idle_ephemeral_count": idle_ephemeral_count,
+                "auth_modes": dict(sorted(auth_mode_counts.items())),
+                "slots": [item.to_dict() for item in slots],
+                "orphan_slots": orphan_refs,
+                "detail": f"slot_metadata_missing: orphan slot directories without slot.json ({', '.join(orphan_refs)})",
+            },
+            True,
+        )
 
     return (
         {
@@ -547,30 +686,42 @@ def collect_doctor_report(
     })
 
     # 6. Installed profiles (read-only)
-    if os.name == "posix" and (csk_home / "environments" / "profiles").is_dir():
-        from . import agent_profiles
-        try:
-            profile_rows = agent_profiles._profile_status_rows(csk_home, None)
-        except (ValueError, OSError, config.ConfigError) as exc:
-            exc_exit, _ = classify_exception(exc)
-            if exc_exit == EXIT_DRIFT:
-                has_drift = True
-                prof_status = "drift"
+    if os.name == "posix":
+        env_dir = csk_home / "environments"
+        profiles_dir = env_dir / "profiles"
+        if (os.path.lexists(env_dir) and not _is_real_dir(env_dir)) or (
+            os.path.lexists(profiles_dir) and not _is_real_dir(profiles_dir)
+        ):
+            has_policy_error = True
+            checks.append({
+                "name": "profiles",
+                "status": "error",
+                "detail": "environment_store_untrusted: environments/profiles must be a real directory, not a symlink",
+            })
+        elif _is_real_dir(profiles_dir):
+            from . import agent_profiles
+            try:
+                profile_rows = agent_profiles._profile_status_rows(csk_home, None)
+            except (ValueError, OSError, config.ConfigError) as exc:
+                exc_exit, _ = classify_exception(exc)
+                if exc_exit == EXIT_DRIFT:
+                    has_drift = True
+                    prof_status = "drift"
+                else:
+                    has_policy_error = True
+                    prof_status = "error"
+                checks.append({
+                    "name": "profiles",
+                    "status": prof_status,
+                    "detail": str(exc),
+                })
             else:
-                has_policy_error = True
-                prof_status = "error"
-            checks.append({
-                "name": "profiles",
-                "status": prof_status,
-                "detail": str(exc),
-            })
-        else:
-            checks.append({
-                "name": "profiles",
-                "status": "ok",
-                "count": len(profile_rows),
-                "profiles": [{"name": row["name"], "pin": row["pin"], "current": row["current"]} for row in profile_rows],
-            })
+                checks.append({
+                    "name": "profiles",
+                    "status": "ok",
+                    "count": len(profile_rows),
+                    "profiles": [{"name": row["name"], "pin": row["pin"], "current": row["current"]} for row in profile_rows],
+                })
 
     # 7. Registered projects & build-ssh scopes (when --all or configured)
     if cfg is not None and (include_all or cfg.projects):
@@ -614,19 +765,35 @@ def collect_doctor_report(
     if cfg is not None and (
         include_all
         or cfg.network.gateways
+        or cfg.network.chains
         or cfg.network.gateway is not None
         or cfg.network.route in {"gateway", "proxy"}
     ):
-        from . import gateway_config, gateway_keychain
+        from . import gateway_chain, gateway_config, gateway_keychain
 
         store = gateway_keychain.GatewayCredentialStore(csk_home, posture=cfg.security_posture)
         gw_rows: list[dict[str, Any]] = []
         gw_errors: list[str] = []
         gw_warnings: list[str] = []
 
+        sys_gws_gw = (
+            gateway_config._read_system_policy_gateways()
+            if cfg.security_posture == "hardened"
+            else None
+        )
         for gw_id, raw_gw in sorted(cfg.network.gateways.items()):
+            gw_from_sys = (
+                bool(isinstance(sys_gws_gw, dict) and sys_gws_gw.get(gw_id) == raw_gw)
+                if sys_gws_gw is not None
+                else None
+            )
             try:
-                prof = gateway_config.parse_gateway_profile(gw_id, raw_gw, posture=cfg.security_posture)
+                prof = gateway_config.parse_gateway_profile(
+                    gw_id,
+                    raw_gw,
+                    posture=cfg.security_posture,
+                    from_system_policy=gw_from_sys,
+                )
             except gateway_config.GatewayConfigError as exc:
                 gw_errors.append(f"{gw_id}: {exc}")
                 gw_rows.append({
@@ -659,13 +826,28 @@ def collect_doctor_report(
 
         if not gw_errors:
             try:
-                gateway_config.validate_gateway_layer(
+                parsed_gws, parsed_aliases = gateway_config.validate_gateway_layer(
                     cfg.network.gateways,
                     cfg.network.gateway_aliases,
                     posture=cfg.security_posture,
+                    system_gateways=sys_gws_gw,
                 )
+                if cfg.network.chains:
+                    validated_chains = gateway_config.load_gateway_chains_from_config(
+                        cfg,
+                        profiles=parsed_gws,
+                        aliases=parsed_aliases,
+                        require_hop_targets=True,
+                    )
+                    for chain_cfg in validated_chains.values():
+                        gateway_chain.validate_gateway_chain(
+                            chain_cfg,
+                            parsed_gws,
+                            parsed_aliases,
+                            min_custody_tier=cfg.security_min_custody_tier,
+                        )
                 gateway_config.resolve_network_route(cfg)
-            except gateway_config.GatewayConfigError as exc:
+            except (gateway_config.GatewayConfigError, gateway_chain.GatewayChainError) as exc:
                 gw_errors.append(str(exc))
 
         if gw_errors:
@@ -741,8 +923,14 @@ def collect_doctor_report(
         has_policy_error = True
     checks.append(custody_check)
 
-    # 12. Tier 2 OS sandbox runtime availability check (static zero-spawn by default; live kernel probe with --all)
-    checks.append(_collect_sandbox_runtime_check(live=bool(include_all or probe_sandbox)))
+    # 12. Tier 2 OS sandbox runtime availability check (static zero-spawn by default; live kernel probe with --all or --probe-sandbox)
+    sandbox_check, sandbox_err = _collect_sandbox_runtime_check(
+        cfg,
+        live=bool(include_all or probe_sandbox),
+    )
+    if sandbox_err:
+        has_policy_error = True
+    checks.append(sandbox_check)
 
     # 13. Configured/running shared_pool gateway sidecars (read-only, never starts pools)
     pools_check, pools_err = _collect_gateway_pools_check(cfg, csk_home)

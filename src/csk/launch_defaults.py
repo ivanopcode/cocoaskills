@@ -761,12 +761,22 @@ def _parse_scoped_map(
     if not isinstance(raw, dict):
         raise LaunchDefaultsError("defaults_config_invalid", f"'{section_name}' must be an object")
     parsed: dict[str, dict[str, LaunchDefaultsEntry]] = {}
+    seen_folded: dict[str, str] = {}
     for scope_key, harness_map in raw.items():
         if not isinstance(scope_key, str) or not identifiers.is_valid_identifier(scope_key):
             raise LaunchDefaultsError(
                 "defaults_config_invalid",
                 f"invalid scope identifier {scope_key!r} in '{section_name}'",
             )
+        if section_name == "profiles":
+            folded = scope_key.casefold()
+            prev = seen_folded.get(folded)
+            if prev is not None and prev != scope_key:
+                raise LaunchDefaultsError(
+                    "defaults_config_invalid",
+                    f"case-colliding profile scopes {prev!r} and {scope_key!r} in '{section_name}'",
+                )
+            seen_folded[folded] = scope_key
         if not isinstance(harness_map, dict):
             raise LaunchDefaultsError(
                 "defaults_config_invalid",
@@ -933,6 +943,22 @@ def _merge_entries(layers: Sequence[LaunchDefaultsEntry | None]) -> ResolvedLaun
     )
 
 
+def _lookup_profile_bucket(
+    profiles: Mapping[str, dict[str, LaunchDefaultsEntry]],
+    profile: str | None,
+) -> dict[str, LaunchDefaultsEntry]:
+    if not profile:
+        return {}
+    root = profile.split("@", 1)[0]
+    if root in profiles:
+        return profiles[root]
+    folded = root.casefold()
+    for key, val in profiles.items():
+        if key.casefold() == folded:
+            return val
+    return {}
+
+
 def resolve_launch_defaults(
     csk_home: Path,
     harness_id: str,
@@ -971,7 +997,7 @@ def resolve_launch_defaults(
         return ResolvedLaunchDefaults(applied=False)
     store = load_launch_defaults(csk_home)
     default_layer = store.defaults.get(canonical)
-    profile_layer = store.profiles.get(profile, {}).get(canonical) if profile else None
+    profile_layer = _lookup_profile_bucket(store.profiles, profile).get(canonical) if profile else None
     project_layer = store.projects.get(project_id, {}).get(canonical) if project_id else None
     return _merge_entries((default_layer, profile_layer, project_layer))
 
@@ -980,17 +1006,19 @@ def enforce_launch_defaults_policy(
     resolved: ResolvedLaunchDefaults,
     *,
     permissions_locked_native: bool = False,
+    permission_floor: str | None = None,
     allow_destructive_bypass_locked_false: bool = False,
 ) -> ResolvedLaunchDefaults:
     """Verify resolved launch defaults do not widen System Policy floors."""
     if not resolved.applied:
         return resolved
-    if permissions_locked_native and resolved.permissions == "bypass":
+    eff_floor = "native" if permissions_locked_native else permission_floor
+    if eff_floor in {"native", "sandboxed_bypass"} and resolved.permissions == "bypass":
         raise LaunchDefaultsError(
             "policy_widening_forbidden",
-            "launch defaults request bypass/yolo permissions while system policy locks permissions to native",
+            f"launch defaults request bypass/yolo permissions while system policy enforces {eff_floor!r}",
         )
-    if (allow_destructive_bypass_locked_false or permissions_locked_native) and resolved.allow_destructive_bypass:
+    if (allow_destructive_bypass_locked_false or eff_floor in {"native", "sandboxed_bypass"}) and resolved.allow_destructive_bypass:
         raise LaunchDefaultsError(
             "policy_widening_forbidden",
             "launch defaults request allow_destructive_bypass while forbidden by system policy",
@@ -1014,13 +1042,15 @@ def _mutate_entry(
     if profile is not None:
         if not identifiers.is_valid_identifier(profile):
             raise LaunchDefaultsError("defaults_config_invalid", f"invalid profile identifier {profile!r}")
-        bucket = profiles.setdefault(profile, {})
+        folded = profile.casefold()
+        existing_key = next((k for k in profiles if k.casefold() == folded), profile)
+        bucket = profiles.setdefault(existing_key, {})
         current = bucket.get(canonical_harness, LaunchDefaultsEntry())
         updated = updater(current)
         if updated.is_empty():
             bucket.pop(canonical_harness, None)
             if not bucket:
-                profiles.pop(profile, None)
+                profiles.pop(existing_key, None)
         else:
             bucket[canonical_harness] = updated
     elif project_id is not None:
@@ -1097,10 +1127,13 @@ def unset_default_env(
 
     def _update(entry: LaunchDefaultsEntry) -> LaunchDefaultsEntry:
         nonlocal removed
-        if env_key not in entry.env:
+        target_upper = env_key.upper()
+        matched_keys = [k for k in entry.env if k.upper() == target_upper]
+        if not matched_keys:
             return entry
         removed = True
-        new_env = {k: v for k, v in entry.env.items() if k != env_key}
+        matched_set = set(matched_keys)
+        new_env = {k: v for k, v in entry.env.items() if k not in matched_set}
         return LaunchDefaultsEntry(
             model=entry.model,
             effort=entry.effort,

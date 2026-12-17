@@ -359,7 +359,7 @@ def test_pull_request_lane_is_event_separated_and_bounded() -> None:
                      "tests/test_ignore_mode_concurrency.py", "tests/test_mcp_status.py"]
     assert all("--ignore=" + file in ordinary for file in command_files)
     # The largest measured core files run complete in their own partition so
-    # the Windows core wall time stays well inside the same 45-minute budget.
+    # the Windows core wall time stays well inside the same 60-minute budget.
     heavy_files = ["tests/test_canonical_urls.py", "tests/test_external_acquisition_pass.py",
                    "tests/test_install.py", "tests/test_review_attacks.py",
                    "tests/test_review_transport.py", "tests/test_runtime_tree_writes.py",
@@ -368,8 +368,8 @@ def test_pull_request_lane_is_event_separated_and_bounded() -> None:
     assert "-n 4 --dist=loadfile" in ordinary
     assert '${{ runner.temp }}/csk-ordinary' in ordinary
     assert '${{ runner.temp }}/csk-pytest-cache' in ordinary
-    # Pin the 45-minute ordinary budget chosen from measured Windows p95.
-    assert "timeout-minutes: 45" in ordinary
+    # Pin the 60-minute ordinary budget chosen from measured macOS and Windows runs.
+    assert "timeout-minutes: 60" in ordinary
 
     # All mandatory matrix partitions are complementary: core omits exactly
     # the complete files which their dedicated partitions run unfiltered.

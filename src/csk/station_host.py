@@ -280,18 +280,71 @@ class Host:
 
 
 def serve(path: Path, ready: Any) -> None:
+    from . import agent_config, agent_run, config
     from .agent_env import home_lease, managed_home, resolve_environment
     from .locking import ManagerHomeLock
+    from .station_runtime import (
+        _resolve_station_profile_and_slot,
+        _station_requires_tier2_sandbox,
+        resolve_station_project_id,
+    )
     rec = load(path)
     home = path.parent.parent
-    env_id, profile = rec["agent"]["env_id"], rec["profile"]
+    env_id = rec["agent"]["env_id"]
+    cfg_file = config.config_path()
+    machine_cfg = config.load_config(
+        cfg_file if cfg_file.parent == home else home / "config.json",
+        quiet=True,
+    )
+    station_project_id = resolve_station_project_id(home, rec, machine_cfg=machine_cfg)
+    resolved_prof, slot_tag = _resolve_station_profile_and_slot(
+        rec,
+        machine_cfg=machine_cfg,
+        project_id=station_project_id,
+        env_id=env_id,
+    )
+    profile = resolved_prof or rec["profile"]
+    root_profile = agent_config.root_profile_name(profile) if isinstance(profile, str) else None
+    prepare_tier2 = _station_requires_tier2_sandbox(
+        machine_cfg,
+        root_profile=root_profile,
+        project_id=station_project_id,
+    )
+    if prepare_tier2 and (rec.get("kind") == "gui" or rec.get("runtime") != "headless-resume"):
+        raise StationError("containment_unavailable")
     with exclusive(path):
         verified_project(path, rec)
-        with ManagerHomeLock(home) as manager_lock:
-            fresh_home = not os.path.lexists(managed_home(home, env_id, profile))
-            resolve_environment(home, env_id, profile, repair=True, locked=manager_lock)
-        with home_lease(home, env_id, profile) as fd:
-            fragment = resolve_environment(home, env_id, profile, repair=False)
+        with contextlib.ExitStack() as lease_stack:
+            with ManagerHomeLock(home) as manager_lock:
+                fresh_home = not os.path.lexists(managed_home(home, env_id, profile, slot_tag=slot_tag))
+                resolve_environment(
+                    home,
+                    env_id,
+                    profile,
+                    repair=True,
+                    locked=manager_lock,
+                    slot_tag=slot_tag,
+                    tier2_sandbox=prepare_tier2,
+                )
+                fd = lease_stack.enter_context(
+                    home_lease(
+                        home,
+                        env_id,
+                        profile,
+                        slot_tag=slot_tag,
+                        tier2_sandbox=prepare_tier2,
+                        locked=manager_lock,
+                    )
+                )
+                fragment = resolve_environment(
+                    home,
+                    env_id,
+                    profile,
+                    repair=False,
+                    locked=manager_lock,
+                    slot_tag=slot_tag,
+                    tier2_sandbox=prepare_tier2,
+                )
             pin = fragment["profile"]["lock_sha256"]
             with database(path) as db:
                 if state(db, "session") and rec["context_mode"] == "continue":
@@ -303,7 +356,14 @@ def serve(path: Path, ready: Any) -> None:
             gw_lease = StationGatewayLease.acquire(home, rec, holder_pid=os.getpid())
             try:
                 runner = (
-                    make_runtime(rec, fragment, path, fd, gateway_session=gw_lease.session)
+                    make_runtime(
+                        rec,
+                        fragment,
+                        path,
+                        fd,
+                        gateway_session=gw_lease.session,
+                        expected_chain_digest=gw_lease.chain_digest_sha256,
+                    )
                     if gw_lease is not None
                     else make_runtime(rec, fragment, path, fd)
                 )
@@ -322,7 +382,7 @@ def serve(path: Path, ready: Any) -> None:
                 started = False
                 try:
                     if persistent:
-                        station_reservation(home, fragment, rec["id"], reserve=True)
+                        station_reservation(home, fragment, rec["id"], reserve=True, slot_tag=slot_tag)
                         reserved = True
                     with database(path) as db:
                         put(db, "active", str(os.getpid()))
@@ -339,7 +399,7 @@ def serve(path: Path, ready: Any) -> None:
                     except Exception:
                         ended = False
                     if ended and reserved:
-                        station_reservation(home, fragment, rec["id"], reserve=False)
+                        station_reservation(home, fragment, rec["id"], reserve=False, slot_tag=slot_tag)
                     with database(path) as db:
                         if ended:
                             put(db, "active", "")
@@ -348,7 +408,7 @@ def serve(path: Path, ready: Any) -> None:
                         log(db, "start_aborted", "terminated" if ended else "unknown")
                     raise
                 if persistent:
-                    station_reservation(home, fragment, rec["id"], reserve=False)
+                    station_reservation(home, fragment, rec["id"], reserve=False, slot_tag=slot_tag)
                 with database(path) as db:
                     put(db, "active", "")
                     log(db, "stopped")

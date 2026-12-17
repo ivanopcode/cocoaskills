@@ -149,8 +149,9 @@ def store_plan(root: Path, env: str, profile: str | None, *, repair: bool, dry: 
 
 
 def recover_store(root: Path, env: str, profile: str | None, lock: ManagerHomeLock) -> None:
-    from .agent_env import ensure_profile_idle
+    from .agent_env import _assert_home_lock, ensure_profile_idle
     from .agent_profiles import _load_config
+    _assert_home_lock(root, lock)
     cfg = _load_config(root)
     selected = profile or cfg.environments.get("scoped_current", {}).get(env) or cfg.environments.get("current_profile")
     pending = store_plan(root, env, selected, repair=True)
@@ -161,7 +162,7 @@ def recover_store(root: Path, env: str, profile: str | None, lock: ManagerHomeLo
     for path in (root / "environments/profiles").glob("*.json"):
         registration = record(path)
         if any(r["digest"] == p.expected for r in registration["entries"] for p in pending):
-            ensure_profile_idle(root, registration["name"])
+            ensure_profile_idle(root, registration["name"], locked=lock)
     engine = TransactionEngine(root)
     engine.require_recovered(lock)
     targets = tuple(MutableTarget("agent-store", p.expected, p.target, p.capture,

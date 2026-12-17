@@ -24,8 +24,12 @@ PERMISSION_RANK: dict[str, int] = {
     "prompt": 2,
 }
 _PER_PROFILE_PERMISSION_LOCK_RE = re.compile(
-    r"^environments\.permissions\.([a-z0-9][a-z0-9._-]{0,63})$"
+    r"^environments\.permissions\.([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?)$"
 )
+_PER_PROFILE_SANDBOX_LOCK_RE = re.compile(
+    r"^environments\.sandbox\.([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?)$"
+)
+_SANDBOX_ENTRY_FIELDS = frozenset({"enabled", "workspace_isolation", "allow_destructive_bypass_in_sandbox"})
 _CUSTODY_TIER_ORDER: dict[str, int] = {
     "tier1_same_uid_scripting": 1,
     "tier2_app_bound_keychain": 2,
@@ -105,11 +109,115 @@ def system_locks() -> set[str]:
     return set(locked)
 
 
+def _lookup_profile_ci(mapping: Mapping[str, Any], profile: str) -> tuple[str, Any] | None:
+    """Look up ``profile`` in ``mapping`` preferring exact match, then case-insensitive match."""
+    if profile in mapping:
+        return profile, mapping[profile]
+    folded = profile.casefold()
+    for key, val in mapping.items():
+        if isinstance(key, str) and key.casefold() == folded:
+            return key, val
+    return None
+
+
+def lookup_profile_map(mapping: Any, profile: str | None) -> Any:
+    """Look up ``profile`` case-insensitively inside a profile-keyed mapping, or return None."""
+    if not isinstance(mapping, Mapping) or not profile:
+        return None
+    matched = _lookup_profile_ci(mapping, root_profile_name(profile))
+    return matched[1] if matched is not None else None
+
+
+def _reject_case_colliding_keys(
+    mapping: Any,
+    *,
+    context: str,
+    code: str = "environment_config_invalid",
+) -> None:
+    """Reject profile-keyed maps containing distinct keys that collide under ``casefold()``."""
+    if not isinstance(mapping, Mapping):
+        return
+    seen: dict[str, str] = {}
+    for key in mapping:
+        if not isinstance(key, str):
+            continue
+        folded = key.casefold()
+        prev = seen.get(folded)
+        if prev is not None and prev != key:
+            raise config.ConfigError(
+                f"{code}: {context} has case-colliding profile keys {prev!r} and {key!r}"
+            )
+        seen[folded] = key
+
+
+def _per_profile_locks(
+    locks: set[str],
+    pattern: re.Pattern[str],
+    prefix: str,
+) -> dict[str, str]:
+    """Return ``{casefolded_profile: canonical_lock_profile}`` for per-profile locks."""
+    from .identifiers import is_valid_identifier
+
+    out: dict[str, str] = {}
+    for key in sorted(locks):
+        if not key.startswith(prefix):
+            continue
+        if "\n" in key or "\r" in key:
+            raise config.ConfigError(f"system_config_invalid: locked entry contains control characters: {key!r}")
+        match = pattern.fullmatch(key)
+        if match is not None:
+            prof_name = match.group(1)
+            if len(prof_name) <= 128 and is_valid_identifier(prof_name):
+                folded = prof_name.casefold()
+                prev = out.get(folded)
+                if prev is not None and prev != prof_name:
+                    raise config.ConfigError(
+                        f"system_config_invalid: locked has case-colliding entries {prefix}{prev} and {prefix}{prof_name}"
+                    )
+                out[folded] = prof_name
+    return out
+
+
+def profile_sandbox_floor(
+    profile: str | None = None,
+) -> tuple[bool, str, bool] | None:
+    """Return ``(enabled, workspace_isolation, is_locked)`` from System Policy for ``profile``, or None.
+
+    Applies to both locked and unlocked ``environments.sandbox.<root>`` entries so
+    project-level ``projects.<id>.sandbox`` and CLI ``--workspace-isolation`` cannot
+    weaken a System Policy sandbox floor at launch time.
+    """
+    if not profile:
+        return None
+    raw = _read_system_config_raw()
+    if raw is None:
+        return None
+    locked_raw = raw.get("locked", [])
+    if not isinstance(locked_raw, list) or not all(isinstance(item, str) for item in locked_raw):
+        raise config.ConfigError("system_config_invalid")
+    locks = set(locked_raw)
+    sys_envs = raw.get("environments", {})
+    sys_sb = sys_envs.get("sandbox", {}) if isinstance(sys_envs, dict) else {}
+    if not isinstance(sys_sb, dict):
+        return None
+    _reject_case_colliding_keys(sys_sb, context="system environments.sandbox", code="system_config_invalid")
+    root = root_profile_name(profile)
+    matched = _lookup_profile_ci(sys_sb, root)
+    if matched is None or not isinstance(matched[1], dict):
+        return None
+    sys_key, sys_entry = matched
+    per_prof_locks = _per_profile_locks(locks, _PER_PROFILE_SANDBOX_LOCK_RE, "environments.sandbox.")
+    is_locked = ("environments.sandbox" in locks) or (sys_key.casefold() in per_prof_locks)
+    enabled = bool(sys_entry.get("enabled", False))
+    ws_iso = str(sys_entry.get("workspace_isolation", "ro_git_hooks"))
+    return enabled, ws_iso, is_locked
+
+
 def profile_permission_floor(
     profile: str | None = None,
     effective_cfg: config.GlobalConfig | None = None,
 ) -> str | None:
-    """Return the locked minimum permission mode for ``profile`` (and all its slots), or None."""
+    """Return the minimum permission mode enforced by System Policy for ``profile`` (and all its slots), or None."""
     del effective_cfg
     raw = _read_system_config_raw()
     if raw is None:
@@ -121,21 +229,49 @@ def profile_permission_floor(
     sys_schema = raw.get("schema_version", 1)
     sys_envs = raw.get("environments", {})
     sys_perms = sys_envs.get("permissions", {}) if isinstance(sys_envs, dict) else {}
+    if isinstance(sys_perms, dict):
+        _reject_case_colliding_keys(sys_perms, context="system environments.permissions", code="system_config_invalid")
     root = root_profile_name(profile) if profile is not None else None
+    matched = _lookup_profile_ci(sys_perms, root) if (root is not None and isinstance(sys_perms, dict)) else None
 
     floor: str | None = None
     if "environments.permissions" in locks:
-        if root is not None and isinstance(sys_perms, dict) and root in sys_perms and sys_schema >= 4:
-            floor = str(sys_perms[root])
+        if matched is not None and sys_schema >= 4:
+            floor = str(matched[1])
         else:
             floor = "native"
-    if root is not None and f"environments.permissions.{root}" in locks:
-        if not isinstance(sys_perms, dict) or root not in sys_perms:
-            raise config.ConfigError(f"system_environment_lock_missing_value: environments.permissions.{root}")
-        prof_floor = str(sys_perms[root])
-        if floor is None or permission_rank(prof_floor) > permission_rank(floor):
-            floor = prof_floor
+    if root is not None:
+        per_prof_locks = _per_profile_locks(locks, _PER_PROFILE_PERMISSION_LOCK_RE, "environments.permissions.")
+        locked_prof = per_prof_locks.get(root.casefold())
+        if locked_prof is not None:
+            if not isinstance(sys_perms, dict) or locked_prof not in sys_perms:
+                raise config.ConfigError(f"system_environment_lock_missing_value: environments.permissions.{locked_prof}")
+            prof_floor = str(sys_perms[locked_prof])
+            if floor is None or permission_rank(prof_floor) > permission_rank(floor):
+                floor = prof_floor
+        elif sys_schema >= 4 and matched is not None:
+            prof_floor = str(matched[1])
+            if floor is None or permission_rank(prof_floor) > permission_rank(floor):
+                floor = prof_floor
     return floor
+
+
+def is_profile_permissions_locked(profile: str | None = None) -> bool:
+    """Return True if System Policy locks global or per-profile permissions for ``profile``."""
+    raw = _read_system_config_raw()
+    if raw is None:
+        return False
+    locked_raw = raw.get("locked", [])
+    if not isinstance(locked_raw, list) or not all(isinstance(item, str) for item in locked_raw):
+        raise config.ConfigError("system_config_invalid")
+    locks = set(locked_raw)
+    if "environments.permissions" in locks:
+        return True
+    if profile is None:
+        return False
+    root = root_profile_name(profile)
+    per_prof_locks = _per_profile_locks(locks, _PER_PROFILE_PERMISSION_LOCK_RE, "environments.permissions.")
+    return root.casefold() in per_prof_locks
 
 
 def enforce_profile_permission_lock(
@@ -177,13 +313,31 @@ def is_destructive_bypass_locked_false(
 
 def is_destructive_bypass_in_sandbox_locked_false(
     effective_cfg: config.GlobalConfig | None = None,
+    *,
+    profile: str | None = None,
 ) -> bool:
     """Return True if hardened posture or system policy forbids allow_destructive_bypass_in_sandbox."""
     cfg = config.load_config(quiet=True) if effective_cfg is None else effective_cfg
     if cfg.security_posture == "hardened":
         return True
-    if "permissions.allow_destructive_bypass_in_sandbox" in system_locks():
-        return not cfg.permissions.allow_destructive_bypass_in_sandbox
+    locks = system_locks()
+    if "permissions.allow_destructive_bypass_in_sandbox" in locks:
+        if not cfg.permissions.allow_destructive_bypass_in_sandbox:
+            return True
+    if "environments.sandbox" in locks:
+        if profile is None:
+            return True
+        root_profile = root_profile_name(profile)
+        matched = _lookup_profile_ci(cfg.environments_sandbox, root_profile)
+        if matched is None or matched[1].allow_destructive_bypass_in_sandbox is not True:
+            return True
+    if profile is not None:
+        root_profile = root_profile_name(profile)
+        folded_target = f"environments.sandbox.{root_profile}".casefold()
+        if any(lk.casefold() == folded_target for lk in locks):
+            matched = _lookup_profile_ci(cfg.environments_sandbox, root_profile)
+            if matched is None or matched[1].allow_destructive_bypass_in_sandbox is not True:
+                return True
     return False
 
 
@@ -215,12 +369,16 @@ def plan_knob(name: str, value: Any) -> dict[Path, bytes]:
     _check_config_path_safe(path)
     effective = config.load_config(path, quiet=True)
     locks = system_locks()
-    if "environments." + name in locks:
-        raise config.ConfigError("environment_knob_locked")
     if name == "permissions" and isinstance(value, dict):
         for prof_name, perm_mode in value.items():
             if isinstance(prof_name, str) and isinstance(perm_mode, str):
                 enforce_profile_permission_lock(prof_name, perm_mode)
+    elif name in {"sandbox", "allow_slot_cloning"}:
+        # Monotone narrowing against locked environments.sandbox / environments.sandbox.<p>
+        # and environments.allow_slot_cloning is validated via validate_effective_config() below.
+        pass
+    elif "environments." + name in locks:
+        raise config.ConfigError("environment_knob_locked")
     required = effective.environments.get("require_current_profile")
     if name == "current_profile" and required and value != required:
         raise config.ConfigError("environment_current_profile_required")
@@ -242,6 +400,8 @@ def plan_knob(name: str, value: Any) -> dict[Path, bytes]:
     document["schema_version"] = max(previous, revision)
     document.setdefault("environments", {})[name] = value
     config.parse_config(document, path)
+    from copy import deepcopy as _deepcopy
+    config.validate_effective_config(_deepcopy(document), path, quiet=True)
     changes = {path: (json.dumps(document, sort_keys=True, indent=2) + "\n").encode()}
     if raw is not None and previous == 1:
         backup = path.with_name(path.name + ".schema-1.bak")
@@ -485,42 +645,75 @@ def _canonical_harness_value(raw: Any) -> Any:
         return raw
 
 
+def _validate_sandbox_entry_types(entry: Mapping[str, Any], *, context: str) -> None:
+    """Validate field names and explicit types of a sandbox configuration mapping."""
+    unknown = sorted(set(entry) - _SANDBOX_ENTRY_FIELDS)
+    if unknown:
+        raise config.ConfigError(
+            f"sandbox_config_invalid: {context} has unsupported field(s): {', '.join(repr(k) for k in unknown)}"
+        )
+    if "enabled" in entry and not isinstance(entry["enabled"], bool):
+        raise config.ConfigError(f"sandbox_config_invalid: {context}.enabled must be a boolean")
+    if "allow_destructive_bypass_in_sandbox" in entry and not isinstance(
+        entry["allow_destructive_bypass_in_sandbox"], bool
+    ):
+        raise config.ConfigError(
+            f"sandbox_config_invalid: {context}.allow_destructive_bypass_in_sandbox must be a boolean"
+        )
+    if "workspace_isolation" in entry:
+        iso = entry["workspace_isolation"]
+        if not isinstance(iso, str) or iso not in _WORKSPACE_ISOLATION_RANK:
+            raise config.ConfigError(
+                f"sandbox_config_invalid: {context}.workspace_isolation must be 'ro_git_hooks' or 'clone_or_cow'"
+            )
+
+
 def _check_sandbox_monotone(
     user_sb: Mapping[str, Any],
     sys_sb: Mapping[str, Any],
     *,
     context: str,
+    locked: bool = True,
+    preserve_omitted: bool = False,
 ) -> dict[str, Any]:
-    """Validate that ``user_sb`` does not weaken a locked System sandbox entry and return the stricter merge."""
+    """Validate that ``user_sb`` does not weaken a System sandbox entry and return the stricter merge."""
+    _validate_sandbox_entry_types(user_sb, context=context)
     sys_enabled = bool(sys_sb.get("enabled", False))
-    user_enabled = bool(user_sb.get("enabled", sys_enabled))
+    user_enabled = user_sb["enabled"] if "enabled" in user_sb else sys_enabled
     if sys_enabled and not user_enabled:
         raise config.ConfigError(
-            f"policy_widening_forbidden: {context}.enabled=false weakens locked system sandbox policy"
+            f"policy_widening_forbidden: {context}.enabled=false weakens system sandbox policy"
         )
     sys_iso = str(sys_sb.get("workspace_isolation", "ro_git_hooks"))
     user_iso = str(user_sb.get("workspace_isolation", sys_iso))
-    if _WORKSPACE_ISOLATION_RANK.get(user_iso, 0) < _WORKSPACE_ISOLATION_RANK.get(sys_iso, 0):
+    if _WORKSPACE_ISOLATION_RANK[user_iso] < _WORKSPACE_ISOLATION_RANK[sys_iso]:
         raise config.ConfigError(
-            f"policy_widening_forbidden: {context}.workspace_isolation={user_iso!r} weakens locked "
+            f"policy_widening_forbidden: {context}.workspace_isolation={user_iso!r} weakens "
             f"system workspace_isolation={sys_iso!r}"
         )
     sys_adb = bool(sys_sb.get("allow_destructive_bypass_in_sandbox", False))
-    user_adb = bool(user_sb.get("allow_destructive_bypass_in_sandbox", False))
-    if not sys_adb and user_adb:
+    user_adb = (
+        bool(user_sb["allow_destructive_bypass_in_sandbox"])
+        if "allow_destructive_bypass_in_sandbox" in user_sb
+        else (sys_adb if preserve_omitted else False)
+    )
+    if locked and not sys_adb and user_adb:
         raise config.ConfigError(
             f"policy_widening_forbidden: {context}.allow_destructive_bypass_in_sandbox=true weakens locked system policy"
         )
     eff_iso = (
         user_iso
-        if _WORKSPACE_ISOLATION_RANK.get(user_iso, 0) >= _WORKSPACE_ISOLATION_RANK.get(sys_iso, 0)
+        if _WORKSPACE_ISOLATION_RANK[user_iso] >= _WORKSPACE_ISOLATION_RANK[sys_iso]
         else sys_iso
     )
-    return {
+    merged = {
         "enabled": sys_enabled or user_enabled,
         "workspace_isolation": eff_iso,
         "allow_destructive_bypass_in_sandbox": sys_adb and user_adb,
     }
+    if preserve_omitted:
+        return {k: v for k, v in merged.items() if k in user_sb}
+    return merged
 
 
 def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet: bool) -> dict[str, Any]:
@@ -552,25 +745,92 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
     if not isinstance(requested, dict) or (user.get("schema_version") == 1 and "environments" in user):
         raise config.ConfigError("environment_config_invalid")
     env = dict(requested)
+    # Early check for hardened posture so unlocked system false never masks hardened refusal.
+    if system.get("security_posture") == "hardened" or user.get("security_posture") == "hardened":
+        for src_label, src_doc in (("user", user), ("system", system)):
+            src_perms = src_doc.get("permissions")
+            if isinstance(src_perms, dict) and src_perms.get("allow_destructive_bypass_in_sandbox") is True:
+                raise config.ConfigError(
+                    "destructive_bypass_forbidden_in_hardened: permissions.allow_destructive_bypass_in_sandbox=true "
+                    "is forbidden in hardened posture"
+                )
+            src_envs = src_doc.get("environments")
+            if isinstance(src_envs, dict) and isinstance(src_envs.get("sandbox"), dict):
+                for prof_name, sb_entry in src_envs["sandbox"].items():
+                    if isinstance(sb_entry, dict) and sb_entry.get("allow_destructive_bypass_in_sandbox") is True:
+                        raise config.ConfigError(
+                            f"destructive_bypass_forbidden_in_hardened: environments.sandbox.{prof_name}."
+                            "allow_destructive_bypass_in_sandbox=true is forbidden in hardened posture"
+                        )
+            src_projs = src_doc.get("projects")
+            if isinstance(src_projs, dict):
+                for alias, proj_entry in src_projs.items():
+                    if (
+                        isinstance(proj_entry, dict)
+                        and isinstance(proj_entry.get("sandbox"), dict)
+                        and proj_entry["sandbox"].get("allow_destructive_bypass_in_sandbox") is True
+                    ):
+                        raise config.ConfigError(
+                            f"destructive_bypass_forbidden_in_hardened: projects.{alias}.sandbox."
+                            "allow_destructive_bypass_in_sandbox=true is forbidden in hardened posture"
+                        )
+
+    for map_key, err_code in (
+        ("permissions", "environment_config_invalid"),
+        ("sandbox", "sandbox_config_invalid"),
+        ("isolation", "environment_config_invalid"),
+        ("credential_store", "environment_config_invalid"),
+        ("credential_source", "environment_config_invalid"),
+    ):
+        _reject_case_colliding_keys(nested.get(map_key), context=f"system environments.{map_key}", code="system_config_invalid")
+        _reject_case_colliding_keys(requested.get(map_key), context=f"environments.{map_key}", code=err_code)
+
     per_profile_perm_locks: dict[str, str] = {}
-    for key in locks:
+    per_profile_sandbox_locks: dict[str, str] = {}
+    for key in sorted(locks):
+        if "\n" in key or "\r" in key:
+            raise config.ConfigError("system_config_invalid")
         if key.startswith("environments."):
-            match = _PER_PROFILE_PERMISSION_LOCK_RE.fullmatch(key)
-            if match is not None:
-                prof_name = match.group(1)
+            perm_match = _PER_PROFILE_PERMISSION_LOCK_RE.fullmatch(key)
+            sb_match = _PER_PROFILE_SANDBOX_LOCK_RE.fullmatch(key)
+            if perm_match is not None:
+                prof_name = perm_match.group(1)
                 sys_perms_map = nested.get("permissions")
                 if not isinstance(sys_perms_map, dict) or prof_name not in sys_perms_map:
                     raise config.ConfigError(f"system_environment_lock_missing_value: {key}")
-                per_profile_perm_locks[prof_name] = str(sys_perms_map[prof_name])
+                folded = prof_name.casefold()
+                if folded in per_profile_perm_locks and per_profile_perm_locks[folded] != prof_name:
+                    raise config.ConfigError("system_config_invalid")
+                per_profile_perm_locks[folded] = prof_name
+            elif sb_match is not None:
+                prof_name = sb_match.group(1)
+                sys_sb_map = nested.get("sandbox")
+                if not isinstance(sys_sb_map, dict) or prof_name not in sys_sb_map:
+                    raise config.ConfigError(f"system_environment_lock_missing_value: {key}")
+                folded = prof_name.casefold()
+                if folded in per_profile_sandbox_locks and per_profile_sandbox_locks[folded] != prof_name:
+                    raise config.ConfigError("system_config_invalid")
+                per_profile_sandbox_locks[folded] = prof_name
             elif key.split(".", 1)[1] not in nested:
                 raise config.ConfigError("system_environment_lock_missing_value")
     for key, value in nested.items():
         if "environments." + key in locks:
             if key == "isolation":
-                for profile, modes in value.items():
-                    explicit = requested.get(key, {}).get(profile, {})
-                    if any(explicit.get(e) == "shared" and mode == "isolated" for e, mode in modes.items()):
-                        raise config.ConfigError("environment_isolation_lock_conflict")
+                user_iso_map = requested.get(key, {})
+                if not isinstance(user_iso_map, dict):
+                    raise config.ConfigError("environment_config_invalid")
+                for u_prof, u_modes in user_iso_map.items():
+                    matched_sys = _lookup_profile_ci(value, u_prof)
+                    if matched_sys is not None:
+                        sys_prof, sys_modes = matched_sys
+                        if sys_prof != u_prof:
+                            raise config.ConfigError(
+                                f"policy_widening_forbidden: environments.isolation.{u_prof} collides "
+                                f"case-insensitively with locked system policy key {sys_prof!r}"
+                            )
+                        if isinstance(u_modes, dict) and isinstance(sys_modes, dict):
+                            if any(u_modes.get(e) == "shared" and mode == "isolated" for e, mode in sys_modes.items()):
+                                raise config.ConfigError("environment_isolation_lock_conflict")
                 env[key] = value
             elif key == "permissions":
                 user_permissions = requested.get(key, {})
@@ -579,7 +839,13 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
                 for prof_name, user_mode in user_permissions.items():
                     if not isinstance(user_mode, str) or user_mode not in PERMISSION_RANK:
                         raise config.ConfigError("environment_config_invalid")
-                    floor = str(value.get(prof_name, "native")) if sys_schema >= 4 else "native"
+                    matched_sys = _lookup_profile_ci(value, prof_name)
+                    if matched_sys is not None and matched_sys[0] != prof_name:
+                        raise config.ConfigError(
+                            f"policy_widening_forbidden: environments.permissions.{prof_name} collides "
+                            f"case-insensitively with locked system policy key {matched_sys[0]!r}"
+                        )
+                    floor = str(matched_sys[1]) if (sys_schema >= 4 and matched_sys is not None) else "native"
                     if permission_rank(user_mode) < permission_rank(floor):
                         raise config.ConfigError(
                             f"policy_widening_forbidden: environments.permissions.{prof_name}={user_mode!r} "
@@ -588,7 +854,10 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
                 if sys_schema >= 4:
                     merged_perms = dict(value)
                     for prof_name, user_mode in user_permissions.items():
-                        if prof_name in merged_perms and permission_rank(user_mode) > permission_rank(merged_perms[prof_name]):
+                        if prof_name in merged_perms:
+                            if permission_rank(user_mode) > permission_rank(merged_perms[prof_name]):
+                                merged_perms[prof_name] = user_mode
+                        else:
                             merged_perms[prof_name] = user_mode
                     env[key] = merged_perms
                 else:
@@ -597,81 +866,138 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
                 user_sb_map = requested.get(key, {})
                 if not isinstance(user_sb_map, dict):
                     raise config.ConfigError("sandbox_config_invalid")
-                merged_sb: dict[str, Any] = dict(user_sb_map)
+                merged_sb: dict[str, Any] = {}
+                for u_prof, u_sb in user_sb_map.items():
+                    if not isinstance(u_sb, dict):
+                        raise config.ConfigError("sandbox_config_invalid")
+                    _validate_sandbox_entry_types(u_sb, context=f"environments.sandbox.{u_prof}")
+                    matched_sys = _lookup_profile_ci(value, u_prof)
+                    if matched_sys is not None and matched_sys[0] != u_prof:
+                        raise config.ConfigError(
+                            f"policy_widening_forbidden: environments.sandbox.{u_prof} collides "
+                            f"case-insensitively with locked system policy key {matched_sys[0]!r}"
+                        )
+                    if matched_sys is None:
+                        if u_sb.get("allow_destructive_bypass_in_sandbox") is True:
+                            raise config.ConfigError(
+                                f"policy_widening_forbidden: environments.sandbox.{u_prof}."
+                                "allow_destructive_bypass_in_sandbox=true widens locked environments.sandbox"
+                            )
+                        merged_sb[u_prof] = {
+                            **u_sb,
+                            "allow_destructive_bypass_in_sandbox": False,
+                        }
                 for prof_name, sys_sb in value.items():
                     if prof_name in user_sb_map:
-                        user_sb = user_sb_map[prof_name]
-                        if not isinstance(user_sb, dict):
-                            raise config.ConfigError("sandbox_config_invalid")
                         merged_sb[prof_name] = _check_sandbox_monotone(
-                            user_sb,
+                            user_sb_map[prof_name],
                             sys_sb,
                             context=f"environments.sandbox.{prof_name}",
+                            locked=True,
                         )
                     else:
-                        merged_sb[prof_name] = dict(sys_sb)
+                        merged_sb[prof_name] = {
+                            **sys_sb,
+                            "allow_destructive_bypass_in_sandbox": False,
+                        }
                 env[key] = merged_sb
             elif key == "allow_slot_cloning":
-                if value is False and requested.get(key) is True:
-                    raise config.ConfigError(
-                        "policy_widening_forbidden: environments.allow_slot_cloning is locked to false by system policy"
-                    )
-                env[key] = False if (value is False or requested.get(key) is False) else True
+                if key in requested:
+                    req_val = requested[key]
+                    if not isinstance(req_val, bool):
+                        raise config.ConfigError("environment_config_invalid")
+                    if value is False and req_val is True:
+                        raise config.ConfigError(
+                            "policy_widening_forbidden: environments.allow_slot_cloning is locked to false by system policy"
+                        )
+                    env[key] = False if (value is False or req_val is False) else True
+                else:
+                    env[key] = bool(value)
             elif key == "source_signers":
                 env[key] = {**env.get(key, {}), **value}
             else:
                 env[key] = value
-        elif key == "permissions" and per_profile_perm_locks:
+        elif key == "permissions" and (per_profile_perm_locks or sys_schema >= 4):
             user_permissions = requested.get(key, {})
             if not isinstance(user_permissions, dict):
                 raise config.ConfigError("environment_config_invalid")
-            merged_perms = dict(user_permissions)
-            for prof_name, sys_mode in value.items():
-                if prof_name in per_profile_perm_locks:
-                    if prof_name in user_permissions:
-                        user_mode = user_permissions[prof_name]
-                        if not isinstance(user_mode, str) or user_mode not in PERMISSION_RANK:
-                            raise config.ConfigError("environment_config_invalid")
-                        if permission_rank(user_mode) < permission_rank(sys_mode):
+            merged_perms = dict(value)
+            for prof_name, user_mode in user_permissions.items():
+                if not isinstance(user_mode, str) or user_mode not in PERMISSION_RANK:
+                    raise config.ConfigError("environment_config_invalid")
+                matched_sys = _lookup_profile_ci(value, prof_name)
+                if matched_sys is not None:
+                    sys_key, sys_mode = matched_sys
+                    is_prof_locked = sys_key.casefold() in per_profile_perm_locks
+                    if is_prof_locked and sys_key != prof_name:
+                        raise config.ConfigError(
+                            f"policy_widening_forbidden: environments.permissions.{prof_name} collides "
+                            f"case-insensitively with locked system policy key {sys_key!r}"
+                        )
+                    if is_prof_locked or sys_schema >= 4:
+                        if permission_rank(user_mode) < permission_rank(str(sys_mode)):
                             raise config.ConfigError(
                                 f"policy_widening_forbidden: environments.permissions.{prof_name}={user_mode!r} "
-                                f"widens locked system policy {sys_mode!r}"
+                                f"widens system policy {sys_mode!r}"
                             )
-                        merged_perms[prof_name] = (
+                        merged_perms[sys_key] = (
                             user_mode
-                            if permission_rank(user_mode) >= permission_rank(sys_mode)
-                            else sys_mode
+                            if permission_rank(user_mode) >= permission_rank(str(sys_mode))
+                            else str(sys_mode)
                         )
                     else:
-                        merged_perms[prof_name] = sys_mode
+                        merged_perms[prof_name] = user_mode
                 else:
-                    merged_perms.setdefault(prof_name, sys_mode)
+                    merged_perms[prof_name] = user_mode
             env[key] = merged_perms
         elif key == "sandbox":
             user_sb_map = requested.get(key, {})
             if not isinstance(user_sb_map, dict):
                 raise config.ConfigError("sandbox_config_invalid")
-            merged_sb = dict(user_sb_map)
-            for prof_name, sys_sb in value.items():
-                if prof_name in user_sb_map:
-                    user_sb = user_sb_map[prof_name]
-                    if not isinstance(user_sb, dict):
-                        raise config.ConfigError("sandbox_config_invalid")
-                    # Unlocked system false_wins for allow_destructive_bypass_in_sandbox.
-                    updated = dict(user_sb)
-                    if sys_sb.get("allow_destructive_bypass_in_sandbox") is False:
-                        updated["allow_destructive_bypass_in_sandbox"] = False
-                    merged_sb[prof_name] = updated
+            merged_sb = {}
+            matched_sys_keys: set[str] = set()
+            for u_prof, u_sb in user_sb_map.items():
+                if not isinstance(u_sb, dict):
+                    raise config.ConfigError("sandbox_config_invalid")
+                _validate_sandbox_entry_types(u_sb, context=f"environments.sandbox.{u_prof}")
+                matched_sys = _lookup_profile_ci(value, u_prof)
+                if matched_sys is not None:
+                    sys_key, sys_sb = matched_sys
+                    is_prof_locked = sys_key.casefold() in per_profile_sandbox_locks
+                    if is_prof_locked and sys_key != u_prof:
+                        raise config.ConfigError(
+                            f"policy_widening_forbidden: environments.sandbox.{u_prof} collides "
+                            f"case-insensitively with locked system policy key {sys_key!r}"
+                        )
+                    matched_sys_keys.add(sys_key)
+                    merged_sb[sys_key] = _check_sandbox_monotone(
+                        u_sb,
+                        sys_sb,
+                        context=f"environments.sandbox.{u_prof}",
+                        locked=is_prof_locked,
+                    )
                 else:
-                    merged_sb[prof_name] = dict(sys_sb)
+                    merged_sb[u_prof] = dict(u_sb)
+            for prof_name, sys_sb in value.items():
+                if prof_name not in matched_sys_keys:
+                    merged_sb[prof_name] = {
+                        **sys_sb,
+                        "allow_destructive_bypass_in_sandbox": False,
+                    }
             env[key] = merged_sb
-        elif key == "allow_slot_cloning" and value is False:
-            if requested.get(key) is True:
-                raise config.ConfigError(
-                    "policy_widening_forbidden: environments.allow_slot_cloning=true violates system policy floor "
-                    "environments.allow_slot_cloning=false"
-                )
-            env[key] = False
+        elif key == "allow_slot_cloning":
+            if key in requested:
+                req_val = requested[key]
+                if not isinstance(req_val, bool):
+                    raise config.ConfigError("environment_config_invalid")
+                if value is False and req_val is True:
+                    raise config.ConfigError(
+                        "policy_widening_forbidden: environments.allow_slot_cloning=true violates system policy floor "
+                        "environments.allow_slot_cloning=false"
+                    )
+                env[key] = False if (value is False or req_val is False) else True
+            else:
+                env[key] = bool(value)
         else:
             env.setdefault(key, value)
     if env:
@@ -735,6 +1061,12 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
         elif lock_key in locks:
             if leaf in user_net:
                 uval = user_net[leaf]
+                if leaf == "sensitive_egress" and not isinstance(uval, bool):
+                    raise config.ConfigError("network_config_invalid")
+                if leaf in {"allow_local_models", "allow_gateway_templates"} and (
+                    uval is not None and not isinstance(uval, bool)
+                ):
+                    raise config.ConfigError("network_config_invalid")
                 if leaf in {"route", "gateway"} and uval != sys_val:
                     raise config.ConfigError(
                         f"policy_widening_forbidden: {lock_key} is locked to {sys_val!r} by system policy"
@@ -742,18 +1074,27 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
                 if leaf in _SET_VALUED_NETWORK_LEAVES:
                     net[leaf] = _intersect_locked_set_leaf(leaf, uval, sys_val, posture=eff_posture)
                     continue
-                if leaf == "sensitive_egress" and sys_val is True and uval is False:
-                    raise config.ConfigError(
-                        "policy_widening_forbidden: network.sensitive_egress is locked to true by system policy"
-                    )
-                if leaf == "allow_local_models" and sys_val is False and uval is True:
-                    raise config.ConfigError(
-                        "policy_widening_forbidden: network.allow_local_models is locked to false by system policy"
-                    )
-                if leaf == "allow_gateway_templates" and sys_val is False and uval is True:
-                    raise config.ConfigError(
-                        "policy_widening_forbidden: network.allow_gateway_templates is locked to false by system policy"
-                    )
+                if leaf == "sensitive_egress":
+                    if sys_val is True and uval is False:
+                        raise config.ConfigError(
+                            "policy_widening_forbidden: network.sensitive_egress is locked to true by system policy"
+                        )
+                    net[leaf] = True if (sys_val is True or uval is True) else False
+                    continue
+                if leaf == "allow_local_models":
+                    if sys_val is False and uval is True:
+                        raise config.ConfigError(
+                            "policy_widening_forbidden: network.allow_local_models is locked to false by system policy"
+                        )
+                    net[leaf] = False if (sys_val is False or uval is False) else sys_val
+                    continue
+                if leaf == "allow_gateway_templates":
+                    if sys_val is False and uval is True:
+                        raise config.ConfigError(
+                            "policy_widening_forbidden: network.allow_gateway_templates is locked to false by system policy"
+                        )
+                    net[leaf] = False if (sys_val is False or uval is False) else sys_val
+                    continue
             net[leaf] = (
                 _effective_system_set_leaf(leaf, sys_val, posture=eff_posture)
                 if leaf in _SET_VALUED_NETWORK_LEAVES
@@ -765,27 +1106,40 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
                 net[leaf] = eff_sys
             elif eff_sys is not None:
                 net[leaf] = _intersect_locked_set_leaf(leaf, user_net[leaf], eff_sys, posture=eff_posture)
-        elif leaf == "sensitive_egress" and sys_val is True:
-            if leaf in user_net and user_net[leaf] is False:
-                raise config.ConfigError(
-                    "policy_widening_forbidden: network.sensitive_egress=false violates system policy floor "
-                    "network.sensitive_egress=true"
-                )
-            net[leaf] = True
-        elif leaf == "allow_local_models" and sys_val is False:
-            if leaf in user_net and user_net[leaf] is True:
-                raise config.ConfigError(
-                    "policy_widening_forbidden: network.allow_local_models=true violates system policy floor "
-                    "network.allow_local_models=false"
-                )
-            net[leaf] = False
-        elif leaf == "allow_gateway_templates" and sys_val is False:
-            if leaf in user_net and user_net[leaf] is True:
-                raise config.ConfigError(
-                    "policy_widening_forbidden: network.allow_gateway_templates=true violates system policy floor "
-                    "network.allow_gateway_templates=false"
-                )
-            net[leaf] = False
+        elif leaf in {"sensitive_egress", "allow_local_models", "allow_gateway_templates"}:
+            if leaf in user_net:
+                uval = user_net[leaf]
+                if leaf == "sensitive_egress" and not isinstance(uval, bool):
+                    raise config.ConfigError("network_config_invalid")
+                if leaf in {"allow_local_models", "allow_gateway_templates"} and (
+                    uval is not None and not isinstance(uval, bool)
+                ):
+                    raise config.ConfigError("network_config_invalid")
+            if leaf == "sensitive_egress" and sys_val is True:
+                if leaf in user_net and user_net[leaf] is False:
+                    raise config.ConfigError(
+                        "policy_widening_forbidden: network.sensitive_egress=false violates system policy floor "
+                        "network.sensitive_egress=true"
+                    )
+                net[leaf] = True
+            elif leaf == "allow_local_models" and sys_val is False:
+                if leaf in user_net and user_net[leaf] is True:
+                    raise config.ConfigError(
+                        "policy_widening_forbidden: network.allow_local_models=true violates system policy floor "
+                        "network.allow_local_models=false"
+                    )
+                net[leaf] = False
+            elif leaf == "allow_gateway_templates" and sys_val is False:
+                if leaf in user_net and user_net[leaf] is True:
+                    raise config.ConfigError(
+                        "policy_widening_forbidden: network.allow_gateway_templates=true violates system policy floor "
+                        "network.allow_gateway_templates=false"
+                    )
+                net[leaf] = False
+            elif leaf in user_net and user_net[leaf] is None:
+                net[leaf] = sys_val
+            else:
+                net.setdefault(leaf, sys_val)
         elif leaf == "route" and sys_val in {"gateway", "proxy"}:
             if leaf in user_net:
                 if user_net[leaf] not in {"gateway", "proxy"}:
@@ -832,6 +1186,7 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
             "network_route_conflict: network.route='direct' conflicts with network.sensitive_egress=true"
         )
     bindings_raw = net.get("gateway_bindings")
+    _reject_case_colliding_keys(bindings_raw, context="network.gateway_bindings", code="network_config_invalid")
     if isinstance(bindings_raw, dict) and (
         sys_route_floor
         or sys_sensitive_floor
@@ -899,17 +1254,33 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
     perms = dict(user_perms)
     for leaf, sys_val in sys_perms.items():
         lock_key = f"permissions.{leaf}"
-        if lock_key in locks:
-            if leaf in {"allow_destructive_bypass", "allow_destructive_bypass_in_sandbox"} and sys_val is False and user_perms.get(leaf) is True:
+        if leaf in {"allow_destructive_bypass", "allow_destructive_bypass_in_sandbox"}:
+            user_bool = user_perms.get(leaf, False)
+            if not isinstance(user_bool, bool):
+                raise config.ConfigError(f"permissions_config_invalid: {lock_key} must be an explicit boolean")
+            if lock_key in locks and sys_val is False and user_bool is True:
                 raise config.ConfigError(
                     f"policy_widening_forbidden: {lock_key} is locked to false by system policy"
                 )
+            # Strict false_wins intersection across locked and unlocked System/user layers.
+            perms[leaf] = bool(sys_val) and bool(user_bool)
+        elif lock_key in locks:
             perms[leaf] = sys_val
-        elif leaf in {"allow_destructive_bypass", "allow_destructive_bypass_in_sandbox"} and sys_val is False:
-            # false_wins: a System floor of false is never raised by the user layer.
-            perms[leaf] = False
         else:
             perms.setdefault(leaf, sys_val)
+    if (
+        "permissions.allow_destructive_bypass_in_sandbox" in locks
+        and sys_perms.get("allow_destructive_bypass_in_sandbox") is False
+    ):
+        user_sb_check = requested.get("sandbox")
+        if isinstance(user_sb_check, dict):
+            for prof_name, sb_entry in user_sb_check.items():
+                if isinstance(sb_entry, dict) and sb_entry.get("allow_destructive_bypass_in_sandbox") is True:
+                    raise config.ConfigError(
+                        f"policy_widening_forbidden: environments.sandbox.{prof_name}."
+                        "allow_destructive_bypass_in_sandbox=true violates locked "
+                        "permissions.allow_destructive_bypass_in_sandbox=false"
+                    )
     if eff_posture == "hardened":
         if perms.get("allow_destructive_bypass_in_sandbox") is True:
             raise config.ConfigError(
@@ -929,9 +1300,11 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
     if perms:
         merged["permissions"] = perms
 
-    # Project-level sandbox checks against locked environments.sandbox, permissions, and hardened posture
-    sys_sb_locked_map = nested.get("sandbox") if "environments.sandbox" in locks and isinstance(nested.get("sandbox"), dict) else {}
+    # Project-level sandbox checks against System environments.sandbox, permissions, and hardened posture
+    sys_sb_all_map = nested.get("sandbox") if isinstance(nested.get("sandbox"), dict) else {}
     if isinstance(projects_raw, dict):
+        projects_copy = dict(projects_raw)
+        projects_mutated = False
         for alias, proj in projects_raw.items():
             if not isinstance(proj, dict):
                 continue
@@ -945,7 +1318,7 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
                 )
             if (
                 "permissions.allow_destructive_bypass_in_sandbox" in locks
-                and perms.get("allow_destructive_bypass_in_sandbox") is False
+                and sys_perms.get("allow_destructive_bypass_in_sandbox") is False
                 and proj_sb.get("allow_destructive_bypass_in_sandbox") is True
             ):
                 raise config.ConfigError(
@@ -953,12 +1326,33 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
                     "violates locked permissions.allow_destructive_bypass_in_sandbox=false"
                 )
             default_prof = proj.get("default_profile")
-            if isinstance(default_prof, str) and default_prof in sys_sb_locked_map:
-                _check_sandbox_monotone(
-                    proj_sb,
-                    sys_sb_locked_map[default_prof],
-                    context=f"projects.{alias}.sandbox",
+            matched_sys_sb = (
+                _lookup_profile_ci(sys_sb_all_map, root_profile_name(default_prof))
+                if isinstance(default_prof, str)
+                else None
+            )
+            if matched_sys_sb is not None:
+                sys_sb_key, sys_sb_val = matched_sys_sb
+                sb_locked = ("environments.sandbox" in locks) or (
+                    sys_sb_key.casefold() in per_profile_sandbox_locks
                 )
+                proj_copy = dict(proj)
+                proj_copy["sandbox"] = _check_sandbox_monotone(
+                    proj_sb,
+                    sys_sb_val,
+                    context=f"projects.{alias}.sandbox",
+                    locked=sb_locked,
+                    preserve_omitted=True,
+                )
+                projects_copy[alias] = proj_copy
+                projects_mutated = True
+            elif "environments.sandbox" in locks and proj_sb.get("allow_destructive_bypass_in_sandbox") is True:
+                raise config.ConfigError(
+                    f"policy_widening_forbidden: projects.{alias}.sandbox.allow_destructive_bypass_in_sandbox=true "
+                    "widens locked environments.sandbox"
+                )
+        if projects_mutated:
+            merged["projects"] = projects_copy
 
     # Leaf-level security.* locks and monotone min_custody_tier floor
     sys_sec = system.get("security", {})
@@ -1011,8 +1405,12 @@ def merge_system(system: dict[str, Any], user: dict[str, Any], path: Path, quiet
         raise config.ConfigError("sandbox_config_invalid")
     user_sb_pol = dict(user_sb_pol_raw or {})
     sb_pol = dict(user_sb_pol)
+    if "required_for_bypass" in user_sb_pol and not isinstance(user_sb_pol["required_for_bypass"], bool):
+        raise config.ConfigError("sandbox_config_invalid: sandbox.required_for_bypass must be a boolean")
     if "required_for_bypass" in sys_sb_pol:
         sys_req = sys_sb_pol["required_for_bypass"]
+        if not isinstance(sys_req, bool):
+            raise config.ConfigError("system_config_invalid: sandbox.required_for_bypass must be a boolean")
         user_req = user_sb_pol.get("required_for_bypass")
         if sys_req is True:
             if user_req is False:
@@ -1141,7 +1539,7 @@ def _config_action(args: Any) -> int:
                 raise config.ConfigError("environment_knob_invalid")
             path = config.config_path()
             _check_config_path_safe(path)
-            if "environments." + key in system_locks():
+            if key not in {"permissions", "sandbox", "allow_slot_cloning"} and "environments." + key in system_locks():
                 raise config.ConfigError("environment_knob_locked")
             try:
                 val = protocol_json.loads(args.value)

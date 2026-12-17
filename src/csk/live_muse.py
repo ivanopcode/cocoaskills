@@ -126,6 +126,15 @@ class MuseSession(LiveSession):
         self._ensure_gateway_session()
         run_station_cleanup(self._cleanup_callbacks)
         station_project_id = resolve_station_project_id(self.path.parent.parent, self.record)
+        from .station_runtime import _load_station_machine_config, _resolve_station_profile_and_slot
+
+        _muse_cfg = _load_station_machine_config(self.path.parent.parent)
+        _, resolved_slot_tag = _resolve_station_profile_and_slot(
+            self.record,
+            machine_cfg=_muse_cfg,
+            project_id=station_project_id,
+            env_id="muse",
+        )
         cmd,env=launch_plan(
             self.path.parent.parent,
             self.fragment,
@@ -138,8 +147,14 @@ class MuseSession(LiveSession):
             effort=self.record["agent"]["effort"],
             protocol_selection=selection,
             gateway_session=self.gateway_session,
+            expected_chain_digest=(
+                self._expected_chain_digest
+                if self._expected_chain_digest is not None
+                else (self._gateway_lease.chain_digest_sha256 if self._gateway_lease is not None else None)
+            ),
             cleanup_callbacks=self._cleanup_callbacks,
             cwd=Path(self.record["project"]),
+            slot_tag=resolved_slot_tag,
         )
         env["MUSE_NO_AUTO_UPDATE"]="1"
         record={**self.record,"agent":{**self.record["agent"],**selection},

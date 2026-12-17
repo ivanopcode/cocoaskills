@@ -297,8 +297,9 @@ def main(argv: list[str] | None = None) -> int:
             from .gateway_connect import ConnectRelayError
             from .gateway_proxy import GatewayProxyError
             from .gateway_sidecar import GatewaySidecarError
+            from .sandbox_runtime import SandboxRuntimeError
 
-            if isinstance(exc, (GatewaySidecarError, ConnectRelayError, GatewayProxyError)):
+            if isinstance(exc, (GatewaySidecarError, ConnectRelayError, GatewayProxyError, SandboxRuntimeError)):
                 exit_code, default_code = classify_exception(exc)
                 print(format_error_line(exc, default_code), file=sys.stderr)
                 return exit_code
@@ -395,6 +396,7 @@ def _main(argv: list[str] | None = None) -> int:
     from .gateway_connect import ConnectRelayError
     from .gateway_proxy import GatewayProxyError
     from .gateway_sidecar import GatewaySidecarError
+    from .sandbox_runtime import SandboxRuntimeError
 
     try:
         from .skillfile_deprecations import command_warnings
@@ -420,6 +422,7 @@ def _main(argv: list[str] | None = None) -> int:
         GatewaySidecarError,
         ConnectRelayError,
         GatewayProxyError,
+        SandboxRuntimeError,
         FileNotFoundError,
         OSError,
         ValueError,
@@ -536,7 +539,16 @@ def build_parser(*, draft: bool | None = None) -> argparse.ArgumentParser:
         "doctor",
         help="Run read-only health checks for config, store, harnesses, shims, and recovery.",
     )
-    doctor_parser.add_argument("--all", action="store_true", help="include all registered projects and SSH checks")
+    doctor_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="include all registered projects, SSH checks, and live Tier 2 sandbox kernel probe",
+    )
+    doctor_parser.add_argument(
+        "--probe-sandbox",
+        action="store_true",
+        help="run the live kernel probe for Tier 2 OS sandbox availability",
+    )
     doctor_parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
     completion_parser = sub.add_parser(
         "completion",
@@ -1463,7 +1475,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "local-model":
         return local_models.dispatch_local_model(args)
     if args.command == "doctor":
-        report, exit_code = doctor.collect_doctor_report(include_all=bool(getattr(args, "all", False)))
+        report, exit_code = doctor.collect_doctor_report(
+            include_all=bool(getattr(args, "all", False)),
+            probe_sandbox=bool(getattr(args, "probe_sandbox", False)),
+        )
         if getattr(args, "json", False):
             print(json.dumps(report, indent=2, sort_keys=True))
         else:

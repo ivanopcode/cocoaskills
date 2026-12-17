@@ -205,6 +205,12 @@ def check_grants(root: Path, env_id: str, cwd: Path, *, lock: ManagerHomeLock | 
                  record_lapse: bool = True, read_only: bool | None = None) -> None:
     """A wrong or unreadable repository identity cannot reuse a previous grant."""
     import contextlib
+    if lock is not None:
+        from .locking import LockOrderError, canonical_manager_home_identity
+
+        lock.assert_held()
+        if lock.home_identity != canonical_manager_home_identity(root):
+            raise LockOrderError("lock_home_mismatch")
     effective_read_only = (not record_lapse and lock is None) if read_only is None else read_only
     path, records = _read(root, locked=lock is not None, read_only=effective_read_only)
     active = [r for r in records if r["environment"] == env_id and r["path"] == str(cwd)

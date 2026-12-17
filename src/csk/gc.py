@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import time
 import uuid
 from collections.abc import Iterable
@@ -108,6 +109,11 @@ def collect_runtime(
                 build_grace_seconds=build_grace_seconds,
             )
     guard.assert_held()
+    if (
+        isinstance(guard, locking.ManagerHomeLock)
+        and guard.home_identity != locking.canonical_manager_home_identity(csk_home)
+    ):
+        raise locking.LockOrderError("lock_home_mismatch")
     return _collect_locked(
         config,
         csk_home,
@@ -412,14 +418,52 @@ def collect_runtime_dry_run(
             f"external build cache retained because collection could not prove its boundary: {exc}"
         )
     try:
-        pruned_slots = profile_slots.prune_idle_ephemeral_slots(csk_home, dry_run=True)
-        stats.ephemeral_slots_pruned = len(pruned_slots)
-    except (profile_slots.ProfileSlotError, OSError, ValueError) as exc:
-        stats.warnings.append(
-            f"ephemeral profile slots retained because collection could not prove their boundary: {exc}"
+        slot_errors: list[str] = []
+        pruned_slots = profile_slots.prune_idle_ephemeral_slots(
+            csk_home,
+            dry_run=True,
+            skip_corrupt=True,
+            warnings_out=stats.warnings,
+            errors_out=slot_errors,
         )
+        stats.ephemeral_slots_pruned = len(pruned_slots)
+        if slot_errors:
+            failures.extend(slot_errors)
+    except (profile_slots.ProfileSlotError, OSError, ValueError) as exc:
+        msg = f"ephemeral profile slots retained because collection could not prove their boundary: {exc}"
+        stats.warnings.append(msg)
+        if not _can_soft_retain_empty_untrusted_slot_store(csk_home):
+            failures.append(msg)
     stats.cleanup_failed = bool(failures)
     return stats
+
+
+def _can_soft_retain_empty_untrusted_slot_store(csk_home: Path) -> bool:
+    """Allow soft retention only when ``csk_home`` is untrusted AND no slot/trash store exists."""
+    if sys.platform == "win32" or os.name != "posix":
+        return False
+    try:
+        st = csk_home.lstat()
+    except OSError:
+        return False
+    untrusted_home = (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != os.geteuid()
+        or bool(st.st_mode & 0o022)
+    )
+    if not untrusted_home:
+        return False
+    for store_dir in (profile_slots.slots_root(csk_home), profile_slots.slot_trash_root(csk_home)):
+        try:
+            store_dir.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False
+        else:
+            return False
+    return True
 
 
 def _collect_locked(
@@ -431,6 +475,11 @@ def _collect_locked(
     build_grace_seconds: float,
 ) -> GcStats:
     guard.assert_held()
+    if (
+        isinstance(guard, locking.ManagerHomeLock)
+        and guard.home_identity != locking.canonical_manager_home_identity(csk_home)
+    ):
+        raise locking.LockOrderError("lock_home_mismatch")
     timestamp = time.time() if now is None else now
     if (
         isinstance(timestamp, bool)
@@ -513,12 +562,22 @@ def _collect_locked(
             f"external build cache retained because collection could not prove its boundary: {exc}"
         )
     try:
-        pruned_slots = profile_slots.prune_idle_ephemeral_slots(csk_home, dry_run=False)
-        stats.ephemeral_slots_pruned = len(pruned_slots)
-    except (profile_slots.ProfileSlotError, OSError, ValueError) as exc:
-        stats.warnings.append(
-            f"ephemeral profile slots retained because collection could not prove their boundary: {exc}"
+        slot_errors: list[str] = []
+        pruned_slots = profile_slots.prune_idle_ephemeral_slots(
+            csk_home,
+            dry_run=False,
+            locked=guard,
+            skip_corrupt=True,
+            warnings_out=stats.warnings,
+            errors_out=slot_errors,
         )
+        stats.ephemeral_slots_pruned = len(pruned_slots)
+        failures.extend(slot_errors)
+    except (profile_slots.ProfileSlotError, OSError, ValueError) as exc:
+        msg = f"ephemeral profile slots retained because collection could not prove their boundary: {exc}"
+        stats.warnings.append(msg)
+        if not _can_soft_retain_empty_untrusted_slot_store(csk_home):
+            failures.append(msg)
     stats.cleanup_failed = bool(failures)
     return stats
 

@@ -140,9 +140,12 @@ def _terminate_subprocess(process: subprocess.Popen[str]) -> None:
 
 
 def test_global_lock_times_out_when_held(tmp_path):
+    # Claim: a second acquisition times out while the first holder keeps the lock.
+    # The holder gets a generous timeout: its own preparation can exceed 0.1s on a
+    # slow runner, and only the contender's timeout is under test.
     home = tmp_path / "home"
     with (
-        GlobalLock(home, timeout=0.1),
+        GlobalLock(home, timeout=10),
         pytest.raises(LockError),
         GlobalLock(home, timeout=0.1),
     ):

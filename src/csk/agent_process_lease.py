@@ -6,6 +6,7 @@ import os
 import re
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import uuid
@@ -116,11 +117,10 @@ def observed(root: Path, directory: Path) -> tuple[dict[str, Any] | None, bool]:
     if observed_process == row["process"]:
         return row, True
     if row["holder"] == "csk-station":
-        try:
-            os.killpg(row["process"]["pid"], 0)
-        except ProcessLookupError:
-            pass
-        else:
+        # A station group that only answers EPERM (macOS: its members are unreaped
+        # zombies, or run as another user) still counts as holding the lease.
+        from .process_groups import signal_group
+        if signal_group(row["process"]["pid"], 0):
             return row, True
     return row, False
 
@@ -134,9 +134,16 @@ def check_free(root: Path, directory: Path) -> None:
         raise ValueError("environment_home_leased")
 
 
-def station_reservation(root: Path, fragment: dict[str, Any], station: str, *, reserve: bool) -> None:
+def station_reservation(
+    root: Path,
+    fragment: dict[str, Any],
+    station: str,
+    *,
+    reserve: bool,
+    slot_tag: str | None = None,
+) -> None:
     from .agent_env import _state, _bytes, _publish
-    directory = _state(root, fragment["profile"]["name"], fragment["environment"])
+    directory = _state(root, fragment["profile"]["name"], fragment["environment"], slot_tag=slot_tag)
     target = directory / "station-reservation"
     with ManagerHomeLock(root) as lock:
         if reserve:
@@ -150,10 +157,18 @@ def station_reservation(root: Path, fragment: dict[str, Any], station: str, *, r
         _publish(root, lock, {target: station.encode() if reserve else None})
 
 
-def bind_process(root: Path, fragment: dict[str, Any], pid: int, holder: str, *, station: str = "") -> None:
+def bind_process(
+    root: Path,
+    fragment: dict[str, Any],
+    pid: int,
+    holder: str,
+    *,
+    station: str = "",
+    slot_tag: str | None = None,
+) -> None:
     from .agent_env import _state, _publish, _bytes, Payload
     from .agent_env_adapters import wire
-    directory = _state(root, fragment["profile"]["name"], fragment["environment"])
+    directory = _state(root, fragment["profile"]["name"], fragment["environment"], slot_tag=slot_tag)
     with ManagerHomeLock(root) as lock:
         guard = directory / "station-reservation"
         if station:
@@ -172,6 +187,29 @@ def bind_process(root: Path, fragment: dict[str, Any], pid: int, holder: str, *,
         if station:
             changes[guard] = None
         _publish(root, lock, changes)
+
+
+# On macOS a child that is inside exit can no longer be identified through libproc,
+# yet it is not a zombie yet, so Popen.poll() still reports it running. bind_process
+# then refuses with environment_lease_release_unconfirmed for a child that is only
+# finishing. A child that exits within this bound is treated as a fast exit; one
+# that keeps running is still refused.
+EXIT_IN_PROGRESS_GRACE_SECONDS = 5.0
+
+
+def exited_after_unconfirmed_release(child: subprocess.Popen[Any]) -> bool:
+    """Report whether ``child`` exits within the grace after an unconfirmed release.
+
+    Callers use this only after ``bind_process`` refused with
+    ``environment_lease_release_unconfirmed``. The child is waited for through its
+    own ``Popen``, so ``child.returncode`` holds its exit status when this returns
+    True. A child still running at the deadline is left to the caller to stop.
+    """
+    try:
+        child.wait(timeout=EXIT_IN_PROGRESS_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 def status(root: Path, profile: str, env_id: str) -> dict[str, Any]:

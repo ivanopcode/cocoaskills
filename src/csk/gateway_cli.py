@@ -16,6 +16,7 @@ import getpass
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -350,16 +351,57 @@ def _is_gateway_system_locked(
     sys_gateways = sys_net.get("gateways")
     if isinstance(sys_gateways, Mapping) and gw_id in sys_gateways:
         return True
-    if "network.gateway" in locks and cfg.network.gateway is not None:
+    # Also protect any hop belonging to a System-defined or locked network.chains entry.
+    chains = load_gateway_chains_from_config(
+        cfg,
+        profiles=profiles,
+        aliases=aliases,
+        require_hop_targets=False,
+    )
+    sys_chains = sys_net.get("chains")
+    if isinstance(sys_chains, Mapping):
+        for cid, raw_chain in sys_chains.items():
+            if isinstance(raw_chain, Mapping) and isinstance(raw_chain.get("hops"), list):
+                for raw_hop in raw_chain["hops"]:
+                    if not isinstance(raw_hop, str):
+                        continue
+                    try:
+                        if resolve_gateway_reference(raw_hop, profiles, aliases).id == gw_id:
+                            return True
+                    except GatewayConfigError:
+                        if raw_hop == gw_id:
+                            return True
+            if cid in chains:
+                for raw_hop in chains[cid].hops:
+                    try:
+                        if resolve_gateway_reference(raw_hop, profiles, aliases).id == gw_id:
+                            return True
+                    except GatewayConfigError:
+                        if raw_hop == gw_id:
+                            return True
+
+    def _target_includes_gw(target_ref: str | None) -> bool:
+        if not target_ref:
+            return False
+        if target_ref in chains:
+            for raw_hop in chains[target_ref].hops:
+                try:
+                    if resolve_gateway_reference(raw_hop, profiles, aliases).id == gw_id:
+                        return True
+                except GatewayConfigError:
+                    if raw_hop == gw_id:
+                        return True
+            return False
         try:
-            locked_prof = resolve_gateway_reference(cfg.network.gateway, profiles, aliases)
-            if locked_prof.id == gw_id:
-                return True
+            return resolve_gateway_reference(target_ref, profiles, aliases).id == gw_id
         except GatewayConfigError:
-            if cfg.network.gateway == gw_id:
-                return True
+            return target_ref == gw_id
+
+    if "network.gateway" in locks and cfg.network.gateway is not None:
+        if _target_includes_gw(cfg.network.gateway):
+            return True
     if "network.route" in locks and cfg.network.route in {"gateway", "proxy"}:
-        if cfg.network.gateway == gw_id or (len(profiles) == 1 and gw_id in profiles):
+        if _target_includes_gw(cfg.network.gateway) or (len(profiles) == 1 and gw_id in profiles):
             return True
     return False
 
@@ -1246,6 +1288,14 @@ def _gateway_references(
     for bind_key, bind_gw in sorted(cfg.network.gateway_bindings.items()):
         if bind_gw in target_names:
             refs.append(f"network.gateway_bindings.{bind_key}")
+    for chain_id, chain_raw in sorted(cfg.network.chains.items()):
+        hops_raw = (
+            chain_raw.get("hops")
+            if isinstance(chain_raw, Mapping)
+            else getattr(chain_raw, "hops", None)
+        )
+        if isinstance(hops_raw, (list, tuple)) and any(isinstance(h, str) and h in target_names for h in hops_raw):
+            refs.append(f"network.chains.{chain_id}")
     return refs
 
 
@@ -1312,6 +1362,19 @@ def _cmd_remove(args: argparse.Namespace) -> int:
             net.pop("gateway_aliases", None)
 
         removed_names = {live_prof.id, *live_prof.aliases, *removed_aliases}
+        chains_map = dict(net.get("chains") or {}) if isinstance(net.get("chains"), dict) else {}
+        removed_chains: list[str] = []
+        for cid, cdoc in list(chains_map.items()):
+            hops_raw = cdoc.get("hops") if isinstance(cdoc, Mapping) else None
+            if isinstance(hops_raw, list) and any(isinstance(h, str) and h in removed_names for h in hops_raw):
+                chains_map.pop(cid, None)
+                removed_chains.append(cid)
+        if chains_map:
+            net["chains"] = chains_map
+        else:
+            net.pop("chains", None)
+        removed_names.update(removed_chains)
+
         if net.get("gateway") in removed_names:
             net.pop("gateway", None)
 
@@ -1367,6 +1430,11 @@ def _cmd_login(args: argparse.Namespace) -> int:
     cfg = config.load_config(cfg_path, quiet=True)
     profiles, aliases = load_gateways_from_config(cfg)
     prof = _resolve_target_gateway(args.name, cfg, profiles, aliases)
+    enforce_min_custody_tier(
+        cfg.security_min_custody_tier,
+        CUSTODY_TIER_TIER1_SAME_UID,
+        context=f"gateway {prof.id!r}",
+    )
     proxy_url = prof.upstream_proxy or capture_host_proxy_url()
 
     def _display_prompt(prompt: DeviceCodePrompt) -> None:
@@ -1474,15 +1542,73 @@ def _cmd_set_secret(args: argparse.Namespace) -> int:
             )
 
     if use_stdin:
-        stdin_chunks: list[str] = []
-        remaining = 65_537
-        while remaining > 0:
-            chunk = sys.stdin.read(min(8192, remaining))
-            if not chunk:
-                break
-            stdin_chunks.append(chunk)
-            remaining -= len(chunk)
-        raw_input = "".join(stdin_chunks)
+        import selectors
+        import time as _time
+
+        # Read up to 65,536 secret bytes + 2 bytes (\r\n) + 1 sentinel byte to detect overflow/extra lines.
+        max_read_bytes = 65_539
+        stdin_fd: int | None = None
+        if os.name == "posix":
+            try:
+                fd_cand = sys.stdin.fileno()
+                if isinstance(fd_cand, int) and fd_cand >= 0:
+                    stdin_fd = fd_cand
+            except (AttributeError, OSError, ValueError):
+                stdin_fd = None
+        if stdin_fd is not None:
+            buf = bytearray()
+            deadline = _time.monotonic() + 30.0
+            sel = selectors.DefaultSelector()
+            try:
+                registered = False
+                try:
+                    sel.register(stdin_fd, selectors.EVENT_READ)
+                    registered = True
+                except (OSError, ValueError):
+                    registered = False
+                while len(buf) < max_read_bytes:
+                    try:
+                        chunk_b = os.read(stdin_fd, min(8192, max_read_bytes - len(buf)))
+                    except BlockingIOError:
+                        rem = deadline - _time.monotonic()
+                        if rem <= 0:
+                            raise ValueError("invalid_argument: timed out waiting for non-blocking stdin secret")
+                        if registered:
+                            sel.select(timeout=min(0.25, rem))
+                        else:
+                            _time.sleep(min(0.01, rem))
+                        continue
+                    except InterruptedError:
+                        continue
+                    if chunk_b == b"":
+                        break
+                    buf.extend(chunk_b)
+            finally:
+                sel.close()
+            if len(buf) >= max_read_bytes:
+                raise ValueError(
+                    "invalid_argument: gateway secret exceeds maximum length (65536 bytes)"
+                )
+            try:
+                raw_input = bytes(buf).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    "invalid_argument: gateway secret must be a non-empty single-line printable ASCII value"
+                ) from exc
+        else:
+            stdin_chunks: list[str] = []
+            remaining = max_read_bytes
+            while remaining > 0:
+                chunk = sys.stdin.read(min(8192, remaining))
+                if not chunk:
+                    break
+                stdin_chunks.append(chunk)
+                remaining -= len(chunk)
+            raw_input = "".join(stdin_chunks)
+            if len(raw_input) >= max_read_bytes:
+                raise ValueError(
+                    "invalid_argument: gateway secret exceeds maximum length (65536 bytes)"
+                )
         if raw_input.endswith("\r\n"):
             raw_secret = raw_input[:-2]
         elif raw_input.endswith("\n"):
@@ -1501,10 +1627,11 @@ def _cmd_set_secret(args: argparse.Namespace) -> int:
         not raw_secret
         or not raw_secret.strip()
         or len(raw_secret) > 65_536
-        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_secret)
+        or len(raw_secret.encode("utf-8")) > 65_536
+        or any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in raw_secret)
     ):
         raise ValueError(
-            "invalid_argument: gateway secret must be a non-empty single-line printable value"
+            "invalid_argument: gateway secret must be a non-empty single-line printable ASCII value"
         )
 
     store = GatewayCredentialStore(csk_home, posture=cfg.security_posture)
@@ -1516,8 +1643,11 @@ def _cmd_set_secret(args: argparse.Namespace) -> int:
         if rotated:
             try:
                 existing_rec = store.load_static_secret(prof)
-            except GatewayKeychainError:
-                existing_rec = None
+            except GatewayKeychainError as exc:
+                if exc.code in {"gateway_not_authenticated", "gateway_session_revoked"}:
+                    existing_rec = None
+                else:
+                    raise
             if existing_rec is not None:
                 existing_primary = existing_rec.secret
                 existing_prefixes = dict(existing_rec.prefix_secrets)
@@ -1622,6 +1752,7 @@ def _cmd_usage(args: argparse.Namespace) -> int:
         ledger_path,
         since=getattr(args, "since", None),
         group_by=str(getattr(args, "by", "model")),
+        csk_home=csk_home,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -1669,22 +1800,34 @@ def _cmd_status(args: argparse.Namespace) -> int:
         )
         chain_digest = gateway_chain.compute_chain_digest_sha256(hops)
         p_status = gateway_pool.pool_status(csk_home, chain_cfg.id, cfg=cfg)
+        chain_custody_tier = str(
+            p_status.get("custody_tier")
+            or (hops[0].custody_tier if hops else CUSTODY_TIER_TIER1_SAME_UID)
+        )
         chain_row: dict[str, Any] = {
             "id": chain_cfg.id,
             "kind": "chain",
             "hops": [h.id for h in hops],
             "lifecycle": "shared_pool" if gateway_pool.is_shared_pool_hops(hops) else "per_session",
+            "custody_tier": chain_custody_tier,
             "chain_digest_sha256": chain_digest,
             "pool": p_status,
             "online_checked": bool(args.online),
         }
         if args.online:
+            enforce_min_custody_tier(
+                cfg.security_min_custody_tier,
+                CUSTODY_TIER_TIER1_SAME_UID,
+                context=f"gateway chain {chain_cfg.id!r}",
+            )
             egress = hops[-1]
             token: str | None = None
             if egress.auth.mode == "static_secret":
                 with GatewayLock(csk_home, egress.id):
                     static_sec = store.load_static_secret(egress)
-                    token = static_sec.secret_for_prefix(None)
+                    token = static_sec.secret_for_prefix(None) or (
+                        static_sec.all_secrets()[0] if static_sec.all_secrets() else None
+                    )
             elif egress.auth.mode != "none":
                 with GatewayLock(csk_home, egress.id):
                     secret = store.load_session(egress)
@@ -1703,7 +1846,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
             hop_list = " -> ".join(terminal_text(h.id) for h in hops)
             print(
                 f"{terminal_text(chain_cfg.id)}: chain [{hop_list}] "
-                f"(lifecycle={terminal_text(chain_row['lifecycle'])}, pool={pool_state})"
+                f"(lifecycle={terminal_text(chain_row['lifecycle'])}, "
+                f"custody_tier={terminal_text(chain_custody_tier)}, pool={pool_state})"
             )
         return EXIT_OK
 
@@ -1732,11 +1876,18 @@ def _cmd_status(args: argparse.Namespace) -> int:
         if prof.lifecycle == "shared_pool" or p_status.get("running"):
             row["pool"] = p_status
         if args.online:
+            enforce_min_custody_tier(
+                cfg.security_min_custody_tier,
+                CUSTODY_TIER_TIER1_SAME_UID,
+                context=f"gateway {prof.id!r}",
+            )
             token = None
             if prof.auth.mode == "static_secret":
                 with GatewayLock(csk_home, prof.id):
                     static_sec = store.load_static_secret(prof)
-                    token = static_sec.secret_for_prefix(None)
+                    token = static_sec.secret_for_prefix(None) or (
+                        static_sec.all_secrets()[0] if static_sec.all_secrets() else None
+                    )
             elif prof.auth.mode != "none":
                 with GatewayLock(csk_home, prof.id):
                     secret = store.load_session(prof)
@@ -1754,7 +1905,20 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 chops = gateway_chain.validate_gateway_chain(
                     ccfg, profiles, aliases, min_custody_tier=cfg.security_min_custody_tier
                 )
-            except GatewayConfigError:
+            except GatewayConfigError as exc:
+                cpool = gateway_pool.pool_status(csk_home, ccfg.id, cfg=cfg)
+                chain_rows.append(
+                    {
+                        "id": ccfg.id,
+                        "hops": list(ccfg.hops),
+                        "lifecycle": "unknown",
+                        "custody_tier": str(cpool.get("custody_tier") or CUSTODY_TIER_TIER1_SAME_UID),
+                        "chain_digest_sha256": cpool.get("chain_digest_sha256"),
+                        "pool": cpool,
+                        "reason_code": exc.code,
+                        "error": str(exc),
+                    }
+                )
                 continue
             cpool = gateway_pool.pool_status(csk_home, ccfg.id, cfg=cfg)
             chain_rows.append(
@@ -1762,6 +1926,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
                     "id": ccfg.id,
                     "hops": [h.id for h in chops],
                     "lifecycle": "shared_pool" if gateway_pool.is_shared_pool_hops(chops) else "per_session",
+                    "custody_tier": str(
+                        cpool.get("custody_tier")
+                        or (chops[0].custody_tier if chops else CUSTODY_TIER_TIER1_SAME_UID)
+                    ),
                     "chain_digest_sha256": gateway_chain.compute_chain_digest_sha256(chops),
                     "pool": cpool,
                 }
@@ -1788,6 +1956,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
                     extra += f" pool=running(pid={ps.get('pid')},holders={ps.get('active_holder_count', 0)})"
                 else:
                     extra += " pool=stopped"
+                if ps.get("error"):
+                    extra += f" error={terminal_text(ps.get('reason_code') or ps['error'])}"
             if row.get("health_probe"):
                 hp = row["health_probe"]
                 if hp.get("skipped"):
@@ -1813,9 +1983,15 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 else "stopped"
             )
             hop_list = " -> ".join(terminal_text(h) for h in crow["hops"])
+            err_suffix = (
+                f" error={terminal_text(crow['reason_code'] or crow['error'])}"
+                if crow.get("error")
+                else ""
+            )
             print(
                 f"chain {terminal_text(crow['id'])}: [{hop_list}] "
-                f"(lifecycle={terminal_text(crow['lifecycle'])}, pool={pstr})"
+                f"(lifecycle={terminal_text(crow['lifecycle'])}, "
+                f"custody_tier={terminal_text(crow['custody_tier'])}, pool={pstr}){err_suffix}"
             )
     return EXIT_OK
 

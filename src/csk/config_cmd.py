@@ -19,6 +19,8 @@ KNOWN_ENV_KNOBS = frozenset(
         "require_current_profile",
         "isolation",
         "permissions",
+        "sandbox",
+        "allow_slot_cloning",
         "backup_retention",
         "overlays",
         "overlays_allowed",
@@ -42,6 +44,15 @@ KNOWN_ENV_KNOBS = frozenset(
         "forms",
     }
 )
+_PROFILE_KEYED_ENV_KNOBS = frozenset(
+    {
+        "permissions",
+        "sandbox",
+        "isolation",
+        "credential_store",
+        "credential_source",
+    }
+)
 
 _TOP_LEVEL_KEYS = frozenset(
     {
@@ -63,6 +74,8 @@ _TOP_LEVEL_KEYS = frozenset(
         "catalogs",
         "defaults",
         "permissions",
+        "security",
+        "sandbox",
     }
 )
 
@@ -113,7 +126,10 @@ _SET_NETWORK_KEYS = frozenset(
     }
 )
 _SET_DEFAULTS_KEYS = frozenset({"harness"})
-_SET_PERMISSIONS_KEYS = frozenset({"allow_destructive_bypass"})
+_SET_PERMISSIONS_KEYS = frozenset({"allow_destructive_bypass", "allow_destructive_bypass_in_sandbox"})
+_SET_SECURITY_KEYS = frozenset({"min_custody_tier"})
+_SET_SANDBOX_KEYS = frozenset({"required_for_bypass"})
+_SET_PROJECT_SANDBOX_KEYS = frozenset({"enabled", "workspace_isolation", "allow_destructive_bypass_in_sandbox"})
 _NULLABLE_KEYS = frozenset(
     {
         "preferred_locale",
@@ -126,6 +142,7 @@ _NULLABLE_KEYS = frozenset(
         "network.allowed_gateway_origins",
         "network.allowed_model_hosts",
         "defaults.harness",
+        "security.min_custody_tier",
     }
 )
 _CSV_LIST_KEYS = frozenset(
@@ -231,6 +248,7 @@ def _effective_mapping(cfg: config.GlobalConfig) -> dict[str, Any]:
             "local_file_allowed_roots": list(cfg.network.local_file_allowed_roots),
             "allow_gateway_templates": cfg.network.allow_gateway_templates,
             "internal_no_proxy_suffixes": list(cfg.network.internal_no_proxy_suffixes),
+            "chains": {cid: chain.to_dict() for cid, chain in sorted(cfg.network.chains.items())},
         },
         "catalogs": deepcopy(cfg.catalogs),
         "defaults": {
@@ -238,6 +256,13 @@ def _effective_mapping(cfg: config.GlobalConfig) -> dict[str, Any]:
         },
         "permissions": {
             "allow_destructive_bypass": cfg.permissions.allow_destructive_bypass,
+            "allow_destructive_bypass_in_sandbox": cfg.permissions.allow_destructive_bypass_in_sandbox,
+        },
+        "security": {
+            "min_custody_tier": cfg.security_min_custody_tier,
+        },
+        "sandbox": {
+            "required_for_bypass": cfg.sandbox_required_for_bypass,
         },
         "environments": deepcopy(cfg.environments),
         "projects": {
@@ -248,6 +273,7 @@ def _effective_mapping(cfg: config.GlobalConfig) -> dict[str, Any]:
                 **({"default_harness": proj.default_harness} if proj.default_harness is not None else {}),
                 **({"gateway": proj.gateway} if proj.gateway is not None else {}),
                 **({"backend": proj.backend} if proj.backend is not None else {}),
+                **({"sandbox": proj.sandbox.to_dict()} if proj.sandbox is not None else {}),
             }
             for alias, proj in sorted(cfg.projects.items())
         },
@@ -261,23 +287,53 @@ def _provenance_for_key(
 ) -> str:
     raw_locks = system_doc.get("locked", []) if isinstance(system_doc, dict) else []
     locks = set(raw_locks) if isinstance(raw_locks, list) else set()
+    locks_folded = {item.casefold() for item in locks if isinstance(item, str)}
     parts = key.split(".")
     top = parts[0]
     if (
         key in locks
         or top in locks
-        or (top in {"environments", "network", "defaults", "permissions"} and len(parts) >= 2 and f"{top}.{parts[1]}" in locks)
+        or (
+            top in {"environments", "network", "defaults", "permissions", "security", "sandbox"}
+            and len(parts) >= 2
+            and f"{top}.{parts[1]}" in locks
+        )
+        or (
+            top == "environments"
+            and len(parts) >= 3
+            and parts[1] in {"permissions", "sandbox"}
+            and f"environments.{parts[1]}.{parts[2]}".casefold() in locks_folded
+        )
     ):
         return "lock"
     if _nested_has(user_doc, parts):
+        return "user"
+    if (
+        top == "environments"
+        and len(parts) >= 3
+        and parts[1] in _PROFILE_KEYED_ENV_KNOBS
+        and _nested_has_profile_ci(user_doc, parts)
+    ):
         return "user"
     # Non-merged object sections: if user defines the parent object, unlocked system
     # keys inside that section are shadowed rather than merged.
     if top in {"audit", "builds", "git"} and len(parts) >= 2 and _nested_has(user_doc, [top]):
         return "default"
-    if top == "environments" and len(parts) >= 3 and _nested_has(user_doc, ["environments", parts[1]]):
+    if (
+        top == "environments"
+        and len(parts) >= 3
+        and parts[1] not in {"permissions", "sandbox"}
+        and _nested_has(user_doc, ["environments", parts[1]])
+    ):
         return "default"
     if _nested_has(system_doc, parts):
+        return "system"
+    if (
+        top == "environments"
+        and len(parts) >= 3
+        and parts[1] in _PROFILE_KEYED_ENV_KNOBS
+        and _nested_has_profile_ci(system_doc, parts)
+    ):
         return "system"
     return "default"
 
@@ -290,6 +346,25 @@ def _nested_has(doc: dict[str, Any] | None, parts: list[str]) -> bool:
         if not isinstance(cur, dict) or part not in cur:
             return False
         cur = cur[part]
+    return True
+
+
+def _nested_has_profile_ci(doc: dict[str, Any] | None, parts: list[str]) -> bool:
+    if doc is None or len(parts) < 3:
+        return False
+    cur: Any = doc
+    for idx, part in enumerate(parts):
+        if not isinstance(cur, dict):
+            return False
+        if idx == 2:
+            matched = agent_config._lookup_profile_ci(cur, part)
+            if matched is None:
+                return False
+            cur = matched[1]
+        else:
+            if part not in cur:
+                return False
+            cur = cur[part]
     return True
 
 
@@ -375,7 +450,9 @@ def _get_launch_defaults_value(
         entry = store.defaults.get(harness)
     elif scope_kind == "profiles":
         assert scope_name is not None
-        entry = store.profiles.get(scope_name, {}).get(harness)
+        folded = scope_name.casefold()
+        matched_prof = next((v for k, v in store.profiles.items() if k.casefold() == folded), {})
+        entry = matched_prof.get(harness)
     else:
         assert scope_name is not None
         entry = store.projects.get(scope_name, {}).get(harness)
@@ -383,9 +460,10 @@ def _get_launch_defaults_value(
         raise ValueError("config_key_not_found")
     if field_name == "env":
         assert env_key is not None
-        if env_key not in entry.env:
+        matched_env = next((k for k in entry.env if k.upper() == env_key.upper()), None)
+        if matched_env is None:
             raise ValueError("config_key_not_found")
-        return key, entry.env[env_key], "user"
+        return key, entry.env[matched_env], "user"
     if field_name == "args":
         if not entry.args:
             raise ValueError("config_key_not_found")
@@ -447,9 +525,10 @@ def _set_launch_defaults_value(
 
     if field_name == "permissions":
         normalized_perm = launch_defaults.normalize_permission_value(_parse_env_cli_string(raw_value))
-        if normalized_perm == "bypass" and agent_config.is_profile_permissions_locked_native(profile_arg):
+        perm_floor = agent_config.profile_permission_floor(profile_arg)
+        if normalized_perm == "bypass" and perm_floor in {"native", "sandboxed_bypass"}:
             raise config.ConfigError(
-                "policy_widening_forbidden: environments.permissions is locked to native by system policy"
+                f"policy_widening_forbidden: environments.permissions enforces {perm_floor!r} by system policy"
             )
         with ManagerHomeLock(csk_home):
             _check_path_safe(path)
@@ -473,9 +552,10 @@ def _set_launch_defaults_value(
             raise launch_defaults.LaunchDefaultsError(
                 "defaults_config_invalid", "allow_destructive_bypass must be an explicit boolean"
             )
+        perm_floor = agent_config.profile_permission_floor(profile_arg)
         if parsed_bool and (
             agent_config.is_destructive_bypass_locked_false()
-            or agent_config.is_profile_permissions_locked_native(profile_arg)
+            or perm_floor in {"native", "sandboxed_bypass"}
         ):
             raise config.ConfigError(
                 "policy_widening_forbidden: allow_destructive_bypass is forbidden by system policy"
@@ -562,9 +642,29 @@ def get_value(raw_key: str) -> tuple[str, Any, str]:
     effective = _effective_mapping(cfg)
     cur: Any = effective
     for idx, part in enumerate(parts):
-        if not isinstance(cur, dict) or part not in cur:
-            if idx == 1 and parts[0] == "environments" and part in KNOWN_ENV_KNOBS:
-                cur = None
+        if not isinstance(cur, dict):
+            raise ValueError("config_key_not_found")
+        if part not in cur:
+            if (
+                idx == 2
+                and parts[0] == "environments"
+                and parts[1] in _PROFILE_KEYED_ENV_KNOBS
+            ) or (
+                idx == 2
+                and parts[0] == "network"
+                and parts[1] == "gateway_bindings"
+            ):
+                ci_match = agent_config._lookup_profile_ci(cur, part)
+                if ci_match is not None:
+                    cur = ci_match[1]
+                    continue
+            if (
+                idx == 1
+                and len(parts) == 2
+                and parts[0] == "environments"
+                and part in KNOWN_ENV_KNOBS
+            ):
+                cur = cfg.allow_slot_cloning if part == "allow_slot_cloning" else None
                 break
             raise ValueError("config_key_not_found")
         cur = cur[part]
@@ -599,13 +699,31 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
             raise config.ConfigError("environment_knob_invalid")
         _check_path_safe(path)
         locks = agent_config.system_locks()
-        if f"environments.{knob}" in locks or key in locks:
-            if knob == "permissions":
-                raise config.ConfigError(
-                    "policy_widening_forbidden: environments.permissions is locked to native by system policy"
-                )
-            raise config.ConfigError("environment_knob_locked")
+        locks_folded = {lk.casefold() for lk in locks}
         value = _parse_cli_value(key, raw_value)
+        if knob == "permissions":
+            if names:
+                if isinstance(value, str):
+                    agent_config.enforce_profile_permission_lock(names[0], value)
+            elif isinstance(value, dict):
+                for p_name, p_mode in value.items():
+                    if isinstance(p_name, str) and isinstance(p_mode, str):
+                        agent_config.enforce_profile_permission_lock(p_name, p_mode)
+        elif knob in {"sandbox", "allow_slot_cloning"}:
+            # Monotone narrowing against locked environments.sandbox / environments.sandbox.<p>
+            # and environments.allow_slot_cloning is enforced via agent_config.plan_knob() ->
+            # validate_effective_config().
+            pass
+        elif (
+            f"environments.{knob}".casefold() in locks_folded
+            or key.casefold() in locks_folded
+            or (
+                knob in _PROFILE_KEYED_ENV_KNOBS
+                and names
+                and f"environments.{knob}.{names[0]}".casefold() in locks_folded
+            )
+        ):
+            raise config.ConfigError("environment_knob_locked")
         if not names:
             agent_config.set_knob(knob, value)
             return key, value
@@ -615,13 +733,18 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
             user_envs = raw_doc.get("environments", {}) if isinstance(raw_doc, dict) else {}
             raw_knob = user_envs.get(knob, {}) if isinstance(user_envs, dict) else {}
             values = deepcopy(raw_knob) if isinstance(raw_knob, dict) else {}
+            effective_names = list(names)
+            if knob in _PROFILE_KEYED_ENV_KNOBS and effective_names:
+                ci_match = agent_config._lookup_profile_ci(values, effective_names[0])
+                if ci_match is not None:
+                    effective_names[0] = ci_match[0]
             target = values
-            for part in names[:-1]:
+            for part in effective_names[:-1]:
                 nxt = target.setdefault(part, {})
                 if not isinstance(nxt, dict):
                     raise config.ConfigError("environment_knob_invalid")
                 target = nxt
-            target[names[-1]] = value
+            target[effective_names[-1]] = value
             return values
 
         # Pre-validate before taking ManagerHomeLock so refused calls never create .lock.
@@ -629,6 +752,49 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
         with ManagerHomeLock(path.parent):
             _check_path_safe(path)
             agent_config.set_knob(knob, _build_nested(), locked=True)
+        return key, value
+
+    if parts[0] == "projects" and len(parts) in {3, 4} and parts[2] == "sandbox":
+        proj_alias = parts[1]
+        sb_field = parts[3] if len(parts) == 4 else None
+        if sb_field is not None and sb_field not in _SET_PROJECT_SANDBOX_KEYS:
+            _reject_unknown_or_forbidden_key(key)
+        _check_path_safe(path)
+        value = _parse_cli_value(key, raw_value)
+
+        def _build_project_sandbox_doc() -> tuple[bytes | None, int, dict[str, Any]]:
+            existing_raw = _read_raw_bytes(path)
+            existing = protocol_json.loads(existing_raw) if existing_raw is not None else None
+            if existing is None or not isinstance(existing, dict):
+                raise ValueError("config_key_not_found")
+            document = deepcopy(existing)
+            previous_schema = int(document.get("schema_version", 1))
+            projs = document.get("projects")
+            if not isinstance(projs, dict) or proj_alias not in projs or not isinstance(projs[proj_alias], dict):
+                raise ValueError("config_key_not_found")
+            document["schema_version"] = max(previous_schema, 11)
+            if sb_field is None:
+                if value is None:
+                    projs[proj_alias].pop("sandbox", None)
+                else:
+                    projs[proj_alias]["sandbox"] = value
+            else:
+                sb_obj = projs[proj_alias].setdefault("sandbox", {})
+                if not isinstance(sb_obj, dict):
+                    raise config.ConfigError("sandbox_config_invalid")
+                sb_obj[sb_field] = value
+            config.parse_config(document, path)
+            config.validate_effective_config(deepcopy(document), path, quiet=True)
+            return existing_raw, previous_schema, document
+
+        _build_project_sandbox_doc()
+        with GlobalLock(path.parent):
+            _check_path_safe(path)
+            existing_raw, previous_schema, document = _build_project_sandbox_doc()
+            new_schema = int(document.get("schema_version", 1))
+            if existing_raw is not None and new_schema > previous_schema:
+                agent_config._backup(path, existing_raw, previous_schema=previous_schema)
+            config._write_json_atomic(path, document)
         return key, value
 
     if len(parts) == 1 and parts[0] in _SET_TOP_SCALAR_KEYS:
@@ -641,6 +807,8 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
         or (parts[0] == "network" and parts[1] in _SET_NETWORK_KEYS)
         or (parts[0] == "defaults" and parts[1] in _SET_DEFAULTS_KEYS)
         or (parts[0] == "permissions" and parts[1] in _SET_PERMISSIONS_KEYS)
+        or (parts[0] == "security" and parts[1] in _SET_SECURITY_KEYS)
+        or (parts[0] == "sandbox" and parts[1] in _SET_SANDBOX_KEYS)
     ):
         top_key, sub_key = parts[0], parts[1]
     else:
@@ -649,12 +817,27 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
 
     _check_path_safe(path)
     locks = agent_config.system_locks()
-    if key in locks or top_key in locks:
-        if top_key in {"network", "permissions", "defaults"}:
-            raise config.ConfigError(f"policy_widening_forbidden: {key} is locked by system policy")
-        raise config.ConfigError("environment_knob_locked")
-
     value = _parse_cli_value(key, raw_value)
+    _monotone_v11_scalar_keys = {
+        "security.min_custody_tier",
+        "sandbox.required_for_bypass",
+        "permissions.allow_destructive_bypass_in_sandbox",
+    }
+    if key in locks or top_key in locks:
+        if key in _monotone_v11_scalar_keys:
+            if key == "security.min_custody_tier" and value is None:
+                sys_doc = _read_system_doc()
+                sys_sec = sys_doc.get("security") if isinstance(sys_doc, dict) else None
+                sys_tier = sys_sec.get("min_custody_tier") if isinstance(sys_sec, dict) else None
+                if sys_tier is not None:
+                    raise config.ConfigError(
+                        f"policy_widening_forbidden: {key}=null weakens locked system policy {sys_tier!r}"
+                    )
+        elif top_key in {"network", "permissions", "defaults", "security", "sandbox"}:
+            raise config.ConfigError(f"policy_widening_forbidden: {key} is locked by system policy")
+        else:
+            raise config.ConfigError("environment_knob_locked")
+
     if key == "defaults.harness" and value is not None:
         if not isinstance(value, str):
             raise launch_defaults.LaunchDefaultsError("defaults_config_invalid", "defaults.harness must be a string or null")
@@ -676,6 +859,8 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
             previous_schema = int(document.get("schema_version", 1))
         if top_key == "security_posture":
             document["schema_version"] = max(previous_schema, 2)
+        elif top_key in {"security", "sandbox"} or key == "permissions.allow_destructive_bypass_in_sandbox":
+            document["schema_version"] = max(previous_schema, 11)
         elif top_key in {"network", "catalogs", "defaults", "permissions"}:
             document["schema_version"] = max(previous_schema, 10)
         if sub_key is None:
@@ -689,12 +874,12 @@ def set_value(raw_key: str, raw_value: str) -> tuple[str, Any]:
                 raise config.ConfigError(f"Global config field '{top_key}' must be an object")
             if value is None and key in _NULLABLE_KEYS:
                 section.pop(sub_key, None)
-                if not section and top_key in {"network", "defaults", "permissions"}:
+                if not section and top_key in {"network", "defaults", "permissions", "security", "sandbox"}:
                     document.pop(top_key, None)
             else:
                 section[sub_key] = value
         config.parse_config(document, path)
-        config.validate_effective_config(document, path, quiet=True)
+        config.validate_effective_config(deepcopy(document), path, quiet=True)
         return existing_raw, previous_schema, document
 
     # Pre-validate in memory before taking GlobalLock so refused calls never create .lock.
@@ -726,7 +911,23 @@ def unset_value(raw_key: str) -> str:
         knob, *names = parts[1:]
         if knob not in KNOWN_ENV_KNOBS:
             raise ValueError("config_key_unknown")
-        if f"environments.{knob}" in locks or key in locks:
+        locks_folded = {item.casefold() for item in locks}
+        env_key_locked = (
+            f"environments.{knob}" in locks
+            or key in locks
+            or key.casefold() in locks_folded
+            or (
+                knob in {"permissions", "sandbox"}
+                and bool(names)
+                and f"environments.{knob}.{names[0]}".casefold() in locks_folded
+            )
+            or (
+                knob in {"permissions", "sandbox"}
+                and not names
+                and any(lk.startswith(f"environments.{knob}.") for lk in locks_folded)
+            )
+        )
+        if env_key_locked:
             raise config.ConfigError("environment_knob_locked")
         effective = config.load_config(path, quiet=True)
         if knob == "current_profile" and not names and effective.environments.get("require_current_profile"):
@@ -744,15 +945,20 @@ def unset_value(raw_key: str) -> str:
                 del envs[knob]
             else:
                 cur: Any = envs[knob]
-                for part in names[:-1]:
+                effective_names = list(names)
+                if knob in _PROFILE_KEYED_ENV_KNOBS and isinstance(cur, dict) and effective_names:
+                    ci_match = agent_config._lookup_profile_ci(cur, effective_names[0])
+                    if ci_match is not None:
+                        effective_names[0] = ci_match[0]
+                for part in effective_names[:-1]:
                     if not isinstance(cur, dict) or part not in cur:
                         raise ValueError("config_key_not_found")
                     cur = cur[part]
-                if not isinstance(cur, dict) or names[-1] not in cur:
+                if not isinstance(cur, dict) or effective_names[-1] not in cur:
                     raise ValueError("config_key_not_found")
-                del cur[names[-1]]
+                del cur[effective_names[-1]]
             config.parse_config(document, path)
-            config.validate_effective_config(document, path, quiet=True)
+            config.validate_effective_config(deepcopy(document), path, quiet=True)
             return document
 
         # Pre-check key existence and post-unset validity before taking ManagerHomeLock.
@@ -760,6 +966,42 @@ def unset_value(raw_key: str) -> str:
         with ManagerHomeLock(path.parent):
             _check_path_safe(path)
             document = _build_unset_env_document()
+            config._write_json_atomic(path, document)
+        return key
+
+    if parts[0] == "projects" and len(parts) in {3, 4} and parts[2] == "sandbox":
+        proj_alias = parts[1]
+        sb_field = parts[3] if len(parts) == 4 else None
+        if sb_field is not None and sb_field not in _SET_PROJECT_SANDBOX_KEYS:
+            raise ValueError("config_key_unknown")
+
+        def _build_unset_proj_sandbox() -> dict[str, Any]:
+            existing = _read_raw_doc(path)
+            if existing is None:
+                raise ValueError("config_key_not_found")
+            document = deepcopy(existing)
+            projs = document.get("projects")
+            if not isinstance(projs, dict) or proj_alias not in projs or not isinstance(projs[proj_alias], dict):
+                raise ValueError("config_key_not_found")
+            if sb_field is None:
+                if "sandbox" not in projs[proj_alias]:
+                    raise ValueError("config_key_not_found")
+                del projs[proj_alias]["sandbox"]
+            else:
+                sb_obj = projs[proj_alias].get("sandbox")
+                if not isinstance(sb_obj, dict) or sb_field not in sb_obj:
+                    raise ValueError("config_key_not_found")
+                del sb_obj[sb_field]
+                if not sb_obj:
+                    del projs[proj_alias]["sandbox"]
+            config.parse_config(document, path)
+            config.validate_effective_config(deepcopy(document), path, quiet=True)
+            return document
+
+        _build_unset_proj_sandbox()
+        with GlobalLock(path.parent):
+            _check_path_safe(path)
+            document = _build_unset_proj_sandbox()
             config._write_json_atomic(path, document)
         return key
 
@@ -773,6 +1015,8 @@ def unset_value(raw_key: str) -> str:
         or (parts[0] == "network" and parts[1] in _SET_NETWORK_KEYS)
         or (parts[0] == "defaults" and parts[1] in _SET_DEFAULTS_KEYS)
         or (parts[0] == "permissions" and parts[1] in _SET_PERMISSIONS_KEYS)
+        or (parts[0] == "security" and parts[1] in _SET_SECURITY_KEYS)
+        or (parts[0] == "sandbox" and parts[1] in _SET_SANDBOX_KEYS)
     ):
         top_key, sub_key = parts[0], parts[1]
     elif key in {"skills_root", "schema_version"}:
@@ -781,7 +1025,7 @@ def unset_value(raw_key: str) -> str:
         raise ValueError("config_key_unknown")
 
     if key in locks or top_key in locks:
-        if top_key in {"network", "permissions", "defaults"}:
+        if top_key in {"network", "permissions", "defaults", "security", "sandbox"}:
             raise config.ConfigError(f"policy_widening_forbidden: {key} is locked by system policy")
         raise config.ConfigError("environment_knob_locked")
 
@@ -802,7 +1046,7 @@ def unset_value(raw_key: str) -> str:
             if not section:
                 del document[top_key]
         config.parse_config(document, path)
-        config.validate_effective_config(document, path, quiet=True)
+        config.validate_effective_config(deepcopy(document), path, quiet=True)
         return document
 
     # Pre-check key existence and post-unset validity before taking GlobalLock.
@@ -836,6 +1080,10 @@ def effective_report() -> dict[str, Any]:
         sources[f"defaults.{sub}"] = _provenance_for_key(f"defaults.{sub}", user_doc, system_doc)
     for sub in sorted(values["permissions"]):
         sources[f"permissions.{sub}"] = _provenance_for_key(f"permissions.{sub}", user_doc, system_doc)
+    for sub in sorted(values["security"]):
+        sources[f"security.{sub}"] = _provenance_for_key(f"security.{sub}", user_doc, system_doc)
+    for sub in sorted(values["sandbox"]):
+        sources[f"sandbox.{sub}"] = _provenance_for_key(f"sandbox.{sub}", user_doc, system_doc)
     for sub in sorted(values["environments"]):
         sources[f"environments.{sub}"] = _provenance_for_key(f"environments.{sub}", user_doc, system_doc)
     return {
@@ -868,7 +1116,7 @@ def render_effective_text(report: dict[str, Any]) -> str:
     ):
         val = json.dumps(values[key], ensure_ascii=False) if isinstance(values[key], (list, dict, bool)) or values[key] is None else str(values[key])
         lines.append(f"  {key} = {terminal_text(val)} ({sources.get(key, 'default')})")
-    for section_name in ("audit", "builds", "git", "network", "defaults", "permissions"):
+    for section_name in ("audit", "builds", "git", "network", "defaults", "permissions", "security", "sandbox"):
         section = values.get(section_name, {})
         if isinstance(section, dict) and section:
             lines.append(f"  {section_name}:")

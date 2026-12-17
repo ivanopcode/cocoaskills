@@ -168,6 +168,17 @@ def _lease_fd(
         os.close(fd)
 
 
+def _assert_home_lock(csk_home: Path, locked: Any) -> ManagerHomeLock:
+    from .locking import LockOrderError, canonical_manager_home_identity
+
+    if not isinstance(locked, ManagerHomeLock):
+        raise TypeError("locked must be a ManagerHomeLock")
+    locked.assert_held()
+    if locked.home_identity != canonical_manager_home_identity(csk_home):
+        raise LockOrderError("lock_home_mismatch")
+    return locked
+
+
 @contextlib.contextmanager
 def home_lease(
     csk_home: Path,
@@ -176,6 +187,7 @@ def home_lease(
     *,
     slot_tag: str | None = None,
     tier2_sandbox: bool = False,
+    locked: ManagerHomeLock | None = None,
 ) -> Iterator[int]:
     """Acquire an exclusive ``O_RDWR`` managed-home lease descriptor.
 
@@ -184,7 +196,13 @@ def home_lease(
     outside-sandbox supervisor process and never pass it into the sandboxed child.
     """
     with contextlib.ExitStack() as stack:
-        with ManagerHomeLock(csk_home) as held:
+        lock_cm: Any
+        if locked is not None:
+            _assert_home_lock(csk_home, locked)
+            lock_cm = contextlib.nullcontext(locked)
+        else:
+            lock_cm = ManagerHomeLock(csk_home)
+        with lock_cm as held:
             resolve_environment(
                 csk_home,
                 env_id,
@@ -199,32 +217,40 @@ def home_lease(
         yield fd
 
 
-def ensure_profile_idle(csk_home: Path, profile: str) -> None:
-    """Caller holds the manager mutation lock, blocking competing acquisitions.
+def ensure_profile_idle(
+    csk_home: Path,
+    profile: str,
+    *,
+    locked: ManagerHomeLock | None = None,
+) -> None:
+    """Verify idleness across BOTH the root profile AND all existing profile slots.
 
-    Verifies idleness across BOTH the root profile AND all existing profile slots
-    under ``environments/slot-ownership/<profile>/*/*/lease``.
+    Holds every root and slot lease simultaneously before releasing so no
+    competing launch can slip into an already-checked slot mid-sweep.
     """
-    for env_id in ADAPTERS:
-        with _lease_fd(csk_home, env_id, profile, create=False):
-            pass
-    for slot_tag, slot_env_id, state_dir in profile_slots.iter_profile_slot_state_dirs(csk_home, profile):
-        if slot_env_id in ADAPTERS:
-            with _lease_fd(
-                csk_home,
-                slot_env_id,
-                profile,
-                create=False,
-                external_guard=False,
-                slot_tag=slot_tag,
-            ):
-                pass
-        else:
-            busy, fd = profile_slots._try_acquire_slot_state_lock(csk_home, state_dir)
-            if fd is not None:
-                os.close(fd)
-            if busy:
-                raise ValueError("environment_home_leased")
+    if locked is not None:
+        _assert_home_lock(csk_home, locked)
+    with contextlib.ExitStack() as stack:
+        for env_id in sorted(ADAPTERS):
+            stack.enter_context(_lease_fd(csk_home, env_id, profile, create=False))
+        for slot_tag, slot_env_id, state_dir in profile_slots.iter_profile_slot_state_dirs(csk_home, profile):
+            if slot_env_id in ADAPTERS:
+                stack.enter_context(
+                    _lease_fd(
+                        csk_home,
+                        slot_env_id,
+                        profile,
+                        create=False,
+                        external_guard=False,
+                        slot_tag=slot_tag,
+                    )
+                )
+            else:
+                busy, fd = profile_slots._try_acquire_slot_state_lock(csk_home, state_dir)
+                if fd is not None:
+                    stack.callback(os.close, fd)
+                if busy:
+                    raise ValueError("environment_home_leased")
 
 
 def _settings(root: Path) -> dict[str, Any]:
@@ -330,24 +356,57 @@ def _slot_credential_policy(
     slot_tag: str,
     knobs: dict[str, Any],
     source: Path,
+    *,
+    tier2_sandbox: bool = False,
 ) -> tuple[dict[str, Any], Path | None, dict[str, Any] | None]:
     meta = profile_slots.read_slot_metadata(root, name, slot_tag)
-    slot_auth_mode = meta.slot_auth_mode if meta is not None else "none"
-    profile_slots.validate_slot_auth_mode(slot_auth_mode, harness=env_id)
+    if meta is None:
+        raise profile_slots.ProfileSlotError(
+            "slot_metadata_missing",
+            f"slot.json is missing for slot {name}@{slot_tag}",
+        )
+    slot_auth_mode = meta.slot_auth_mode
+    profile_slots.validate_slot_auth_mode(
+        slot_auth_mode,
+        harness=env_id,
+        tier2_sandbox=tier2_sandbox,
+    )
+
+    from . import agent_config
 
     iso_map = dict(knobs.get("isolation", {}))
-    prof_iso = dict(iso_map.get(name, {}))
+    prof_iso_raw = agent_config.lookup_profile_map(iso_map, name)
+    prof_iso = dict(prof_iso_raw) if isinstance(prof_iso_raw, dict) else {}
+    root_iso_setting = prof_iso.get(env_id)
+    sys_locks = agent_config.system_locks()
+    sys_locks_folded = {lk.casefold() for lk in sys_locks}
+    iso_locked = (
+        "environments.isolation" in sys_locks
+        or f"environments.isolation.{name}".casefold() in sys_locks_folded
+        or f"environments.isolation.{name}.{env_id}".casefold() in sys_locks_folded
+    )
+    root_is_isolated = root_iso_setting == "isolated"
     store_map = dict(knobs.get("credential_store", {}))
-    prof_store = dict(store_map.get(name, {}))
+    prof_store_raw = agent_config.lookup_profile_map(store_map, name)
+    prof_store = dict(prof_store_raw) if isinstance(prof_store_raw, dict) else {}
 
     if slot_auth_mode == "symlink_subscription":
+        if root_is_isolated and (iso_locked or env_id in profile_slots.SYMLINK_SUBSCRIPTION_HARNESSES):
+            raise profile_slots.ProfileSlotError(
+                "policy_widening_forbidden",
+                f"slot_auth_mode 'symlink_subscription' is forbidden when environments.isolation.{name}.{env_id}='isolated'",
+            )
         prof_iso[env_id] = "shared"
         iso_map[name] = prof_iso
         slot_knobs = {**knobs, "isolation": iso_map}
         record, link, credential_store = credential_policy(env_id, name, slot_knobs, source)
         if env_id in {"codex_cli", "pi"}:
             resolved_src = profile_slots.resolve_subscription_auth_source(
-                root, name, env_id, native_source=source
+                root,
+                name,
+                env_id,
+                native_source=source,
+                allow_native_fallback=not root_is_isolated,
             )
             if resolved_src is not None:
                 link = resolved_src
@@ -390,6 +449,7 @@ def _projection(
     previous: dict[str, Any] | None = None,
     *,
     slot_tag: str | None = None,
+    tier2_sandbox: bool = False,
 ) -> tuple[dict[str, Any], dict[str, bytes], dict[str, Any], Path | None]:
     name = data["name"]
     home = managed_home(root, env_id, name, slot_tag=slot_tag)
@@ -397,14 +457,28 @@ def _projection(
     knobs = _settings(root)
     from .agent_models import admit_provider_names
     admit_provider_names(data, env_id, knobs)
+    from . import agent_config
     perms = knobs.get("permissions", {})
-    locked = config.agent_permissions_locked()
+    perm_entry = agent_config._lookup_profile_ci(perms, name) if isinstance(perms, dict) else None
+    perm_floor = agent_config.profile_permission_floor(name)
+    locked_native = perm_floor == "native"
+    if locked_native:
+        frag_perm_mode = "native"
+        frag_perm_locked = True
+        frag_perm_source = "global"
+    else:
+        frag_perm_mode = str(perm_entry[1]) if perm_entry is not None else "native"
+        if perm_floor is not None and agent_config.permission_rank(frag_perm_mode) < agent_config.permission_rank(perm_floor):
+            frag_perm_mode = perm_floor
+        frag_perm_locked = False
+        frag_perm_source = "profile" if (perm_entry is not None or perm_floor is not None) else "default"
+    frag_env = dict(home_env(env_id, home))
     fragment: dict[str, Any] = {
         "fragment": "launch-env-fragment-v4", "environment": env_id,
         "profile": {"name": name, "lock_sha256": data["pin"].removeprefix("sha256:")},
-        "precedence": data["precedence"], "env": home_env(env_id, home),
-        "permissions": {"mode": "native" if locked else perms.get(name, "native"), "locked": locked,
-                        "source": "global" if locked else ("profile" if name in perms else "default")},
+        "precedence": data["precedence"], "env": frag_env,
+        "permissions": {"mode": frag_perm_mode, "locked": frag_perm_locked,
+                        "source": frag_perm_source},
     }
     if env_id == "antigravity":
         fragment.update(fragment="launch-env-fragment-v7", home={"path": str(home), "transport": "flag"})
@@ -416,7 +490,9 @@ def _projection(
             from .agent_env_origin import origin
             source, _ = origin(root, home, env_id, data, previous)
     if slot_tag is not None:
-        record, link, credential_store = _slot_credential_policy(root, env_id, name, slot_tag, knobs, source)
+        record, link, credential_store = _slot_credential_policy(
+            root, env_id, name, slot_tag, knobs, source, tier2_sandbox=tier2_sandbox
+        )
     else:
         record, link, credential_store = credential_policy(env_id, name, knobs, source)
     if credential_store:
@@ -569,6 +645,7 @@ Payload = bytes | Path | StagedTree | None
 
 
 def _publish(root: Path, lock: ManagerHomeLock, changes: Mapping[Path, Payload], *, natives: tuple[Path, ...] = (), binding_grant: bool = False) -> None:
+    _assert_home_lock(root, lock)
     if not changes:
         return
     engine = TransactionEngine(root)
@@ -596,6 +673,87 @@ def _publish(root: Path, lock: ManagerHomeLock, changes: Mapping[Path, Payload],
         engine.commit(lock, plan.transaction_id)
 
 
+def _load_retained_profile(
+    root: Path,
+    name: str,
+    env_id: str,
+    pinned_lock_sha256: str,
+) -> dict[str, Any]:
+    """Load the verified retained profile generation ``pinned_lock_sha256`` for ``--no-track-parent`` slots."""
+    from .agent_profiles import HEX, load_profile
+    from .agent_profiles_store import ProfileError, checked_dir
+
+    sha = pinned_lock_sha256.removeprefix("sha256:")
+    if not isinstance(sha, str) or HEX.fullmatch(sha) is None:
+        raise ValueError("slot_pinned_generation_unavailable")
+    try:
+        hist_root = checked_dir(root / "environments" / "history")
+        hist_dir = checked_dir(hist_root / name)
+        hist_file = hist_dir / sha
+        if not os.path.lexists(hist_file):
+            raise ValueError("slot_pinned_generation_unavailable")
+        retained = load_profile(root, name, env_id, _reconciling=True, _retained=hist_file)
+    except (FileNotFoundError, ProfileError) as exc:
+        raise ValueError("slot_pinned_generation_unavailable") from exc
+    if retained.get("pin") != "sha256:" + sha:
+        raise ValueError("slot_pinned_generation_unavailable")
+    return retained
+
+
+def load_profile_for_slot(
+    root: Path,
+    profile: str | None,
+    env_id: str,
+    *,
+    slot_tag: str | None = None,
+    takeover: bool = False,
+) -> dict[str, Any]:
+    """Load profile data honoring ``--no-track-parent`` pinned generation BEFORE live parent G2.
+
+    For ``track_parent=False`` slots, consults ``slot.json`` ``pinned_lock_sha256`` (or
+    a legacy ownership marker's ``profile.lock_sha256``) and loads the retained
+    generation directly so neither a mutated nor broken live parent G2 affects the slot.
+    """
+    if slot_tag is None:
+        return _profile(root, profile, env_id)
+    validated_tag = profile_slots.validate_slot_tag(slot_tag)
+    if profile is not None and is_valid_identifier(profile):
+        root_name = profile
+    else:
+        root_name = str(_profile(root, profile, env_id)["name"])
+    slot_meta = profile_slots.read_slot_metadata(root, root_name, validated_tag)
+    if slot_meta is None:
+        raise profile_slots.ProfileSlotError(
+            "slot_metadata_missing",
+            f"slot.json is missing for slot {root_name}@{validated_tag}",
+        )
+    if not slot_meta.track_parent and not takeover:
+        pinned_sha = slot_meta.pinned_lock_sha256
+        home = managed_home(root, env_id, root_name, slot_tag=validated_tag)
+        state = _state(root, root_name, env_id, slot_tag=validated_tag)
+        previous, _ = _ownership(root, home, state, False)
+        prev_lock = previous.get("profile", {}).get("lock_sha256") if previous else None
+        valid_prev_lock = (
+            prev_lock if isinstance(prev_lock, str) and re.fullmatch(r"[0-9a-f]{64}", prev_lock) else None
+        )
+        if pinned_sha and valid_prev_lock and pinned_sha != valid_prev_lock:
+            raise ValueError("slot_pinned_generation_unavailable")
+        if not pinned_sha:
+            if valid_prev_lock:
+                pinned_sha = valid_prev_lock
+            elif bool(previous):
+                raise ValueError("slot_pinned_generation_unavailable")
+        if pinned_sha:
+            try:
+                return _load_retained_profile(root, root_name, env_id, pinned_sha)
+            except ValueError:
+                live = _profile(root, root_name, env_id)
+                if live.get("pin") == "sha256:" + pinned_sha:
+                    return live
+                raise ValueError("slot_pinned_generation_unavailable")
+    return _profile(root, root_name, env_id)
+
+
 def _plan(
     root: Path,
     env_id: str,
@@ -606,21 +764,47 @@ def _plan(
     data: dict[str, Any] | None = None,
     slot_tag: str | None = None,
     tier2_sandbox: bool = False,
+    dry_run: bool = False,
 ) -> tuple[dict[str, Any], dict[Path, Payload]]:
+    slot_meta: profile_slots.SlotMetadata | None = None
     if slot_tag is not None:
         slot_tag = profile_slots.validate_slot_tag(slot_tag)
     if data is None:
-        data = _profile(root, profile, env_id)
+        data = load_profile_for_slot(root, profile, env_id, slot_tag=slot_tag, takeover=takeover)
+    if slot_tag is not None:
+        slot_meta = profile_slots.read_slot_metadata(root, data["name"], slot_tag)
+        if slot_meta is None:
+            raise profile_slots.ProfileSlotError(
+                "slot_metadata_missing",
+                f"slot.json is missing for slot {data['name']}@{slot_tag}",
+            )
     home = managed_home(root, env_id, data["name"], slot_tag=slot_tag)
+    if repair and not dry_run:
+        from . import sandbox_runtime
+
+        sandbox_runtime.cleanup_stale_home_stubs(root, home)
+        if env_id == "opencode":
+            sandbox_runtime.cleanup_stale_home_stubs(root, home.parent)
     state = _state(root, data["name"], env_id, slot_tag=slot_tag)
     previous, foreign = _ownership(root, home, state, takeover)
+    if slot_meta is not None and not slot_meta.track_parent and previous and not takeover:
+        prev_lock = previous.get("profile", {}).get("lock_sha256")
+        if (
+            slot_meta.pinned_lock_sha256
+            and isinstance(prev_lock, str)
+            and prev_lock
+            and slot_meta.pinned_lock_sha256 != prev_lock
+        ):
+            raise ValueError("slot_pinned_generation_unavailable")
+        if isinstance(prev_lock, str) and prev_lock and data["pin"] != "sha256:" + prev_lock:
+            data = _load_retained_profile(root, data["name"], env_id, prev_lock)
     if slot_tag is not None:
         source, origin_changes = _slot_origin(root, home, state, env_id, data, previous)
     else:
         from .agent_env_origin import origin
         source, origin_changes = origin(root, home, env_id, data, previous)
     marker, desired, fragment, target = _projection(
-        root, data, env_id, source, previous, slot_tag=slot_tag
+        root, data, env_id, source, previous, slot_tag=slot_tag, tier2_sandbox=tier2_sandbox
     )
     changes: dict[Path, Payload] = dict(origin_changes)
     if previous:
@@ -644,7 +828,7 @@ def _plan(
         correct = _link_matches(link, target)
         meta = file_metadata(target)
         if meta is not None:
-            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != euid or meta.st_mode & 0o077:
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != euid or meta.st_mode & 0o077:
                 raise ValueError("environment_passthrough_unreadable")
             if not correct:
                 changes[link] = target
@@ -784,7 +968,7 @@ def resolve_environment(
     *,
     repair: bool = False,
     preserve_lock: bool = False,
-    locked: ManagerHomeLock | bool = False,
+    locked: ManagerHomeLock | None | bool = None,
     takeover: bool = False,
     record_lapse: bool = True,
     cwd: Path | None = None,
@@ -792,11 +976,33 @@ def resolve_environment(
     tier2_sandbox: bool = False,
 ) -> dict[str, Any]:
     _platform(env_id)
+    if locked is True or (locked not in (None, False) and not isinstance(locked, ManagerHomeLock)):
+        raise TypeError("locked must be a ManagerHomeLock or None")
+    if isinstance(locked, ManagerHomeLock):
+        _assert_home_lock(csk_home, locked)
     if slot_tag is not None:
         slot_tag = profile_slots.validate_slot_tag(slot_tag)
     if preserve_lock and not repair or takeover and not repair:
         raise ValueError("usage")
-    TransactionEngine(csk_home).check_recovery_for_plan()
+    if repair and not preserve_lock and not isinstance(locked, ManagerHomeLock):
+        with ManagerHomeLock(csk_home) as held:
+            return resolve_environment(
+                csk_home,
+                env_id,
+                profile,
+                repair=repair,
+                preserve_lock=preserve_lock,
+                locked=held,
+                takeover=takeover,
+                record_lapse=record_lapse,
+                cwd=cwd,
+                slot_tag=slot_tag,
+                tier2_sandbox=tier2_sandbox,
+            )
+    if isinstance(locked, ManagerHomeLock):
+        TransactionEngine(csk_home).require_recovered(locked)
+    else:
+        TransactionEngine(csk_home).check_recovery_for_plan()
     from .agent_env_migration import selected, migrate
     legacy = None if slot_tag is not None else selected(csk_home, env_id, profile)
     from .agent_env_trust import check_grants
@@ -855,6 +1061,7 @@ def resolve_environment(
     before = fragment["profile"]["lock_sha256"]
     with (contextlib.nullcontext(locked) if isinstance(locked, ManagerHomeLock) else ManagerHomeLock(csk_home)) as lock:
         lock.assert_held()
+        TransactionEngine(csk_home).require_recovered(lock)
         if preserve_lock:
             from .agent_profiles import _locations, _registration
             regs, _, _ = _locations(csk_home)
@@ -1113,7 +1320,7 @@ def _native_plan(root: Path, env_id: str, name: str, *, takeover: bool = False,
 
 
 def plan_activation(root: Path, targets: list[str], name: str, lock: ManagerHomeLock, *, takeover: bool = False, explicit_target: bool = False) -> dict[Path, Payload]:
-    lock.assert_held()
+    _assert_home_lock(root, lock)
     combined: dict[Path, Payload] = {}
     from .agent_env_secondary import TARGET, plan
     for env_id in targets:
@@ -1138,6 +1345,7 @@ def plan_activation(root: Path, targets: list[str], name: str, lock: ManagerHome
 
 
 def publish_activation(root: Path, targets: list[str], lock: ManagerHomeLock, changes: dict[Path, Payload], *, explicit_target: bool = False, binding_grant: bool = False) -> None:
+    _assert_home_lock(root, lock)
     from .agent_env_adapters import native_path
     from .agent_env_secondary import TARGET, probe
     paths = [Path.home() / SKILLS_ONLY[e][0] if e in SKILLS_ONLY else native_path(e) for e in targets if e != TARGET]
@@ -1158,6 +1366,7 @@ def preflight_in_place(root: Path, env_id: str, name: str, *, takeover: bool = F
 
 
 def materialize_in_place(root: Path, env_id: str, name: str, lock: ManagerHomeLock, *, takeover: bool = False) -> None:
+    _assert_home_lock(root, lock)
     native, changes = _native_plan(root, env_id, name, takeover=takeover)
     _publish(root, lock, changes, natives=(native,))
 
@@ -1237,7 +1446,7 @@ def _action(args: argparse.Namespace) -> int:
             if pending:
                 print("would-rebuild-untrusted-store")
             else:
-                _, changes = _plan(root, env_id, args.profile, repair=True)
+                _, changes = _plan(root, env_id, args.profile, repair=True, dry_run=True)
                 print("would-repair-home" if changes else "current")
             return 0
         fragment = resolve_environment(root, env_id, args.profile, repair=args.repair, preserve_lock=args.preserve_lock,
@@ -1275,7 +1484,7 @@ def _action(args: argparse.Namespace) -> int:
                 if pending:
                     state_label = "would-rebuild-untrusted-store"
                 else:
-                    _, changes = _plan(root, target_env, args.profile, repair=True)
+                    _, changes = _plan(root, target_env, args.profile, repair=True, dry_run=True)
                     state_label = "would-repair-home" if changes else "current"
                 results.append({"environment": target_env, "status": state_label, "dry_run": True})
             else:
